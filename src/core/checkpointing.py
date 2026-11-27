@@ -1,10 +1,12 @@
 import os
 from typing import Optional
+import warnings
 
 import torch
 from torch.distributed.fsdp import FullyShardedDataParallel as FSDP
 from torch.distributed.checkpoint.stateful import Stateful
 from torch.distributed.checkpoint.state_dict import (
+    StateDictOptions,
     get_model_state_dict,
     get_state_dict,
     set_model_state_dict,
@@ -18,6 +20,37 @@ import logging
 from src.core.memory_parallel import get_controller
 
 logger = logging.getLogger(__name__)
+
+
+def _unrequested_model_keys(checkpoint_path, model) -> list:
+    """Model tensors a DCP checkpoint holds that `model` does not ask for."""
+    prefix = "app.model."
+    metadata = dcp.FileSystemReader(checkpoint_path).read_metadata()
+    saved = {
+        key[len(prefix) :]
+        for key in metadata.state_dict_metadata
+        if key.startswith(prefix)
+    }
+    return sorted(saved - set(get_model_state_dict(model)))
+
+
+def _strict_except_banks(model, incompatible):
+    """Strict loading, minus the memory-parallel banks.
+
+    The banks are registered parameters that the state dict deliberately leaves out
+    (they travel in sidecars). torch's set_state_dict checks every parameter by name
+    when the names carry a wrapper prefix -- DDP's `module.` -- so a strict load into a
+    DDP-wrapped model reports each bank missing. The load runs non-strict and this
+    applies the strictness itself: nothing unexpected, nothing missing but banks.
+    """
+    banks = get_controller(model)
+    bank_keys = {bank.fqn for bank in banks.banks} if banks is not None else set()
+    missing = [key for key in incompatible.missing_keys if key not in bank_keys]
+    if missing or incompatible.unexpected_keys:
+        raise RuntimeError(
+            f"checkpoint does not match the model: missing {missing[:8]}, "
+            f"unexpected {list(incompatible.unexpected_keys)[:8]}"
+        )
 
 
 class TrainingState(Stateful):
@@ -38,12 +71,14 @@ class TrainingState(Stateful):
         }
 
     def load_state_dict(self, state_dict):
-        set_state_dict(
+        incompatible = set_state_dict(
             self.model,
             self.optimizer,
             model_state_dict=state_dict["model"],
             optim_state_dict=state_dict["optim"],
+            options=StateDictOptions(strict=False),
         )
+        _strict_except_banks(self.model, incompatible)
         self.scheduler.load_state_dict(state_dict["scheduler"])
 
 
@@ -60,7 +95,12 @@ class ModelState(Stateful):
         return {"model": get_model_state_dict(self.model)}
 
     def load_state_dict(self, state_dict):
-        set_model_state_dict(self.model, model_state_dict=state_dict["model"])
+        incompatible = set_model_state_dict(
+            self.model,
+            model_state_dict=state_dict["model"],
+            options=StateDictOptions(strict=False),
+        )
+        _strict_except_banks(self.model, incompatible)
 
 
 def step_checkpoint_path(path, step):
@@ -149,17 +189,38 @@ def load_checkpoint_from_file(load_config, model, optimizer, scheduler):
     only_weights = bool(getattr(load_config, "only_weights", False))
 
     if checkpoint_path is not None:
-        if (
-            isinstance(model, FSDP)
-            or model.__module__ == "torch.distributed.fsdp._fully_shard._fully_shard"
-        ):
-            # Sharded load
+        # Dispatch on what is on disk, not on how the model is wrapped (T3): a DCP
+        # checkpoint loads into any model -- DCP reshards it to this run's layout --
+        # and the torch.save file older checkpoints hold loads into a plain one.
+        if os.path.exists(os.path.join(checkpoint_path, ".metadata")):
+            # DCP reads only the keys the model asks for, so a checkpoint holding
+            # tensors this model lacks would load "fine" and drop them. Missing
+            # keys DCP refuses itself.
+            extra = _unrequested_model_keys(checkpoint_path, model)
+            if extra:
+                raise ValueError(
+                    f"{checkpoint_path} holds model tensors this model does not "
+                    f"have: {extra[:8]}"
+                )
             if only_weights:
                 state_dict = {"app": ModelState(model)}
             else:
                 state_dict = {"app": TrainingState(model, optimizer, scheduler)}
-            dcp.load(state_dict=state_dict, checkpoint_id=checkpoint_path)
-            logger.debug(f"Loaded sharded checkpoint from '{checkpoint_path}'")
+            with warnings.catch_warnings():
+                warnings.filterwarnings(
+                    "ignore", message="torch.distributed is disabled"
+                )
+                dcp.load(state_dict=state_dict, checkpoint_id=checkpoint_path)
+            logger.debug(f"Loaded DCP checkpoint from '{checkpoint_path}'")
+        elif (
+            isinstance(model, FSDP)
+            or model.__module__ == "torch.distributed.fsdp._fully_shard._fully_shard"
+        ):
+            raise ValueError(
+                f"{checkpoint_path} holds a single-file (torch.save) checkpoint, "
+                "which loads only into an unsharded model: load it on one GPU, or "
+                "export it with scripts/convert_checkpoint.py"
+            )
         else:
             # Non-sharded load
             checkpoint_model = (

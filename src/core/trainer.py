@@ -1,5 +1,6 @@
 import itertools
 import os
+import warnings
 import time
 from contextlib import contextmanager, nullcontext
 from attr import define
@@ -1283,31 +1284,23 @@ class Trainer:
             )
 
         if save_type == "nano":
-            if (
-                isinstance(self.model, FSDP)
-                or self.model.__module__
-                == "torch.distributed.fsdp._fully_shard._fully_shard"
-            ):
-                # Sharded save
-                state_dict = {
-                    "app": TrainingState(self.model, self.optimizer, self.scheduler)
-                }
+            # DCP for every model -- FSDP2, FSDP, DDP and plain alike (T3,
+            # documents/notes/ame_inference_plan.md). Each rank writes its own
+            # shard in parallel, get_state_dict gives canonical names (no DDP
+            # `module.`, no FSDP prefixes), replicated tensors are written once,
+            # and a load reshards to whatever layout reads it. Without a process
+            # group (one GPU, distributed: null) DCP runs as a single process.
+            # The torch.save file older checkpoints hold is still read
+            # (load_checkpoint_from_file), no longer written.
+            state_dict = {
+                "app": TrainingState(self.model, self.optimizer, self.scheduler)
+            }
+            with warnings.catch_warnings():
+                warnings.filterwarnings(
+                    "ignore", message="torch.distributed is disabled"
+                )
                 dcp.save(state_dict, checkpoint_id=checkpoint_folder)
-                logger.info(f"Saved sharded model checkpoint in {checkpoint_folder}")
-            else:
-                # Non-sharded save
-                if os.environ["RANK"] == "0":
-                    os.makedirs(checkpoint_folder, exist_ok=True)
-                    checkpoint_path = f"{checkpoint_folder}/{self.checkpoint.save.model_checkpoint_filename}"
-                    state_to_save = {
-                        "model": self.model.state_dict(),
-                        "optim": self.optimizer.state_dict(),
-                        "scheduler": self.scheduler.state_dict(),
-                    }
-                    torch.save(state_to_save, checkpoint_path)
-                    logger.info(
-                        f"Saved non-sharded model checkpoint in '{checkpoint_path}'"
-                    )
+            logger.info(f"Saved model checkpoint (DCP) in {checkpoint_folder}")
 
         if self._banks is not None:
             # Every rank, not just rank 0: the banks are sharded by column and
