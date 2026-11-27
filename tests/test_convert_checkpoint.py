@@ -235,3 +235,56 @@ def test_the_cli_converts_with_a_config_file(single_ame, tmp_path, capsys):
     meta = ex.read_meta(str(out))
     assert meta["final_ce"] == 3.25
     assert meta["source"]["config_from"].startswith("file:")
+
+
+def test_the_cli_works_in_a_fresh_process(single_ame, tmp_path):
+    """A fresh interpreter imports the model code for the first time inside
+    plain_model; under a torch.device context that tripped a circular import of
+    torch._dynamo, which pytest -- having imported the model code already -- never
+    saw. The CLI is run as its own process to keep that covered."""
+    import subprocess
+    import sys
+
+    config_path = tmp_path / "run.yaml"
+    config_path.write_text(OmegaConf.to_yaml(OmegaConf.create(single_ame["config"])))
+    out = tmp_path / "export"
+    result = subprocess.run(
+        [
+            sys.executable,
+            os.path.join(fx.REPO_ROOT, "scripts", "convert_checkpoint.py"),
+            "--checkpoint",
+            single_ame["folder"],
+            "--config",
+            str(config_path),
+            "--out",
+            str(out),
+            "--wandb-path",
+            "ideas_cv/nano-ame/abcd1234",
+        ],
+        cwd=str(tmp_path),
+        capture_output=True,
+        text=True,
+        timeout=600,
+    )
+    assert result.returncode == 0, result.stderr[-3000:]
+    meta = ex.read_meta(str(out))
+    assert meta["wandb"] == {
+        "entity": "ideas_cv",
+        "project": "nano-ame",
+        "run_id": "abcd1234",
+    }
+    assert torch.equal(export_logits(str(out))[0], single_ame["logits"])
+
+
+def test_the_logged_final_ce_is_read_under_its_prefix():
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location(
+        "convert_checkpoint_cli",
+        os.path.join(fx.REPO_ROOT, "scripts", "convert_checkpoint.py"),
+    )
+    cli = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(cli)
+    assert cli.logged_final_ce({"steps/final_ce": 3.14453125}) == 3.14453125
+    assert cli.logged_final_ce({"final_ce": 2.5, "steps/final_ce": 9.0}) == 2.5
+    assert cli.logged_final_ce({}) is None

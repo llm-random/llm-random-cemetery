@@ -26,18 +26,28 @@ from omegaconf import OmegaConf  # noqa: E402
 from src.core.export import config_container, convert_checkpoint  # noqa: E402
 
 
+def wandb_ids(path):
+    entity, project, run_id = path.split("/")
+    return {"entity": entity, "project": project, "run_id": run_id}
+
+
+def logged_final_ce(summary):
+    """WandbLogger files every metric under `steps/` and `tokens/`, so a run's
+    final_ce sits in its summary as `steps/final_ce`."""
+    for key in ("final_ce", "steps/final_ce"):
+        value = summary.get(key)
+        if value is not None:
+            return float(value)
+    return None
+
+
 def from_wandb(path):
     """(config, final_ce, wandb ids) of a W&B run `entity/project/run_id`."""
     import wandb
 
     run = wandb.Api().run(path)
     config = {key: value for key, value in run.config.items() if key != "_wandb"}
-    entity, project, run_id = path.split("/")
-    return (
-        config,
-        run.summary.get("final_ce"),
-        {"entity": entity, "project": project, "run_id": run_id},
-    )
+    return config, logged_final_ce(run.summary), wandb_ids(path)
 
 
 def main(argv=None):
@@ -53,15 +63,20 @@ def main(argv=None):
     parser.add_argument(
         "--world-size", type=int, help="the GPU count, when not on record"
     )
+    parser.add_argument(
+        "--wandb-path",
+        help="with --config: the run's entity/project/run_id, recorded in the meta",
+    )
     parser.add_argument("--overwrite", action="store_true")
     args = parser.parse_args(argv)
 
     if args.wandb:
-        config, final_ce, wandb_ids = from_wandb(args.wandb)
+        config, final_ce, ids = from_wandb(args.wandb)
         config_from = f"wandb:{args.wandb}"
     else:
         config = config_container(OmegaConf.load(args.config))
-        final_ce, wandb_ids = args.final_ce, None
+        final_ce = args.final_ce
+        ids = wandb_ids(args.wandb_path) if args.wandb_path else None
         config_from = f"file:{os.path.abspath(args.config)}"
 
     folder = convert_checkpoint(
@@ -69,7 +84,7 @@ def main(argv=None):
         config,
         out=args.out,
         final_ce=final_ce,
-        wandb=wandb_ids,
+        wandb=ids,
         world_size=args.world_size,
         config_from=config_from,
         overwrite=args.overwrite,

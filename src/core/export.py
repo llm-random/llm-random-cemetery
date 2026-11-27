@@ -32,7 +32,7 @@ from typing import Any, Mapping, Optional
 
 import torch
 import torch.nn as nn
-from hydra.utils import instantiate
+from hydra.utils import get_object, instantiate
 from omegaconf import DictConfig, OmegaConf
 from safetensors.torch import load_file, save_file
 
@@ -66,6 +66,32 @@ def config_container(config) -> dict:
     return OmegaConf.to_container(OmegaConf.create(dict(config)), resolve=True)
 
 
+def _import_targets(node) -> None:
+    """Import every `_target_` a config node names, before any device context.
+
+    A module imported for the first time inside `with torch.device(...)` runs its
+    import-time torch calls under that device mode, and torch 2.7 then trips a
+    circular import of torch._dynamo ("partially initialized module 'torch._dynamo'
+    has no attribute 'disable'"). Tests never see it because pytest has imported the
+    model code already; a fresh process (the converter CLI) does.
+    """
+    if isinstance(node, Mapping):
+        target = node.get("_target_")
+        if isinstance(target, str):
+            get_object(target)
+        for value in node.values():
+            _import_targets(value)
+    elif isinstance(node, (list, tuple)):
+        for value in node:
+            _import_targets(value)
+
+
+def _instantiate_model(model_node, device):
+    _import_targets(OmegaConf.to_container(model_node, resolve=True))
+    with torch.device(device):
+        return instantiate(model_node, _convert_="all")
+
+
 def plain_model(config, device="meta") -> nn.Module:
     """The plain model a run config describes, built on `device`.
 
@@ -74,8 +100,7 @@ def plain_model(config, device="meta") -> nn.Module:
     what the writers check names and shapes against.
     """
     cfg = OmegaConf.create(config_container(config))
-    with torch.device(device):
-        return instantiate(cfg.model, _convert_="all")
+    return _instantiate_model(cfg.model, device)
 
 
 def bank_keys(model: nn.Module) -> list:
@@ -345,8 +370,7 @@ def load_export(
         raise ValueError(f"numerics must be one of {NUMERICS}, got {numerics!r}")
     meta = read_meta(folder)
     config = read_config(folder)
-    with torch.device(device):
-        model = instantiate(config.model, _convert_="all")
+    model = _instantiate_model(config.model, device)
     state = load_file(os.path.join(folder, MODEL_FILE), device="cpu")
     model.load_state_dict(state, strict=True)
     del state
