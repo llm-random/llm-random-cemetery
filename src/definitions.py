@@ -115,6 +115,13 @@ class CheckpointLoadSchema:
 class CheckpointSchema:
     save: CheckpointSaveSchema = field(default_factory=CheckpointSaveSchema)
     load: CheckpointLoadSchema = field(default_factory=CheckpointLoadSchema)
+    # Continuing a run (documents/notes/ame_inference_plan.md, R2): `auto` picks up
+    # the newest complete checkpoint of this run and starts fresh when there is
+    # none; a path continues from that checkpoint; null never continues.
+    resume: Optional[str] = None
+    # What a continuation may change: `layout` (another GPU layout -- continues,
+    # but not bitwise), `code` (another commit), or dotted config keys.
+    resume_allow: List[str] = field(default_factory=list)
 
 
 @dataclass
@@ -480,6 +487,17 @@ def validate(cfg) -> None:
         isinstance(keep_last, int) and keep_last >= 1,
         f"trainer.checkpoint.save.keep_last must be >= 1 (the newest periodic "
         f"checkpoint is what a continuation starts from), got {keep_last!r}",
+    )
+    resume = t.checkpoint.get("resume")
+    check(
+        not resume or t.checkpoint.save.path is not None,
+        "trainer.checkpoint.resume needs trainer.checkpoint.save.path: a run "
+        "continues from its own checkpoints",
+    )
+    allow = list(t.checkpoint.get("resume_allow") or [])
+    check(
+        all(isinstance(entry, str) and entry for entry in allow),
+        f"trainer.checkpoint.resume_allow takes non-empty names, got {allow!r}",
     )
 
     if problems:

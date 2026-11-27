@@ -5,16 +5,18 @@ from src.core.utils import git_commit, solve_config_lr
 from src.core.distributed_training import setup_distributed_training
 import resolver as _  # noqa: F401  side-effect import: registers OmegaConf resolvers
 import logging
-from typing import cast
+from typing import Optional, cast
 from omegaconf import DictConfig, OmegaConf
 
 import torch
 import torch.distributed as dist
 from hydra.utils import instantiate
 from src.core.checkpointing import (
+    find_resume_checkpoint,
     load_checkpoint_from_file,
     load_training_state,
     get_full_checkpoint_path,
+    resume_problems,
 )
 from src.core.memory_parallel import (
     MemoryParallelController,
@@ -352,7 +354,46 @@ def get_model_optimizer_scheduler(cfg, model, learning_rate):
     return model, optimizer, scheduler
 
 
+def prepare_resume(cfg) -> Optional[str]:
+    """trainer.checkpoint.resume (documents/notes/ame_inference_plan.md, R2).
+
+    `auto` continues from the newest complete checkpoint of this run, if there is
+    one, and starts fresh otherwise; a path continues from that checkpoint. The
+    checkpoint is checked first -- the GPU layout, the commit and the config must
+    match unless trainer.checkpoint.resume_allow names them -- and then becomes the
+    load this run starts from: full state, training state included.
+    """
+    checkpoint = cfg.trainer.checkpoint
+    resume = checkpoint.get("resume")
+    if not resume:
+        return None
+    if checkpoint.save.path is None:
+        raise ValueError("trainer.checkpoint.resume needs trainer.checkpoint.save.path")
+    folder = find_resume_checkpoint(checkpoint.save.path, resume)
+    if folder is None:
+        logger.info("trainer.checkpoint.resume=auto: no checkpoint yet, starting fresh")
+        return None
+    problems = resume_problems(
+        folder,
+        OmegaConf.to_container(cfg, resolve=True),
+        git_commit(os.getcwd()),
+        checkpoint.get("resume_allow") or [],
+    )
+    if problems:
+        raise ValueError(f"cannot continue from {folder}:\n  " + "\n  ".join(problems))
+    checkpoint.load.type = "nano"
+    checkpoint.load.path = folder
+    checkpoint.load.only_weights = False
+    checkpoint.load.training_state_filename = checkpoint.save.training_state_filename
+    checkpoint.load.model_checkpoint_filename = (
+        checkpoint.save.model_checkpoint_filename
+    )
+    logger.info(f"Continuing from {folder}")
+    return folder
+
+
 def initialize_training_components(cfg: RootSchema, metric_logger=None):
+    prepare_resume(cfg)
     training_state = load_training_state(cfg.trainer.checkpoint.load)
 
     if metric_logger is None:

@@ -390,8 +390,15 @@ def set_rng_state(state: dict) -> None:
     import numpy as np
 
     torch.set_rng_state(state["torch"])
-    if state.get("cuda") is not None and torch.cuda.is_available():
-        torch.cuda.set_rng_state_all(state["cuda"])
+    cuda = state.get("cuda")
+    if cuda is not None and torch.cuda.is_available():
+        if len(cuda) == torch.cuda.device_count():
+            torch.cuda.set_rng_state_all(cuda)
+        else:
+            logger.warning(
+                f"CUDA random state saved for {len(cuda)} devices, "
+                f"{torch.cuda.device_count()} visible now; not restored"
+            )
     random.setstate(state["python"])
     np.random.set_state(state["numpy"])
 
@@ -478,3 +485,97 @@ def rotate_checkpoints(save_path, keep_last, run_id, fingerprint) -> list:
         shutil.rmtree(folder, ignore_errors=True)
         logger.info(f"Removed the periodic checkpoint {folder} (keep_last={keep_last})")
     return doomed
+
+
+# ---------------------------------------------------------------------------
+# Finding and checking a checkpoint to continue from (R2).
+
+# resume_allow entries that are not config keys.
+RESUME_ALLOW_WORDS = ("layout", "code")
+
+
+def current_layout(config) -> dict:
+    """The layout this process runs at, as the manifest records one: what takes
+    effect, so no wrapping without CUDA (setup_distributed_training skips it)."""
+    world = int(os.environ.get("WORLD_SIZE", 1))
+    local = int(os.environ.get("LOCAL_WORLD_SIZE", world) or 1)
+    trainer = config.get("trainer") or {}
+    distributed = None
+    if torch.cuda.is_available():
+        requested = trainer.get("distributed") or {}
+        for kind in ("ddp", "fsdp2", "fsdp"):
+            if requested.get(kind):
+                distributed = kind
+                break
+    return {
+        "world_size": world,
+        "nnodes": max(1, world // max(1, local)),
+        "distributed": distributed,
+        "mem_parallel_size": trainer.get("mem_parallel_size") or None,
+    }
+
+
+def find_resume_checkpoint(save_path, resume) -> Optional[str]:
+    """The folder to continue from: for `auto` the newest complete checkpoint of
+    this run (None when there is none yet), else the folder `resume` names, which
+    must be complete."""
+    if not resume:
+        return None
+    if resume == "auto":
+        found = complete_checkpoints(save_path)
+        return found[-1][1] if found else None
+    folder = os.path.abspath(resume)
+    if not is_complete(folder):
+        raise ValueError(
+            f"trainer.checkpoint.resume={resume!r} is not a complete checkpoint "
+            "(no manifest, or a file it lists is missing)"
+        )
+    return folder
+
+
+def resume_problems(folder, config, code_commit, allow=()) -> list:
+    """Why this process may not continue from `folder`, as readable lines; empty
+    when it may. `allow` (trainer.checkpoint.resume_allow) names what may differ:
+    `layout`, `code`, or config keys (a key admits everything under it)."""
+    from omegaconf import OmegaConf
+
+    meta = read_checkpoint_meta(folder) or {}
+    allow = list(allow or ())
+    problems = []
+    layout = current_layout(config)
+    if meta.get("layout") != layout and "layout" not in allow:
+        problems.append(
+            f"layout: written at {meta.get('layout')}, this run is {layout}. Exact "
+            "continuation needs the same GPU layout; resume_allow: [layout] continues "
+            "anyway (DCP and the v2 sidecars reshard), not bitwise"
+        )
+    if meta.get("code_commit") != code_commit and "code" not in allow:
+        problems.append(
+            f"code: written at commit {meta.get('code_commit')}, this run is at "
+            f"{code_commit} (resume_allow: [code] to continue anyway)"
+        )
+    saved_path = os.path.join(folder, CONFIG_FILE)
+    if os.path.exists(saved_path):
+        saved = OmegaConf.to_container(OmegaConf.load(saved_path), resolve=True)
+        keys = [
+            key
+            for key in config_differences(saved, config)
+            if not any(
+                key == entry or key.startswith(entry + ".")
+                for entry in allow
+                if entry not in RESUME_ALLOW_WORDS
+            )
+        ]
+        if keys:
+            problems.append(
+                f"config differs at {keys[:12]}"
+                + (f" (+{len(keys) - 12} more)" if len(keys) > 12 else "")
+                + "; resume_allow: [<key>, ...] admits deliberate changes"
+            )
+    metric_logger = (config.get("infrastructure") or {}).get("metric_logger") or {}
+    if metric_logger.get("new_wandb_job") and (meta.get("wandb") or {}).get("run_id"):
+        problems.append(
+            "infrastructure.metric_logger.new_wandb_job is set, but a continuation "
+            "continues its run; load the weights with checkpoint.load instead"
+        )
+    return problems

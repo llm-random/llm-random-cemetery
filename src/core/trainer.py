@@ -38,6 +38,7 @@ from src.core.checkpointing import (
     remove_stale_temporaries,
     rng_state,
     rotate_checkpoints,
+    set_rng_state,
     save_training_state,
     step_checkpoint_path,
     write_checkpoint_meta,
@@ -361,6 +362,28 @@ class Trainer:
         self._token_occurrences = None
         self._token_steps_seen = None
         self._token_count_steps = 0
+        self._token_count_first_step = None
+        self._restored_token_counts = None
+
+        # Continuing from a resume checkpoint (documents/notes/ame_inference_plan.md,
+        # R2): main.py has made it this run's load. What the model, the optimizers
+        # and the scheduler do not carry comes back here; the random state comes
+        # back when train() starts.
+        self._resume_folder = None
+        load = self.checkpoint.get("load") if self.checkpoint is not None else None
+        folder = load.get("path") if load is not None else None
+        if (
+            folder
+            and not load.get("only_weights", False)
+            and os.path.exists(os.path.join(folder, TRAINER_STATE))
+        ):
+            self._resume_folder = folder
+            state = torch.load(os.path.join(folder, TRAINER_STATE), weights_only=False)
+            self.loss_averaged_100.metric_stack = list(state["loss_window"])
+            self.time_diff_averaged_100.metric_stack = list(state["time_window"])
+            counts = os.path.join(folder, "token_counts.pt")
+            if os.path.exists(counts):
+                self._restored_token_counts = torch.load(counts, weights_only=False)
 
         # Tiers 2+3. None unless main.py built a MemoryParallelController, in
         # which case the Q/K banks are outside FSDP2 and outside self.optimizer
@@ -506,6 +529,7 @@ class Trainer:
 
     def train(self):
         self._timers = LoopTimers(self.profile_timers)
+        self._restore_random_state()
         batches = iter(self._batches_from_start_step())
         for step in range(self.start_step, self.n_steps):
             self._kernel_profile_tick(step)
@@ -1082,18 +1106,26 @@ class Trainer:
         """
         ids = input_ids.reshape(-1)
         if self._step_token_counts is None:
-            if self.start_step > 0:
-                logger.warning(
-                    "count_token_updates on a resumed run: the counts start at zero "
-                    f"at step {self.start_step}, so token_counts.pt covers only "
-                    "this segment."
-                )
             size = self._vocab_size()
             self._step_token_counts = torch.zeros(
                 size, dtype=torch.int64, device=ids.device
             )
-            self._token_occurrences = torch.zeros_like(self._step_token_counts)
-            self._token_steps_seen = torch.zeros_like(self._step_token_counts)
+            restored = self._restored_token_counts
+            if restored is not None:
+                # A continuation picks the counts up where the checkpoint left them.
+                self._token_occurrences = restored["occurrences"].to(ids.device)
+                self._token_steps_seen = restored["steps_seen"].to(ids.device)
+                self._token_count_steps = restored["steps"]
+                self._token_count_first_step = restored["first_step"]
+            else:
+                if self.start_step > 0:
+                    logger.warning(
+                        "count_token_updates on a resumed run without saved counts: "
+                        f"they start at zero at step {self.start_step}, so "
+                        "token_counts.pt covers only this segment."
+                    )
+                self._token_occurrences = torch.zeros_like(self._step_token_counts)
+                self._token_steps_seen = torch.zeros_like(self._step_token_counts)
         self._step_token_counts.index_add_(0, ids, torch.ones_like(ids))
 
     def _fold_token_counts(self):
@@ -1123,7 +1155,11 @@ class Trainer:
                 "occurrences": self._token_occurrences.cpu(),
                 "steps_seen": self._token_steps_seen.cpu(),
                 "steps": self._token_count_steps,
-                "first_step": self.start_step,
+                "first_step": (
+                    self._token_count_first_step
+                    if self._token_count_first_step is not None
+                    else self.start_step
+                ),
                 "last_step": self.step,
             },
             path,
@@ -1390,6 +1426,26 @@ class Trainer:
                 run_id,
                 meta["config_fingerprint"],
             )
+
+    def _restore_random_state(self):
+        """Each rank's random state as the checkpoint left it (R2), so a
+        continuation draws what the uninterrupted run would have drawn next.
+        Only at the layout that wrote it: elsewhere a rank's stream has no
+        counterpart, and the continuation proceeds without it, not bitwise."""
+        if self._resume_folder is None:
+            return
+        rank = int(os.environ.get("RANK", 0))
+        path = os.path.join(self._resume_folder, RESUME_STATE.format(rank=rank))
+        state = torch.load(path, weights_only=False) if os.path.exists(path) else None
+        if state is None or state.get("world_size") != int(
+            os.environ.get("WORLD_SIZE", 1)
+        ):
+            logger.warning(
+                f"No random state for rank {rank} at this world size in "
+                f"{self._resume_folder}; continuing with this process's own."
+            )
+            return
+        set_rng_state(state["rng"])
 
     def _trainer_state(self) -> dict:
         """What a continuation needs that no other file of the checkpoint holds:
