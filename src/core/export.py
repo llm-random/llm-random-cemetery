@@ -23,7 +23,10 @@ import contextlib
 import datetime
 import json
 import os
+import re
 import shutil
+import subprocess
+import warnings
 from dataclasses import dataclass
 from typing import Any, Mapping, Optional
 
@@ -362,3 +365,335 @@ def load_export(
         numerics=numerics,
         autocast_dtype=autocast_dtype,
     )
+
+
+# ---------------------------------------------------------------------------
+# The converter: a training checkpoint, in any layout written so far, to an export.
+#
+# documents/notes/ame_inference_plan.md, "The converter". The only code that knows
+# the old layouts: a backbone in one torch.save file (1 GPU, DDP) or in DCP shards
+# (FSDP2), and AME banks either inside the backbone (no memory-parallel controller)
+# or in per-rank v1 sidecars -- a positional list of column slices.
+
+LEGACY_MODEL_FILE = "__model_checkpoint_filename.pt"
+LEGACY_TRAINING_STATE_FILE = "__training_state_filename.pt"
+_V1_SIDECAR = re.compile(r"memory_parallel_rank(\d+)\.pt")
+_V2_SIDECAR = re.compile(r"memory_parallel_slice(\d+)of(\d+)\.pt")
+_STRIPPED_PREFIXES = ("module.", "_orig_mod.")
+_STEP_FOLDER = re.compile(r"step_(\d+)")
+
+
+def _save_config(config: Mapping[str, Any]) -> dict:
+    return ((config.get("trainer") or {}).get("checkpoint") or {}).get("save") or {}
+
+
+def _strip_prefixes(state: Mapping[str, torch.Tensor]):
+    """Keys without a DDP (`module.`) or whole-model compile (`_orig_mod.`) prefix."""
+    stripped, out = set(), {}
+    for key, value in state.items():
+        bare = key
+        while True:
+            prefix = next((p for p in _STRIPPED_PREFIXES if bare.startswith(p)), None)
+            if prefix is None:
+                break
+            bare = bare[len(prefix) :]
+            stripped.add(prefix)
+        if bare in out:
+            raise ValueError(f"two checkpoint keys reduce to {bare!r}")
+        out[bare] = value
+    return out, sorted(stripped)
+
+
+def _read_dcp_model(checkpoint_dir: str) -> dict:
+    """The model half of a DCP checkpoint TrainingState wrote, as full CPU tensors.
+
+    Shapes and dtypes come from the checkpoint's own metadata, so the shards are
+    reassembled at their global size whatever the GPU count that wrote them. No
+    process group is needed: DCP loads in a single process when none exists.
+    """
+    import torch.distributed.checkpoint as dcp
+    from torch.distributed.checkpoint.metadata import TensorStorageMetadata
+
+    metadata = dcp.FileSystemReader(checkpoint_dir).read_metadata()
+    prefix = "app.model."
+    skeleton = {
+        key[len(prefix) :]: torch.empty(tuple(item.size), dtype=item.properties.dtype)
+        for key, item in metadata.state_dict_metadata.items()
+        if key.startswith(prefix) and isinstance(item, TensorStorageMetadata)
+    }
+    if not skeleton:
+        raise ValueError(f"no model tensors in the DCP checkpoint {checkpoint_dir}")
+    with warnings.catch_warnings():
+        warnings.filterwarnings("ignore", message="torch.distributed is disabled")
+        dcp.load({"app": {"model": skeleton}}, checkpoint_id=checkpoint_dir)
+    return skeleton
+
+
+def _read_legacy_model(checkpoint_dir: str, filename: str) -> dict:
+    path = os.path.join(checkpoint_dir, filename)
+    if not os.path.exists(path):
+        raise FileNotFoundError(
+            f"{checkpoint_dir} holds neither a DCP checkpoint (.metadata) nor {filename}"
+        )
+    return torch.load(path, map_location="cpu", mmap=True, weights_only=False)["model"]
+
+
+def _sidecars(checkpoint_dir: str):
+    names = sorted(os.listdir(checkpoint_dir))
+    v1 = [n for n in names if _V1_SIDECAR.fullmatch(n)]
+    v2 = [n for n in names if _V2_SIDECAR.fullmatch(n)]
+    return v1, v2
+
+
+def _v1_banks(checkpoint_dir: str, files, keys, expected):
+    """Full-width banks from v1 sidecars, named by the controller's walk.
+
+    Each file is one rank's `{"masters": [...], "mem_parallel_size", "mp_rank",
+    "world_size", ...}`. Slices are concatenated in mp_rank order, which is the
+    column order `ShardedBank.column_offset = mp_rank * slice_width` gives them.
+    Checked before anything is used: one file per rank, every slice present, the
+    sidecars agreeing on their layout, dp replicas of a slice identical, the bank
+    count and every shape matching the plain model -- and afterwards, that the
+    assembled banks split back into exactly the stored slices.
+    """
+    states = {
+        name: torch.load(
+            os.path.join(checkpoint_dir, name),
+            map_location="cpu",
+            mmap=True,
+            weights_only=False,
+        )
+        for name in files
+    }
+    layouts = {(s["mem_parallel_size"], s.get("world_size")) for s in states.values()}
+    if len(layouts) != 1:
+        raise ValueError(f"the sidecars disagree on their layout: {sorted(layouts)}")
+    mp_size, world_size = layouts.pop()
+    if world_size is not None and len(files) != world_size:
+        raise ValueError(
+            f"{len(files)} sidecars in {checkpoint_dir}, but they were written at "
+            f"world_size {world_size}: one per rank is required"
+        )
+    by_slice = {}
+    for name in files:
+        by_slice.setdefault(states[name]["mp_rank"], []).append(name)
+    if sorted(by_slice) != list(range(mp_size)):
+        raise ValueError(
+            f"slices {sorted(by_slice)} present, mem_parallel_size {mp_size} needs "
+            f"0..{mp_size - 1}"
+        )
+    chosen = [states[by_slice[r][0]]["masters"] for r in range(mp_size)]
+    counts = {len(masters) for masters in chosen}
+    if counts != {len(keys)}:
+        raise ValueError(
+            f"the sidecars hold {sorted(counts)} banks, the plain model has {len(keys)}"
+        )
+    for r in range(mp_size):
+        for name in by_slice[r][1:]:
+            replica = states[name]["masters"]
+            if not all(torch.equal(a, b) for a, b in zip(replica, chosen[r])):
+                raise ValueError(
+                    f"{name} is a replica of slice {r} but differs from it"
+                )
+    banks = {}
+    for i, key in enumerate(keys):
+        full = torch.cat([chosen[r][i] for r in range(mp_size)], dim=1)
+        if tuple(full.shape) != expected[key][0]:
+            raise ValueError(
+                f"bank {i} assembles to {tuple(full.shape)}, but {key} is "
+                f"{expected[key][0]}"
+            )
+        width = full.shape[1] // mp_size
+        for r in range(mp_size):
+            if not torch.equal(full[:, r * width : (r + 1) * width], chosen[r][i]):
+                raise ValueError(f"bank {i} does not split back into slice {r}")
+        banks[key] = full
+    return banks, {"mem_parallel_size": mp_size, "world_size": world_size}
+
+
+def _locate(checkpoint_dir: str, config):
+    """(exp dir, [job id, task id] or [], step folder) for a checkpoint at
+    `<exp dir>/<save.path>/<job id>/<task id>/step_<s>` -- or at
+    `<exp dir>/<save.path>/step_<s>` for a run outside a Slurm array, where
+    get_full_checkpoint_path adds no ids. None when the path has neither shape."""
+    save_path = _save_config(config_container(config)).get("path")
+    if not save_path or os.path.isabs(save_path):
+        return None
+    parts = os.path.normpath(os.path.abspath(checkpoint_dir)).split(os.sep)
+    if not _STEP_FOLDER.fullmatch(parts[-1]):
+        return None
+    save_parts = os.path.normpath(save_path).split(os.sep)
+    for n_ids in (2, 0):
+        ids = parts[len(parts) - 1 - n_ids : len(parts) - 1]
+        head = parts[: len(parts) - 1 - n_ids]
+        if not all(part.isdigit() for part in ids):
+            continue
+        if len(head) > len(save_parts) and head[-len(save_parts) :] == save_parts:
+            return os.sep.join(head[: -len(save_parts)]), ids, parts[-1]
+    return None
+
+
+def default_export_dir(checkpoint_dir: str, config) -> Optional[str]:
+    """`<exp dir>/export/<job id>/<task id>/step_<s>`: the export of the checkpoint
+    at `<exp dir>/<save.path>/<job id>/<task id>/step_<s>`, in the run's experiment
+    dir. None when the checkpoint is not at such a path."""
+    located = _locate(checkpoint_dir, config)
+    if located is None:
+        return None
+    exp_dir, ids, step_folder = located
+    return os.path.join(exp_dir, "export", *ids, step_folder)
+
+
+def git_commit(directory: Optional[str]) -> Optional[str]:
+    if not directory:
+        return None
+    try:
+        result = subprocess.run(
+            ["git", "-C", directory, "rev-parse", "HEAD"],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return result.stdout.strip() if result.returncode == 0 else None
+
+
+def _verify_written(folder: str, state: Mapping[str, torch.Tensor]) -> None:
+    """Every tensor in the written file equals its source, bitwise."""
+    from safetensors import safe_open
+
+    with safe_open(os.path.join(folder, MODEL_FILE), framework="pt") as written:
+        if set(written.keys()) != set(state):
+            raise RuntimeError(f"{folder}: the written keys differ from the source")
+        for key, value in state.items():
+            if not torch.equal(written.get_tensor(key), value.to("cpu")):
+                raise RuntimeError(f"{folder}: {key} differs from its source")
+
+
+def convert_checkpoint(
+    checkpoint_dir: str,
+    config,
+    out: Optional[str] = None,
+    *,
+    final_ce: Optional[float] = None,
+    wandb: Optional[dict] = None,
+    code_commit: Optional[str] = None,
+    world_size: Optional[int] = None,
+    numerics: Optional[dict] = None,
+    config_from: Optional[str] = None,
+    cuda: bool = True,
+    overwrite: bool = False,
+) -> str:
+    """Write the export of a training checkpoint; return its folder.
+
+    `checkpoint_dir` is a `step_<s>` folder and `config` the run's resolved config
+    (from W&B, or a file). Nothing in the source is modified. `cuda` says whether
+    the run trained on CUDA, which decides the bank compute dtype main.py chose
+    when `numerics` is not given.
+    """
+    config = config_container(config)
+    checkpoint_dir = os.path.abspath(checkpoint_dir)
+    model = plain_model(config, "meta")
+    expected = expected_tensors(model)
+    keys = bank_keys(model)
+
+    if os.path.exists(os.path.join(checkpoint_dir, ".metadata")):
+        backbone, backbone_layout = _read_dcp_model(checkpoint_dir), "dcp"
+    else:
+        filename = (
+            _save_config(config).get("model_checkpoint_filename") or LEGACY_MODEL_FILE
+        )
+        backbone = _read_legacy_model(checkpoint_dir, filename)
+        backbone_layout = "torch_save"
+    backbone, stripped = _strip_prefixes(backbone)
+
+    v1, v2 = _sidecars(checkpoint_dir)
+    if v1 and v2:
+        raise ValueError(f"{checkpoint_dir} holds both v1 and v2 bank sidecars")
+    layout = {}
+    if v1 or v2:
+        inside = [key for key in keys if key in backbone]
+        if inside:
+            raise ValueError(
+                f"banks both in the backbone and in sidecars: {_listing(inside)}"
+            )
+        if v2:
+            banks, layout = _v2_banks(checkpoint_dir, v2, keys, expected)
+            sidecars = "v2"
+        else:
+            banks, layout = _v1_banks(checkpoint_dir, v1, keys, expected)
+            sidecars = "v1"
+    else:
+        banks, sidecars = {}, "none"
+    state = {**backbone, **banks}
+
+    training_state_path = os.path.join(
+        checkpoint_dir,
+        _save_config(config).get("training_state_filename")
+        or LEGACY_TRAINING_STATE_FILE,
+    )
+    training_state = (
+        torch.load(training_state_path, weights_only=False)
+        if os.path.exists(training_state_path)
+        else {}
+    )
+    match = _STEP_FOLDER.fullmatch(os.path.basename(checkpoint_dir))
+    if match:
+        step = int(match.group(1))
+    elif "next_step" in training_state:
+        step = training_state["next_step"] - 1
+    else:
+        raise ValueError(f"cannot tell which step {checkpoint_dir} was saved at")
+    n_steps = (config.get("trainer") or {}).get("n_steps")
+    world = world_size or layout.get("world_size") or config.get("world_size")
+    if wandb is None and training_state.get("run_id"):
+        wandb = {"run_id": training_state["run_id"]}
+
+    if out is None:
+        out = default_export_dir(checkpoint_dir, config)
+        if out is None:
+            raise ValueError(
+                f"{checkpoint_dir} is not at <exp dir>/<save.path>/<job>/<task>/"
+                "step_<s>, so there is no default export folder: pass out"
+            )
+    out = os.path.abspath(out)
+    if code_commit is None:
+        # The experiment dir is a shallow clone of the run's snapshot branch.
+        located = _locate(checkpoint_dir, config)
+        code_commit = git_commit(located[0]) if located else None
+
+    meta = make_meta(
+        config=config,
+        created_by="convert_checkpoint",
+        step=step,
+        n_steps=n_steps,
+        processed_tokens=training_state.get("processed_tokens"),
+        final=n_steps is not None and step == n_steps - 1,
+        final_ce=final_ce,
+        wandb=wandb,
+        code_commit=code_commit,
+        numerics=numerics or training_numerics(config, world, cuda=cuda),
+        source={
+            "checkpoint": checkpoint_dir,
+            "backbone_layout": backbone_layout,
+            "sidecars": sidecars,
+            "stripped_prefixes": stripped,
+            "config_from": config_from,
+        },
+    )
+    counts = os.path.join(checkpoint_dir, TOKEN_COUNTS_FILE)
+    folder = write_export(
+        out,
+        state,
+        config,
+        meta,
+        token_counts=counts if os.path.exists(counts) else None,
+        overwrite=overwrite,
+    )
+    _verify_written(folder, state)
+    return folder
+
+
+def _v2_banks(checkpoint_dir, files, keys, expected):
+    raise NotImplementedError("v2 bank sidecars arrive with T2 (P0 step 7)")
