@@ -858,8 +858,14 @@ def test_checkpoint_round_trips_at_every_mem_parallel_size(mem_parallel_size, tm
         "test above cannot tell a restored bank from an un-restored one"
     )
 
+    # v2 (documents/notes/ame_inference_plan.md, T2): one file per column slice,
+    # written by the slice's first replica -- the dp replicas hold the same state.
     written = sorted(os.listdir(folder))
-    assert len(written) == 4, f"expected one sidecar per rank, found {written}"
+    expected = [
+        f"memory_parallel_slice{r}of{mem_parallel_size}.pt"
+        for r in range(mem_parallel_size)
+    ]
+    assert written == expected, f"expected one sidecar per slice, found {written}"
 
 
 # ---- why the bank gradient is not just different but better ----------------
