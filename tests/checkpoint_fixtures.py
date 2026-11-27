@@ -1,13 +1,17 @@
-"""Real checkpoints for the converter and format tests, written by the real save code.
+"""Real checkpoints for the converter and format tests.
 
 documents/notes/ame_inference_plan.md, P0 step 3. Each fixture trains a tiny h4 model
-for a few optimizer steps and saves it through `Trainer.save_checkpoint` itself --
-borrowed by a stub, the way tests/test_trainer_save_types.py borrows the validator --
-so the files on disk are exactly the ones a training job writes:
+for a few optimizer steps and saves it one of two ways:
 
-    single process   torch.save backbone (+ memory_parallel_rank0.pt for AME banks)
-    4 gloo ranks     DDP: torch.save backbone from rank 0 + one sidecar per rank
-                     FSDP2: DCP shards + one sidecar per rank
+- `legacy=False`: through `Trainer.save_checkpoint` itself, borrowed by a stub the way
+  tests/test_trainer_save_types.py borrows the validator, so the files on disk are
+  exactly the ones a training job writes today.
+- `legacy=True`: through `save_legacy`, the save path as it was before T2 and T3 --
+  the layout every checkpoint written so far has:
+
+      single process   torch.save backbone (+ memory_parallel_rank0.pt for AME banks)
+      4 gloo ranks     DDP: torch.save backbone from rank 0 + one v1 sidecar per rank
+                       FSDP2: DCP shards + one v1 sidecar per rank
 
 Each writes the trained model's logits on fixed ids beside the checkpoint, so a test
 can demand that the converted export computes exactly the same function.
@@ -160,8 +164,48 @@ def save_like_trainer(
     return step_checkpoint_path(save_path, step)
 
 
-def write_single_process(root, attention="ame", mem_parallel=True):
-    """The 1-GPU layout: plain model, controller at mp=1 (or none), torch.save."""
+def save_legacy(model, optimizer, scheduler, banks, save_path, step, tokens=0):
+    """Trainer.save_checkpoint as it was before T2 and T3 (up to ame_main e5ab45cb):
+    DCP for an FSDP2 model and a rank-0 torch.save file otherwise, a v1 sidecar from
+    every rank, the training state from rank 0. Kept so the converter stays tested
+    against the layout every existing checkpoint has."""
+    from src.core.checkpointing import TrainingState, save_training_state
+
+    import torch.distributed.checkpoint as dcp
+
+    folder = step_checkpoint_path(save_path, step)
+    rank = int(os.environ.get("RANK", "0"))
+    if model.__module__ == "torch.distributed.fsdp._fully_shard._fully_shard":
+        dcp.save(
+            {"app": TrainingState(model, optimizer, scheduler)}, checkpoint_id=folder
+        )
+    elif rank == 0:
+        os.makedirs(folder, exist_ok=True)
+        torch.save(
+            {
+                "model": model.state_dict(),
+                "optim": optimizer.state_dict(),
+                "scheduler": scheduler.state_dict(),
+            },
+            os.path.join(folder, SAVE["model_checkpoint_filename"]),
+        )
+    if banks is not None:
+        os.makedirs(folder, exist_ok=True)
+        torch.save(
+            banks.state_dict(),
+            os.path.join(folder, banks.SIDECAR.format(rank=banks.rank)),
+        )
+    if rank == 0:
+        save_training_state(
+            OmegaConf.create({**SAVE, "path": save_path}), step, tokens, None
+        )
+    if dist.is_initialized():
+        dist.barrier()
+    return folder
+
+
+def write_single_process(root, attention="ame", mem_parallel=True, legacy=True):
+    """The 1-GPU layout: plain model, controller at mp=1 (or none)."""
     os.environ["RANK"] = "0"
     config = h4_config(attention, save_path=os.path.join(root, "checkpoint"))
     model = build(config)
@@ -171,22 +215,28 @@ def write_single_process(root, attention="ame", mem_parallel=True):
         else None
     )
     optimizer, scheduler = train_steps(model, banks, batches())
-    folder = save_like_trainer(
-        model,
-        optimizer,
-        scheduler,
-        banks,
-        config["trainer"]["checkpoint"]["save"]["path"],
-        STEPS - 1,
-        tokens=1234,
-        config=config,
-    )
+    save_path = config["trainer"]["checkpoint"]["save"]["path"]
+    if legacy:
+        folder = save_legacy(
+            model, optimizer, scheduler, banks, save_path, STEPS - 1, tokens=1234
+        )
+    else:
+        folder = save_like_trainer(
+            model,
+            optimizer,
+            scheduler,
+            banks,
+            save_path,
+            STEPS - 1,
+            tokens=1234,
+            config=config,
+        )
     with torch.no_grad():
         logits = model(probe_ids())
     return {"folder": folder, "config": config, "logits": logits}
 
 
-def multi_rank_worker(rank, world_size, port, kind, mp_size, root):
+def multi_rank_worker(rank, world_size, port, kind, mp_size, root, legacy=True):
     """One rank of a 4-rank fixture: DDP or FSDP2 backbone, banks at `mp_size`."""
     out = os.path.join(root, "reference.pt")
     try:
@@ -220,16 +270,22 @@ def multi_rank_worker(rank, world_size, port, kind, mp_size, root):
         else:
             raise ValueError(kind)
         optimizer, scheduler = train_steps(wrapped, banks, batches(rank))
-        folder = save_like_trainer(
-            wrapped,
-            optimizer,
-            scheduler,
-            banks,
-            config["trainer"]["checkpoint"]["save"]["path"],
-            STEPS - 1,
-            tokens=1234,
-            config=config,
-        )
+        save_path = config["trainer"]["checkpoint"]["save"]["path"]
+        if legacy:
+            folder = save_legacy(
+                wrapped, optimizer, scheduler, banks, save_path, STEPS - 1, 1234
+            )
+        else:
+            folder = save_like_trainer(
+                wrapped,
+                optimizer,
+                scheduler,
+                banks,
+                save_path,
+                STEPS - 1,
+                tokens=1234,
+                config=config,
+            )
         with torch.no_grad():
             logits = wrapped(probe_ids())
         dist.barrier()
@@ -247,13 +303,13 @@ def multi_rank_worker(rank, world_size, port, kind, mp_size, root):
             dist.destroy_process_group()
 
 
-def write_multi_rank(root, kind, mp_size, world_size=4):
+def write_multi_rank(root, kind, mp_size, world_size=4, legacy=True):
     from conftest import spawn_on_free_port
 
     os.makedirs(root, exist_ok=True)
     spawn_on_free_port(
         multi_rank_worker,
-        lambda port: (world_size, port, kind, mp_size, root),
+        lambda port: (world_size, port, kind, mp_size, root, legacy),
         world_size,
     )
     payload = torch.load(os.path.join(root, "reference.pt"), weights_only=False)

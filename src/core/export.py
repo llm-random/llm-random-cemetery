@@ -710,4 +710,60 @@ def convert_checkpoint(
 
 
 def _v2_banks(checkpoint_dir, files, keys, expected):
-    raise NotImplementedError("v2 bank sidecars arrive with T2 (P0 step 7)")
+    """Full-width banks from v2 sidecars: one file per column slice, every bank's
+    state under its own name with its column offset (memory_parallel.py, T2).
+
+    Names are authoritative here, so unlike v1 a mapping error cannot pass
+    unnoticed: the set of names must equal the plain model's banks, and the slices
+    of each bank must tile its width exactly.
+    """
+    states = {}
+    for name in files:
+        index, mp_size = (int(g) for g in _V2_SIDECAR.fullmatch(name).groups())
+        state = torch.load(
+            os.path.join(checkpoint_dir, name),
+            map_location="cpu",
+            mmap=True,
+            weights_only=False,
+        )
+        if (
+            state.get("format_version") != 2
+            or state["slice"] != index
+            or state["mp_size"] != mp_size
+        ):
+            raise ValueError(f"{name}: its contents do not match its name")
+        states[index] = state
+    sizes = {state["mp_size"] for state in states.values()}
+    if len(sizes) != 1 or sorted(states) != list(range(next(iter(sizes)))):
+        raise ValueError(
+            f"{checkpoint_dir}: the v2 sidecars are not one complete set of slices "
+            f"({sorted(files)})"
+        )
+    mp_size = sizes.pop()
+    names = set(states[0]["banks"])
+    if any(set(state["banks"]) != names for state in states.values()):
+        raise ValueError(f"{checkpoint_dir}: the slices name different banks")
+    if names != set(keys):
+        raise ValueError(
+            "the sidecars' banks are not the plain model's: missing "
+            f"[{_listing(set(keys) - names)}], unexpected [{_listing(names - set(keys))}]"
+        )
+    banks = {}
+    for key in keys:
+        entries = sorted(
+            (states[index]["banks"][key] for index in range(mp_size)),
+            key=lambda entry: entry["column_offset"],
+        )
+        offset = 0
+        for entry in entries:
+            if entry["column_offset"] != offset:
+                raise ValueError(f"{key}: the slices do not tile its columns")
+            offset += entry["slice_width"]
+        full = torch.cat([entry["master"] for entry in entries], dim=1)
+        if offset != entries[0]["width"] or tuple(full.shape) != expected[key][0]:
+            raise ValueError(
+                f"{key} assembles to {tuple(full.shape)}, the plain model has "
+                f"{expected[key][0]}"
+            )
+        banks[key] = full
+    return banks, {"mem_parallel_size": mp_size, "world_size": states[0]["world_size"]}

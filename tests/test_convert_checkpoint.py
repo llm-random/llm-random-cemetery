@@ -43,14 +43,12 @@ def fsdp2_mp4(tmp_path_factory):
     return fx.write_multi_rank(str(tmp_path_factory.mktemp("fsdp2_mp4")), "fsdp2", 4)
 
 
-def test_the_fixture_is_todays_1gpu_layout(single_ame):
+def test_the_legacy_fixture_is_the_old_1gpu_layout(single_ame):
     files = sorted(os.listdir(single_ame["folder"]))
     assert files == [
         "__model_checkpoint_filename.pt",
         "__training_state_filename.pt",
-        "config.yaml",
         "memory_parallel_rank0.pt",
-        "meta.json",
     ]
 
 
@@ -290,3 +288,64 @@ def test_the_logged_final_ce_is_read_under_its_prefix():
     assert cli.logged_final_ce({"steps/final_ce": 3.14453125}) == 3.14453125
     assert cli.logged_final_ce({"final_ce": 2.5, "steps/final_ce": 9.0}) == 2.5
     assert cli.logged_final_ce({}) is None
+
+
+# ---------------------------------------------------------------------------
+# Checkpoints the save code writes now: v2 sidecars (T2), by name.
+
+
+@pytest.fixture(scope="module")
+def single_ame_v2(tmp_path_factory):
+    return fx.write_single_process(
+        str(tmp_path_factory.mktemp("single_ame_v2")), legacy=False
+    )
+
+
+@pytest.fixture(scope="module")
+def ddp_mp4_v2(tmp_path_factory):
+    return fx.write_multi_rank(
+        str(tmp_path_factory.mktemp("ddp_mp4_v2")), "ddp", 4, legacy=False
+    )
+
+
+@pytest.fixture(scope="module")
+def fsdp2_mp2_v2(tmp_path_factory):
+    return fx.write_multi_rank(
+        str(tmp_path_factory.mktemp("fsdp2_mp2_v2")), "fsdp2", 2, legacy=False
+    )
+
+
+@pytest.mark.parametrize(
+    "fixture_name", ["single_ame_v2", "ddp_mp4_v2", "fsdp2_mp2_v2"]
+)
+def test_todays_checkpoints_convert_bitwise(request, fixture_name, tmp_path):
+    fixture = request.getfixturevalue(fixture_name)
+    names = os.listdir(fixture["folder"])
+    assert not any(n.startswith("memory_parallel_rank") for n in names)
+    slices = [n for n in names if n.startswith("memory_parallel_slice")]
+    mp = {"single_ame_v2": 1, "ddp_mp4_v2": 4, "fsdp2_mp2_v2": 2}[fixture_name]
+    assert sorted(slices) == [f"memory_parallel_slice{r}of{mp}.pt" for r in range(mp)]
+    folder = ex.convert_checkpoint(
+        fixture["folder"], fixture["config"], out=str(tmp_path / "export"), cuda=False
+    )
+    logits, loaded = export_logits(folder)
+    assert torch.equal(logits, fixture["logits"])
+    assert loaded.meta["source"]["sidecars"] == "v2"
+
+
+def test_a_v2_sidecar_naming_other_banks_is_refused(single_ame_v2, tmp_path):
+    folder = _copy_checkpoint(single_ame_v2, tmp_path / "step_2")
+    path = os.path.join(folder, "memory_parallel_slice0of1.pt")
+    state = torch.load(path, weights_only=False)
+    first = next(iter(state["banks"]))
+    state["banks"]["renamed.weight"] = state["banks"].pop(first)
+    torch.save(state, path)
+    with pytest.raises(ValueError, match="not the plain model"):
+        ex.convert_checkpoint(folder, single_ame_v2["config"], out=str(tmp_path / "e"))
+
+
+def test_an_incomplete_set_of_v2_slices_is_refused(ddp_mp4_v2, tmp_path):
+    folder = _copy_checkpoint(ddp_mp4_v2, tmp_path / "step_2")
+    os.remove(os.path.join(folder, "memory_parallel_slice2of4.pt"))
+    with pytest.raises(ValueError, match="complete set"):
+        ex.convert_checkpoint(folder, ddp_mp4_v2["config"], out=str(tmp_path / "e"))
