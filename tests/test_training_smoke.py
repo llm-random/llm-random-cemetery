@@ -275,7 +275,23 @@ def test_resuming_reproduces_the_uninterrupted_run(tmp_path):
         name="straight",
         extra=[f"trainer.checkpoint.save.interval={RESUME_AT}"],
     )
-    checkpoint = os.path.join(uninterrupted, f"step_{RESUME_AT}")
+    # A finished run removes its periodic checkpoints once the final one is written
+    # (documents/notes/ame_inference_plan.md, R1), so the mid-run checkpoint comes
+    # from a twin killed right after writing it -- which is also what a continuation
+    # really starts from.
+    from run_helpers import main_py
+
+    killed = str(tmp_path / "killed")
+    main_py(
+        [
+            f"trainer.n_steps={RESUME_STEPS}",
+            "trainer.checkpoint.save.type=nano",
+            f"trainer.checkpoint.save.path={killed}",
+            f"trainer.checkpoint.save.interval={RESUME_AT}",
+        ],
+        stop_after=rf"Checkpoint complete: .*step_{RESUME_AT}\b",
+    )
+    checkpoint = os.path.join(killed, f"step_{RESUME_AT}")
     assert os.path.isdir(checkpoint), f"no mid-run checkpoint at {checkpoint}"
 
     _, output_b = _run(

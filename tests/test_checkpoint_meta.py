@@ -88,34 +88,24 @@ def test_the_manifest_lists_the_files_and_is_written_last(tmp_path):
     reason="local dummy dataset not present (data/ and data_eval/ are gitignored)",
 )
 def test_every_checkpoint_of_a_run_carries_its_config_and_manifest(tmp_path):
-    from conftest import free_port
+    """Periodic and final checkpoints alike. A finished run removes its periodic
+    checkpoints (R1), so they are read from a run killed right after its second
+    one completed, the final one from a run that finished."""
+    from run_helpers import main_py
 
-    save_path = str(tmp_path / "checkpoint")
-    result = subprocess.run(
-        [
-            sys.executable,
-            "-W",
-            "ignore",
-            "main.py",
-            "--config-path",
-            "configs",
-            "--config-name",
-            "tiny_local",
-            "infrastructure.metric_logger.type=stdout",
-            "trainer.n_steps=12",
-            "trainer.checkpoint.save.interval=5",
-            f"trainer.checkpoint.save.path={save_path}",
-            "common.attention.type=ame",
-            "+trainer.mem_parallel_size=1",
-        ],
-        cwd=REPO_ROOT,
-        env={**os.environ, "MASTER_ADDR": "127.0.0.1", "MASTER_PORT": str(free_port())},
-        capture_output=True,
-        text=True,
-        timeout=900,
+    overrides = [
+        "trainer.n_steps=12",
+        "trainer.checkpoint.save.interval=5",
+        "common.attention.type=ame",
+        "+trainer.mem_parallel_size=1",
+    ]
+    killed = str(tmp_path / "killed")
+    main_py(
+        [*overrides, f"trainer.checkpoint.save.path={killed}"],
+        stop_after=r"Checkpoint complete: .*step_10\b",
     )
-    output = result.stdout + result.stderr
-    assert result.returncode == 0, output[-3000:]
+    finished = str(tmp_path / "finished")
+    _, output = main_py([*overrides, f"trainer.checkpoint.save.path={finished}"])
     logged = float(
         re.search(r"final_ce over \d+ samples: ([0-9.eE+-]+)", output).group(1)
     )
@@ -123,16 +113,18 @@ def test_every_checkpoint_of_a_run_carries_its_config_and_manifest(tmp_path):
         ["git", "-C", REPO_ROOT, "rev-parse", "HEAD"], capture_output=True, text=True
     ).stdout.strip()
 
-    folders = sorted(os.listdir(save_path), key=lambda n: int(n.split("_")[1]))
-    assert folders == ["step_5", "step_10", "step_11"]
-    metas = [ck.read_checkpoint_meta(os.path.join(save_path, f)) for f in folders]
+    assert sorted(os.listdir(finished)) == ["step_11"]
+    folders = [
+        os.path.join(killed, "step_5"),
+        os.path.join(killed, "step_10"),
+        os.path.join(finished, "step_11"),
+    ]
+    metas = [ck.read_checkpoint_meta(folder) for folder in folders]
     for folder, meta in zip(folders, metas):
         listed = set(meta["files"])
         assert {"config.yaml", "__training_state_filename.pt"} <= listed, folder
-        assert listed == set(os.listdir(os.path.join(save_path, folder))) - {
-            "meta.json"
-        }
-        assert meta["step"] == int(folder.split("_")[1])
+        assert listed == set(os.listdir(folder)) - {"meta.json"}
+        assert meta["step"] == int(folder.rsplit("_", 1)[1])
         assert meta["n_steps"] == 12
         assert meta["code_commit"] == head
         assert meta["layout"] == {
@@ -144,7 +136,10 @@ def test_every_checkpoint_of_a_run_carries_its_config_and_manifest(tmp_path):
         assert meta["training_numerics"]["device"] == "cpu"
     assert [m["final"] for m in metas] == [False, False, True]
     assert metas[-1]["final_ce"] == logged and metas[0]["final_ce"] is None
-    assert len({m["config_fingerprint"] for m in metas}) == 1
-    config = OmegaConf.load(os.path.join(save_path, "step_11", "config.yaml"))
+    # One run, one fingerprint. The two runs differ in save.path, which is part of
+    # what makes a run.
+    assert metas[0]["config_fingerprint"] == metas[1]["config_fingerprint"]
+    assert metas[1]["config_fingerprint"] != metas[2]["config_fingerprint"]
+    config = OmegaConf.load(os.path.join(finished, "step_11", "config.yaml"))
     assert config.trainer.n_steps == 12
     assert config.common.attention.type == "ame"

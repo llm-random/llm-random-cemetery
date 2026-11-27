@@ -1,4 +1,5 @@
 import os
+import re
 from typing import Optional
 import warnings
 
@@ -123,12 +124,13 @@ def save_training_state(
     step,
     processed_tokens,
     metric_logger=None,
+    folder=None,
 ):
     run_id = None
-    if isinstance(metric_logger, WandbLogger):
+    if isinstance(metric_logger, WandbLogger) and metric_logger.run is not None:
         run_id = metric_logger.run.id
 
-    path = step_checkpoint_path(save_config.path, step)
+    path = folder or step_checkpoint_path(save_config.path, step)
     torch.save(
         {"next_step": step + 1, "run_id": run_id, "processed_tokens": processed_tokens},
         f"{path}/{save_config.training_state_filename}",
@@ -355,3 +357,124 @@ def read_checkpoint_meta(folder) -> Optional[dict]:
         return None
     with open(path, encoding="utf-8") as f:
         return json.load(f)
+
+
+# ---------------------------------------------------------------------------
+# Format 2, the resume checkpoint (documents/notes/ame_inference_plan.md, R1/R2):
+# what a continuation needs beyond the model and optimizers, how a checkpoint is
+# written so a half-written one is never used, and which checkpoints are kept.
+
+RESUME_STATE = "resume_state_rank{rank}.pt"
+TRAINER_STATE = "trainer_state.pt"
+TMP_SUFFIX = ".tmp"
+_STEP_DIR = re.compile(r"step_(\d+)")
+
+
+def rng_state() -> dict:
+    """This process's random state: torch (CPU and every CUDA device), python, numpy."""
+    import random
+
+    import numpy as np
+
+    return {
+        "torch": torch.get_rng_state(),
+        "cuda": torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None,
+        "python": random.getstate(),
+        "numpy": np.random.get_state(),
+    }
+
+
+def set_rng_state(state: dict) -> None:
+    import random
+
+    import numpy as np
+
+    torch.set_rng_state(state["torch"])
+    if state.get("cuda") is not None and torch.cuda.is_available():
+        torch.cuda.set_rng_state_all(state["cuda"])
+    random.setstate(state["python"])
+    np.random.set_state(state["numpy"])
+
+
+def run_checkpoint_dirs(save_path) -> list:
+    """Every `step_*` folder (finished or `.tmp`) this run's checkpoints live in.
+
+    For a Slurm array task that is `<save.path>/*/<task>/`, across job ids: a job
+    resubmitted to continue the run gets a new id but keeps its task. Outside an
+    array get_full_checkpoint_path adds nothing, so it is `<save.path>/` itself.
+    """
+    import glob
+
+    task = os.getenv("SLURM_ARRAY_TASK_ID")
+    if task and os.getenv("SLURM_JOB_ID"):
+        pattern = os.path.join(save_path, "*", task, "step_*")
+    else:
+        pattern = os.path.join(save_path, "step_*")
+    return sorted(glob.glob(pattern))
+
+
+def is_complete(folder, meta=None) -> bool:
+    """A checkpoint folder whose manifest exists and whose files all do, at the
+    sizes the manifest records."""
+    meta = meta if meta is not None else read_checkpoint_meta(folder)
+    if meta is None or meta.get("format") != CHECKPOINT_FORMAT:
+        return False
+    for name, size in (meta.get("files") or {}).items():
+        path = os.path.join(folder, name)
+        if not os.path.isfile(path) or os.path.getsize(path) != size:
+            return False
+    return True
+
+
+def complete_checkpoints(save_path) -> list:
+    """(step, folder, manifest) of every complete checkpoint of this run, oldest
+    first. `.tmp` folders and incomplete ones are never returned."""
+    found = []
+    for folder in run_checkpoint_dirs(save_path):
+        match = _STEP_DIR.fullmatch(os.path.basename(folder))
+        if match is None or not os.path.isdir(folder):
+            continue
+        meta = read_checkpoint_meta(folder)
+        if is_complete(folder, meta):
+            found.append((int(match.group(1)), folder, meta))
+    found.sort(key=lambda item: (item[0], os.path.getmtime(item[1])))
+    return found
+
+
+def same_run(meta, run_id, fingerprint) -> bool:
+    """Whether a manifest belongs to this run: the same W&B run id when there is
+    one, else the same config fingerprint."""
+    saved = (meta.get("wandb") or {}).get("run_id")
+    if run_id is not None or saved is not None:
+        return saved == run_id
+    return meta.get("config_fingerprint") == fingerprint
+
+
+def remove_stale_temporaries(save_path, keep=()) -> list:
+    """Delete `.tmp` folders a failed save left in this run's checkpoint folders."""
+    import shutil
+
+    removed = []
+    for folder in run_checkpoint_dirs(save_path):
+        if folder.endswith(TMP_SUFFIX) and folder not in keep:
+            shutil.rmtree(folder, ignore_errors=True)
+            removed.append(folder)
+            logger.info(f"Removed the unfinished checkpoint {folder}")
+    return removed
+
+
+def rotate_checkpoints(save_path, keep_last, run_id, fingerprint) -> list:
+    """Keep this run's newest `keep_last` periodic checkpoints, delete the older ones.
+    Final checkpoints and other runs' folders are never touched."""
+    import shutil
+
+    periodic = [
+        folder
+        for _, folder, meta in complete_checkpoints(save_path)
+        if not meta.get("final") and same_run(meta, run_id, fingerprint)
+    ]
+    doomed = periodic[: max(0, len(periodic) - keep_last)]
+    for folder in doomed:
+        shutil.rmtree(folder, ignore_errors=True)
+        logger.info(f"Removed the periodic checkpoint {folder} (keep_last={keep_last})")
+    return doomed

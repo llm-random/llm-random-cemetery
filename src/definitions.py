@@ -96,6 +96,10 @@ class CheckpointSaveSchema:
     path: Optional[str] = MISSING
     model_checkpoint_filename: str = MISSING
     training_state_filename: str = MISSING
+    # How many periodic (resume) checkpoints of a run stay on disk; older ones are
+    # deleted once a newer one is complete, and all of them once the final one is
+    # (documents/notes/ame_inference_plan.md, R1).
+    keep_last: int = 2
 
 
 @dataclass
@@ -470,6 +474,12 @@ def validate(cfg) -> None:
     check(
         save_interval >= -1,
         f"trainer.checkpoint.save.interval must be >= -1 (-1 means final-only), got {save_interval!r}",
+    )
+    keep_last = t.checkpoint.save.get("keep_last", 2)
+    check(
+        isinstance(keep_last, int) and keep_last >= 1,
+        f"trainer.checkpoint.save.keep_last must be >= 1 (the newest periodic "
+        f"checkpoint is what a continuation starts from), got {keep_last!r}",
     )
 
     if problems:

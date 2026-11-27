@@ -29,6 +29,7 @@ from omegaconf import OmegaConf
 from src.core import export as ex
 from src.core.checkpointing import step_checkpoint_path
 from src.core.memory_parallel import MemoryParallelController
+from src.core.metric_loggers import AveDiffMetric, AveMetric
 from src.core.model import parameter_groups
 from src.core.trainer import Trainer
 
@@ -143,6 +144,7 @@ def save_like_trainer(
         _save_token_counts = Trainer._save_token_counts
         _checkpoint_meta = Trainer._checkpoint_meta
         _distributed_kind = Trainer._distributed_kind
+        _trainer_state = Trainer._trainer_state
         save_checkpoint = Trainer.save_checkpoint
 
     stub = Stub()
@@ -160,6 +162,8 @@ def save_like_trainer(
     stub.code_commit = None
     stub.autocast_bf16 = False
     stub.device = next(model.parameters()).device
+    stub.loss_averaged_100 = AveMetric(100, "100/train/loss")
+    stub.time_diff_averaged_100 = AveDiffMetric(100, "100/time", 0.0)
     stub.save_checkpoint()
     return step_checkpoint_path(save_path, step)
 

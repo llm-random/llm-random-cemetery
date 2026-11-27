@@ -1,5 +1,6 @@
 import itertools
 import os
+import shutil
 import warnings
 import time
 from contextlib import contextmanager, nullcontext
@@ -30,7 +31,13 @@ import torch.distributed.checkpoint as dcp
 import logging
 
 from src.core.checkpointing import (
+    RESUME_STATE,
+    TMP_SUFFIX,
+    TRAINER_STATE,
     TrainingState,
+    remove_stale_temporaries,
+    rng_state,
+    rotate_checkpoints,
     save_training_state,
     step_checkpoint_path,
     write_checkpoint_meta,
@@ -582,13 +589,16 @@ class Trainer:
                     f"step={step} {parts} step_total={step_total:.1f}"
                 )
 
-            if self._should_save_checkpoint:
-                self.save_checkpoint()
-
             if self._should_evaluate:
                 self.eval()
 
             self.metric_logger.flush()
+
+            # After the step's metrics are out, so a checkpoint sits after
+            # everything its step logged and a continuation logs from the next
+            # step on (documents/notes/ame_inference_plan.md, R1).
+            if self._should_save_checkpoint:
+                self.save_checkpoint()
 
         if torch.cuda.is_available():
             peak_gib = torch.cuda.max_memory_allocated(self.device) / 2**30
@@ -1266,7 +1276,12 @@ class Trainer:
 
     def save_checkpoint(self):
         save_type = self.checkpoint.save.type  # see SUPPORTED_SAVE_TYPES
-        checkpoint_folder = step_checkpoint_path(self.checkpoint.save.path, self.step)
+        # Format 2 (documents/notes/ame_inference_plan.md, R1): every rank writes
+        # into step_<s>.tmp/, and rank 0 writes the manifest last and renames the
+        # folder, so a half-written checkpoint never exists under its final name.
+        final_folder = step_checkpoint_path(self.checkpoint.save.path, self.step)
+        checkpoint_folder = final_folder + TMP_SUFFIX
+        rank = int(os.environ["RANK"])
 
         # Fail before writing anything rather than part-writing a checkpoint.
         self._validate_save_type()
@@ -1282,6 +1297,14 @@ class Trainer:
                 "checkpoint.save.interval: -1, or use save.type='nano' if you need "
                 "intermediate checkpoints."
             )
+
+        if rank == 0:
+            # A .tmp folder is a save that never finished -- this run's, from a job
+            # that died mid-write, or this very step's. Not a checkpoint; cleared
+            # before anyone writes.
+            remove_stale_temporaries(self.checkpoint.save.path)
+        if dist.is_initialized():
+            dist.barrier()
 
         if save_type == "nano":
             # DCP for every model -- FSDP2, FSDP, DDP and plain alike (T3,
@@ -1309,7 +1332,19 @@ class Trainer:
             # was never finished.
             self._banks.save(checkpoint_folder)
 
-        if os.environ["RANK"] == "0":
+        # Every rank's random state, so a continuation draws what this run would
+        # have drawn next.
+        os.makedirs(checkpoint_folder, exist_ok=True)
+        torch.save(
+            {
+                "rank": rank,
+                "world_size": int(os.environ.get("WORLD_SIZE", 1)),
+                "rng": rng_state(),
+            },
+            os.path.join(checkpoint_folder, RESUME_STATE.format(rank=rank)),
+        )
+
+        if rank == 0:
             # Already summed over ranks every step, so rank 0's copy is global.
             self._save_token_counts(checkpoint_folder)
             save_training_state(
@@ -1317,15 +1352,55 @@ class Trainer:
                 step=self.step,
                 processed_tokens=self.processed_tokens,
                 metric_logger=self.metric_logger,
+                folder=checkpoint_folder,
+            )
+            torch.save(
+                self._trainer_state(),
+                os.path.join(checkpoint_folder, TRAINER_STATE),
             )
 
         # The manifest lists every rank's files, so it waits for all of them.
         if dist.is_initialized():
             dist.barrier()
-        if os.environ["RANK"] == "0":
-            write_checkpoint_meta(
+        meta = None
+        if rank == 0:
+            meta = write_checkpoint_meta(
                 checkpoint_folder, self.run_config, self._checkpoint_meta()
             )
+            if os.path.exists(final_folder):
+                # A newer state of the same step (a run continued after its final
+                # checkpoint was written): the old one gives way.
+                shutil.rmtree(final_folder)
+            os.rename(checkpoint_folder, final_folder)
+            logger.info(f"Checkpoint complete: {final_folder}")
+        if dist.is_initialized():
+            dist.barrier()
+
+        if rank == 0:
+            run = getattr(self.metric_logger, "run", None)
+            run_id = (
+                run.id if isinstance(self.metric_logger, WandbLogger) and run else None
+            )
+            # After the final checkpoint the periodic ones are spent; before it,
+            # the newest keep_last stay for a continuation to start from.
+            keep_last = 0 if meta["final"] else self.checkpoint.save.get("keep_last", 2)
+            rotate_checkpoints(
+                self.checkpoint.save.path,
+                keep_last,
+                run_id,
+                meta["config_fingerprint"],
+            )
+
+    def _trainer_state(self) -> dict:
+        """What a continuation needs that no other file of the checkpoint holds:
+        the 100-step averages' partial windows (logged every 100 steps, so a
+        continuation that restarted them would log a different number)."""
+        return {
+            "step": self.step,
+            "processed_tokens": self.processed_tokens,
+            "loss_window": list(self.loss_averaged_100.metric_stack),
+            "time_window": list(self.time_diff_averaged_100.metric_stack),
+        }
 
     def _checkpoint_meta(self) -> dict:
         """The manifest's fields beside the config and the file list."""
