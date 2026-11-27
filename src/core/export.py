@@ -169,19 +169,24 @@ def training_numerics(
 ) -> dict:
     """How a run computed, for `load_export(numerics="as_trained")`.
 
+    What is recorded is what took effect, not what the config asked for: without
+    CUDA, setup_distributed_training leaves the model unwrapped and the trainer's
+    autocast is CUDA autocast, so a CPU run computed in fp32 whatever its config says.
+
     `bank_compute_dtype` is the memory-parallel controller's compute dtype when it is
     known (the trainer passes the controller's own). Otherwise it is derived the way
     main.build_memory_parallel_controller chose it: bf16 when the run computed in bf16
     on CUDA (FSDP2 or autocast_bf16), else fp32.
     """
     trainer = config.get("trainer") or {}
-    kind = distributed_kind(config)
-    autocast_bf16 = bool(trainer.get("autocast_bf16", False))
+    kind = distributed_kind(config) if cuda else None
+    autocast_bf16 = bool(trainer.get("autocast_bf16", False)) and cuda
     mem_parallel_size = trainer.get("mem_parallel_size") or None
     if mem_parallel_size and bank_compute_dtype is None:
         bf16_stack = cuda and (kind == "fsdp2" or autocast_bf16)
         bank_compute_dtype = "bfloat16" if bf16_stack else "float32"
     return {
+        "device": "cuda" if cuda else "cpu",
         "world_size": world_size,
         "distributed": kind,
         "mem_parallel_size": mem_parallel_size,
