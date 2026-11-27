@@ -127,6 +127,13 @@ class CheckpointSchema:
     # values; `rewind` replaces everything after the checkpoint's step, once W&B
     # enables rewind (private preview) for the entity.
     wandb_continuation: str = "keep"
+    # Stop cleanly -- save a resume checkpoint and exit 0 -- this many minutes
+    # before the Slurm job's time limit (R5). A STOP file in the run's working
+    # directory, STOP_<job id>, SIGTERM or SIGUSR1 stop the same way.
+    stop_margin_min: int = 10
+    # After a clean stop, exp.job requeues its own job, which continues the run
+    # (with resume: auto) under the same job id.
+    requeue: bool = False
 
 
 @dataclass
@@ -498,6 +505,16 @@ def validate(cfg) -> None:
         not resume or t.checkpoint.save.path is not None,
         "trainer.checkpoint.resume needs trainer.checkpoint.save.path: a run "
         "continues from its own checkpoints",
+    )
+    margin = t.checkpoint.get("stop_margin_min", 10)
+    check(
+        isinstance(margin, int) and margin >= 0,
+        f"trainer.checkpoint.stop_margin_min must be >= 0, got {margin!r}",
+    )
+    check(
+        not t.checkpoint.get("requeue", False) or bool(t.checkpoint.get("resume")),
+        "trainer.checkpoint.requeue needs trainer.checkpoint.resume (auto): a "
+        "requeued job must pick the run up, not start it over",
     )
     continuation = t.checkpoint.get("wandb_continuation", "keep")
     check(

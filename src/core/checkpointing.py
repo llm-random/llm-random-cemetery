@@ -573,3 +573,148 @@ def resume_problems(folder, config, code_commit, allow=()) -> list:
                 + "; resume_allow: [<key>, ...] admits deliberate changes"
             )
     return problems
+
+
+# ---------------------------------------------------------------------------
+# Stopping cleanly and continuing (R5).
+
+STOP_FILE = "STOP"  # in the run's working directory: stops every task running there
+STOP_JOB_FILE = "STOP_{job}"  # stops one job; exp.job's USR1 trap writes it
+REQUEUE_FILE = "REQUEUE_{job}"  # tells exp.job to requeue its job after a clean stop
+_DEAD_JOB_STATES = {
+    "COMPLETED",
+    "FAILED",
+    "CANCELLED",
+    "TIMEOUT",
+    "NODE_FAIL",
+    "PREEMPTED",
+    "OUT_OF_MEMORY",
+    "BOOT_FAIL",
+    "DEADLINE",
+}
+
+
+def job_end_time() -> Optional[float]:
+    """When this Slurm job's time limit ends, in epoch seconds; None outside Slurm.
+
+    SLURM_JOB_END_TIME where Slurm sets it, else `squeue -o %e` (local time)."""
+    import subprocess
+    import time
+
+    value = os.environ.get("SLURM_JOB_END_TIME")
+    if value:
+        try:
+            return float(value)
+        except ValueError:
+            pass
+    job = os.environ.get("SLURM_JOB_ID")
+    if not job:
+        return None
+    try:
+        out = subprocess.run(
+            ["squeue", "-h", "-j", job, "-o", "%e"],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        ).stdout.strip()
+        return time.mktime(time.strptime(out, "%Y-%m-%dT%H:%M:%S"))
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+
+
+def job_alive(job_id) -> Optional[bool]:
+    """Whether Slurm still has job `job_id` pending or running; None if unknown."""
+    import subprocess
+
+    try:
+        result = subprocess.run(
+            ["squeue", "-h", "-j", str(job_id), "-o", "%T"],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    states = {line.strip() for line in result.stdout.splitlines() if line.strip()}
+    if result.returncode != 0 and not states:
+        # squeue errors for a job it no longer knows: finished long ago.
+        return False
+    return bool(states - _DEAD_JOB_STATES)
+
+
+def running_marker_path(save_path) -> str:
+    task = os.getenv("SLURM_ARRAY_TASK_ID")
+    name = (
+        f"RUNNING_task{task}.json"
+        if task and os.getenv("SLURM_JOB_ID")
+        else "RUNNING.json"
+    )
+    return os.path.join(save_path, name)
+
+
+def _pid_alive(pid) -> bool:
+    try:
+        os.kill(int(pid), 0)
+    except (OSError, ValueError, TypeError):
+        return False
+    return True
+
+
+def claim_run(save_path) -> str:
+    """Mark this job as the one working on the run, or refuse if another is.
+
+    The marker sits beside the run's checkpoints (one per array task). A marker
+    left by a job that is gone -- killed, or this same job before a requeue -- is
+    stale and is taken over."""
+    import datetime
+    import json
+    import socket
+
+    path = running_marker_path(save_path)
+    me = {
+        "job_id": os.getenv("SLURM_JOB_ID"),
+        "task": os.getenv("SLURM_ARRAY_TASK_ID"),
+        "host": socket.gethostname(),
+        "pid": os.getpid(),
+        "started": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+    }
+    if os.path.exists(path):
+        with open(path, encoding="utf-8") as f:
+            other = json.load(f)
+        if other.get("job_id") and other["job_id"] != me["job_id"]:
+            if job_alive(other["job_id"]):
+                raise RuntimeError(
+                    f"job {other['job_id']} is already working on this run ({path}); "
+                    "two jobs would write the same checkpoints and W&B run"
+                )
+        elif (
+            not other.get("job_id")
+            and other.get("host") == me["host"]
+            and other.get("pid") != me["pid"]
+            and _pid_alive(other.get("pid"))
+        ):
+            raise RuntimeError(
+                f"process {other['pid']} on this host is already working on this "
+                f"run ({path})"
+            )
+        logger.info(f"Taking over the run from a job that is gone ({other})")
+    os.makedirs(save_path, exist_ok=True)
+    with open(path + ".tmp", "w", encoding="utf-8") as f:
+        json.dump(me, f, indent=2)
+    os.replace(path + ".tmp", path)
+    return path
+
+
+def release_run(path) -> None:
+    """Remove this process's running marker (and only its own)."""
+    import json
+
+    if not path or not os.path.exists(path):
+        return
+    try:
+        with open(path, encoding="utf-8") as f:
+            owner = json.load(f)
+    except (OSError, ValueError):
+        return
+    if owner.get("pid") == os.getpid():
+        os.remove(path)

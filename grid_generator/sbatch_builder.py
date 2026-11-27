@@ -46,8 +46,42 @@ def create_program_call(config_folder):
     ]
 
 
+def wrap_for_requeue(program_call: list[str]) -> list[str]:
+    """Run the program so a clean stop can requeue the job
+    (documents/notes/ame_inference_plan.md, R5).
+
+    srun runs in the background so the batch shell can take SIGUSR1 (sent with
+    `scancel --batch --signal=USR1 <job>`, or by `--signal=B:USR1@<s>`) and turn it
+    into STOP_<job id>, which the trainer checks every step; torchrun itself would
+    die of a USR1. After a clean stop the trainer leaves REQUEUE_<job id>, and the
+    job requeues itself: same job id, and `resume: auto` picks the run up.
+    """
+    call = list(program_call)
+    call[-1] = call[-1] + " &"
+    return [
+        "trap 'touch \"STOP_${SLURM_JOB_ID}\"' USR1",
+        *call,
+        "SRUN_PID=$!",
+        "# A trapped signal interrupts wait; keep waiting until srun is done.",
+        "while true; do",
+        '    wait "${SRUN_PID}"; STATUS=$?',
+        '    kill -0 "${SRUN_PID}" 2>/dev/null || break',
+        "done",
+        'if [ -f "REQUEUE_${SLURM_JOB_ID}" ]; then',
+        '    rm -f "REQUEUE_${SLURM_JOB_ID}"',
+        '    scontrol requeue "${SLURM_JOB_ID}"',
+        "fi",
+        'exit "${STATUS}"',
+    ]
+
+
 def generate_sbatch_script(
-    slurm_config, config_folder, n_experiments, max_concurrent_jobs, script
+    slurm_config,
+    config_folder,
+    n_experiments,
+    max_concurrent_jobs,
+    script,
+    requeue=False,
 ) -> list[str]:
     lines = ["#!/bin/bash -l", ""]
 
@@ -62,6 +96,8 @@ def generate_sbatch_script(
     lines.append(f"#SBATCH --array={array_spec}")
 
     lines.extend(slurm_parameters)
+    if requeue:
+        lines.append("#SBATCH --requeue")
 
     if script is not None and script != []:
         lines.extend(["", "#---------- SCRIPT ----------"])
@@ -69,7 +105,8 @@ def generate_sbatch_script(
         lines.extend(["#-------- SCRIPT END --------", ""])
 
     lines.extend(create_master_node_configuration())
-    lines.extend(create_program_call(config_folder))
+    program_call = create_program_call(config_folder)
+    lines.extend(wrap_for_requeue(program_call) if requeue else program_call)
 
     with open("exp.job", "w") as f:
         f.write("\n".join(lines))

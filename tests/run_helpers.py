@@ -16,9 +16,23 @@ REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
 def main_py(
-    overrides, stop_after=None, timeout=900, env=None, check=True, logger="stdout"
+    overrides,
+    stop_after=None,
+    timeout=900,
+    env=None,
+    check=True,
+    logger="stdout",
+    sig=signal.SIGKILL,
+    cwd=None,
 ):
-    """Run main.py on tiny_local with `overrides`; return (returncode, output)."""
+    """Run main.py on tiny_local with `overrides`; return (returncode, output).
+
+    With `stop_after`, the process gets `sig` on the first matching line: SIGKILL
+    ends it there; another signal (SIGUSR1, SIGTERM) lets it react, and the output
+    is read on to its end. `cwd` runs it elsewhere than the repo root -- a folder
+    holding `data` and `data_eval` (see `scratch_dir`) -- so files it writes in its
+    working directory stay out of the repo.
+    """
     from conftest import free_port
 
     environment = {
@@ -32,9 +46,9 @@ def main_py(
         sys.executable,
         "-W",
         "ignore",
-        "main.py",
+        os.path.join(REPO_ROOT, "main.py"),
         "--config-path",
-        "configs",
+        os.path.join(REPO_ROOT, "configs"),
         "--config-name",
         "tiny_local",
         f"infrastructure.metric_logger.type={logger}",
@@ -43,7 +57,7 @@ def main_py(
     if stop_after is None:
         result = subprocess.run(
             command,
-            cwd=REPO_ROOT,
+            cwd=cwd or REPO_ROOT,
             env=environment,
             capture_output=True,
             text=True,
@@ -57,18 +71,20 @@ def main_py(
     pattern = re.compile(stop_after)
     process = subprocess.Popen(
         command,
-        cwd=REPO_ROOT,
+        cwd=cwd or REPO_ROOT,
         env=environment,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,
     )
-    lines = []
+    lines, sent = [], False
     for line in process.stdout:
         lines.append(line)
-        if pattern.search(line):
-            process.send_signal(signal.SIGKILL)
-            break
+        if not sent and pattern.search(line):
+            process.send_signal(sig)
+            sent = True
+            if sig == signal.SIGKILL:
+                break
     process.wait(timeout=timeout)
     output = "".join(lines)
     assert pattern.search(
@@ -85,3 +101,12 @@ def losses_by_step(output):
         if match:
             found[int(match.group(1))] = match.group(2)
     return found
+
+
+def scratch_dir(tmp_path):
+    """A working directory for main.py outside the repo, with its data."""
+    folder = tmp_path / "workdir"
+    folder.mkdir()
+    for name in ("data", "data_eval"):
+        os.symlink(os.path.join(REPO_ROOT, name), folder / name)
+    return str(folder)

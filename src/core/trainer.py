@@ -1,5 +1,6 @@
 import itertools
 import os
+import signal
 import shutil
 import warnings
 import time
@@ -36,6 +37,12 @@ from src.core.checkpointing import (
     TRAINER_STATE,
     TrainingState,
     remove_stale_temporaries,
+    REQUEUE_FILE,
+    STOP_FILE,
+    STOP_JOB_FILE,
+    claim_run,
+    job_end_time,
+    release_run,
     rng_state,
     rotate_checkpoints,
     set_rng_state,
@@ -370,6 +377,8 @@ class Trainer:
         # and the scheduler do not carry comes back here; the random state comes
         # back when train() starts.
         self._resume_folder = None
+        self._last_saved_step = None
+        self._stopped = False
         load = self.checkpoint.get("load") if self.checkpoint is not None else None
         folder = load.get("path") if load is not None else None
         if (
@@ -530,6 +539,7 @@ class Trainer:
     def train(self):
         self._timers = LoopTimers(self.profile_timers)
         self._restore_random_state()
+        self._begin_run()
         batches = iter(self._batches_from_start_step())
         for step in range(self.start_step, self.n_steps):
             self._kernel_profile_tick(step)
@@ -624,6 +634,14 @@ class Trainer:
             if self._should_save_checkpoint:
                 self.save_checkpoint()
 
+            if self._stop_requested():
+                self._stop_cleanly()
+                break
+
+        if self._stopped:
+            self._end_run()
+            return
+
         if torch.cuda.is_available():
             peak_gib = torch.cuda.max_memory_allocated(self.device) / 2**30
             self.metric_logger.log("train/max_memory_gib", peak_gib)
@@ -633,6 +651,87 @@ class Trainer:
 
         if self._should_save_final_checkpoint:
             self.save_final_checkpoint()
+        self._end_run()
+
+    # ---- stopping cleanly and continuing (R5) --------------------------------
+
+    def _begin_run(self):
+        """Claim the run, and arrange to stop cleanly before the job's time limit
+        or on SIGTERM / SIGUSR1 / a stop file (documents/notes/ame_inference_plan.md,
+        R5). Only when checkpoints are written: a stop is a save and an exit."""
+        self._stopped = False
+        self._stop_reason = None
+        self._signal_received = None
+        self._running_marker = None
+        self._deadline = None
+        self._previous_handlers = {}
+        save = self.checkpoint.get("save") if self.checkpoint is not None else None
+        self._stop_enabled = save is not None and save.get("path") is not None
+        if not self._stop_enabled:
+            return
+        if int(os.environ.get("RANK", 0)) == 0:
+            self._running_marker = claim_run(save.path)
+            end = job_end_time()
+            if end is not None:
+                margin = 60 * self.checkpoint.get("stop_margin_min", 10)
+                self._deadline = end - margin
+                logger.info(
+                    f"Will stop cleanly {margin // 60} min before the time limit"
+                )
+        for sig in (signal.SIGTERM, signal.SIGUSR1):
+            try:
+                self._previous_handlers[sig] = signal.signal(sig, self._on_signal)
+            except ValueError:
+                pass  # not the main thread
+
+    def _on_signal(self, signum, _frame):
+        self._signal_received = signal.Signals(signum).name
+
+    def _stop_requested(self) -> bool:
+        """Whether to stop after this step. Any rank may have the reason (a
+        signal reaches every rank, files and the deadline are rank 0's), so it is
+        agreed on with one small all-reduce. Never at the last step: the run
+        finishes instead."""
+        if not self._stop_enabled or self.step >= self.n_steps - 1:
+            return False
+        reason = self._signal_received
+        if reason is None and int(os.environ.get("RANK", 0)) == 0:
+            job = os.environ.get("SLURM_JOB_ID")
+            if os.path.exists(STOP_FILE):
+                reason = "STOP file"
+            elif job and os.path.exists(STOP_JOB_FILE.format(job=job)):
+                reason = STOP_JOB_FILE.format(job=job)
+            elif self._deadline is not None and time.time() >= self._deadline:
+                reason = "time limit"
+        self._stop_reason = reason
+        flag = 1 if reason else 0
+        if dist.is_initialized():
+            agreed = torch.tensor([flag], device=self.device)
+            dist.all_reduce(agreed, op=dist.ReduceOp.MAX)
+            flag = int(agreed.item())
+        return bool(flag)
+
+    def _stop_cleanly(self):
+        """Save a resume checkpoint unless this step's is already written, and
+        leave word for exp.job to requeue the job (trainer.checkpoint.requeue)."""
+        if self._last_saved_step != self.step:
+            self.save_checkpoint()
+        if int(os.environ.get("RANK", 0)) == 0:
+            reason = self._stop_reason or "a signal on another rank"
+            job = os.environ.get("SLURM_JOB_ID")
+            if job:
+                stop_job = STOP_JOB_FILE.format(job=job)
+                if os.path.exists(stop_job):
+                    os.remove(stop_job)  # or the requeued job would stop at once
+                if self.checkpoint.get("requeue", False) and reason != "STOP file":
+                    open(REQUEUE_FILE.format(job=job), "w").close()
+            logger.info(f"Stopped for continuation after step {self.step} ({reason})")
+        self._stopped = True
+
+    def _end_run(self):
+        for sig, handler in self._previous_handlers.items():
+            signal.signal(sig, handler)
+        release_run(self._running_marker)
 
     def final_eval(self):
         """Score the held-out set once, after training, and log it as `final_ce`.
@@ -1415,6 +1514,7 @@ class Trainer:
                 shutil.rmtree(final_folder)
             os.rename(checkpoint_folder, final_folder)
             logger.info(f"Checkpoint complete: {final_folder}")
+        self._last_saved_step = self.step
         if dist.is_initialized():
             dist.barrier()
 
