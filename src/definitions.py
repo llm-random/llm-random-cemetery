@@ -122,6 +122,11 @@ class CheckpointSchema:
     # What a continuation may change: `layout` (another GPU layout -- continues,
     # but not bitwise), `code` (another commit), or dotted config keys.
     resume_allow: List[str] = field(default_factory=list)
+    # How a continuation treats the run's W&B history (R3): `keep` reopens the run
+    # and leaves the rows it holds -- the redone steps keep the failed job's
+    # values; `rewind` replaces everything after the checkpoint's step, once W&B
+    # enables rewind (private preview) for the entity.
+    wandb_continuation: str = "keep"
 
 
 @dataclass
@@ -493,6 +498,12 @@ def validate(cfg) -> None:
         not resume or t.checkpoint.save.path is not None,
         "trainer.checkpoint.resume needs trainer.checkpoint.save.path: a run "
         "continues from its own checkpoints",
+    )
+    continuation = t.checkpoint.get("wandb_continuation", "keep")
+    check(
+        continuation in ("keep", "rewind"),
+        "trainer.checkpoint.wandb_continuation must be 'keep' or 'rewind', got "
+        f"{continuation!r}",
     )
     allow = list(t.checkpoint.get("resume_allow") or [])
     check(

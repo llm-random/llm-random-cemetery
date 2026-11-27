@@ -1334,6 +1334,12 @@ class Trainer:
                 "intermediate checkpoints."
             )
 
+        # Everything this step logged reaches W&B before the checkpoint exists, so
+        # the checkpoint's row is never one W&B lacks (R3).
+        commit = getattr(self.metric_logger, "commit", None)
+        if commit is not None:
+            commit()
+
         if rank == 0:
             # A .tmp folder is a save that never finished -- this run's, from a job
             # that died mid-write, or this very step's. Not a checkpoint; cleared
@@ -1469,7 +1475,9 @@ class Trainer:
                 "entity": run.entity,
                 "project": run.project,
                 "run_id": run.id,
-                "step": None,
+                # The last W&B row this checkpoint covers: W&B's step is the
+                # training step, and save_checkpoint commits it first (R3).
+                "step": self.step,
             }
         final = self.step >= self.n_steps - 1
         return {

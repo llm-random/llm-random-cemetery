@@ -456,6 +456,15 @@ class _FakeWandbConfig:
     def update(self, values, **_kwargs):
         self.updates.append(dict(values))
 
+    def get(self, key, default=None):
+        # wandb's Config is read as well as written: run_env_history appends to the
+        # list a continued run already holds (documents/notes/ame_inference_plan.md,
+        # R3).
+        for update in reversed(self.updates):
+            if key in update:
+                return update[key]
+        return default
+
 
 class _FakeWandbRun:
     def __init__(self):

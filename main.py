@@ -16,6 +16,7 @@ from src.core.checkpointing import (
     load_checkpoint_from_file,
     load_training_state,
     get_full_checkpoint_path,
+    read_checkpoint_meta,
     resume_problems,
 )
 from src.core.memory_parallel import (
@@ -393,8 +394,13 @@ def prepare_resume(cfg) -> Optional[str]:
 
 
 def initialize_training_components(cfg: RootSchema, metric_logger=None):
-    prepare_resume(cfg)
+    resume_folder = prepare_resume(cfg)
     training_state = load_training_state(cfg.trainer.checkpoint.load)
+    # The step the continued checkpoint was taken at, for the W&B continuation
+    # (documents/notes/ame_inference_plan.md, R3).
+    continue_from_step = None
+    if resume_folder is not None:
+        continue_from_step = (read_checkpoint_meta(resume_folder) or {}).get("step")
 
     if metric_logger is None:
         metric_logger = get_metric_logger(
@@ -402,14 +408,20 @@ def initialize_training_components(cfg: RootSchema, metric_logger=None):
             tracker_run_id=training_state["run_id"],
             # cast: the runtime object is a DictConfig; RootSchema is Pylance sugar.
             full_config=cast(DictConfig, cfg),
+            continue_from_step=continue_from_step,
+            continuation=cfg.trainer.checkpoint.get("wandb_continuation", "keep"),
         )
 
     # cast: validate() has already rejected a null/negative learning_rate.
     learning_rate, exp_lr = solve_config_lr(cast(float, cfg.trainer.learning_rate))
 
-    if isinstance(metric_logger, WandbLogger) and (
-        training_state["run_id"] is None
-        or cfg.infrastructure.metric_logger.new_wandb_job
+    if (
+        isinstance(metric_logger, WandbLogger)
+        and resume_folder is None
+        and (
+            training_state["run_id"] is None
+            or cfg.infrastructure.metric_logger.new_wandb_job
+        )
     ):
         # config, not log: every one of these is a run *input*, fixed before step 0
         # and never updated again. run.log() files a value in the history, where

@@ -136,14 +136,15 @@ def test_config_differences_are_listed_and_allowed_only_by_name(tmp_path, one_pr
     assert ck.resume_problems(folder, moved, "abc") == []
 
 
-def test_a_new_wandb_run_is_never_a_continuation(tmp_path, one_process):
+def test_new_wandb_job_does_not_block_a_continuation(tmp_path, one_process):
+    """new_wandb_job is set by the global default (configs/_misc/default.yaml) and
+    is about starting from loaded weights; a continuation continues its W&B run
+    regardless (src/core/metric_loggers.get_metric_logger), so it is no reason
+    to refuse one."""
     folder = checkpoint(str(tmp_path / "step_4"), 4)
     fresh = json.loads(json.dumps(CONFIG))
     fresh["infrastructure"]["metric_logger"]["new_wandb_job"] = True
-    problems = ck.resume_problems(
-        folder, fresh, "abc", allow=["layout", "code", "infrastructure"]
-    )
-    assert len(problems) == 1 and "new_wandb_job" in problems[0]
+    assert ck.resume_problems(folder, fresh, "abc") == []
 
 
 def test_the_layout_is_what_takes_effect(monkeypatch):
@@ -171,7 +172,7 @@ def test_resume_auto_picks_a_killed_run_up(tmp_path):
         "trainer.n_steps=12",
         "trainer.checkpoint.save.interval=4",
         f"trainer.checkpoint.save.path={save_path}",
-        "+trainer.checkpoint.resume=auto",
+        "trainer.checkpoint.resume=auto",
         "common.attention.type=ame",
         "+trainer.mem_parallel_size=1",
     ]

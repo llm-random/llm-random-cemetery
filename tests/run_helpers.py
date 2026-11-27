@@ -15,7 +15,9 @@ import sys
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
-def main_py(overrides, stop_after=None, timeout=900, env=None, check=True):
+def main_py(
+    overrides, stop_after=None, timeout=900, env=None, check=True, logger="stdout"
+):
     """Run main.py on tiny_local with `overrides`; return (returncode, output)."""
     from conftest import free_port
 
@@ -35,7 +37,7 @@ def main_py(overrides, stop_after=None, timeout=900, env=None, check=True):
         "configs",
         "--config-name",
         "tiny_local",
-        "infrastructure.metric_logger.type=stdout",
+        f"infrastructure.metric_logger.type={logger}",
         *overrides,
     ]
     if stop_after is None:

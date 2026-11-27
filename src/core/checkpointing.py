@@ -572,10 +572,4 @@ def resume_problems(folder, config, code_commit, allow=()) -> list:
                 + (f" (+{len(keys) - 12} more)" if len(keys) > 12 else "")
                 + "; resume_allow: [<key>, ...] admits deliberate changes"
             )
-    metric_logger = (config.get("infrastructure") or {}).get("metric_logger") or {}
-    if metric_logger.get("new_wandb_job") and (meta.get("wandb") or {}).get("run_id"):
-        problems.append(
-            "infrastructure.metric_logger.new_wandb_job is set, but a continuation "
-            "continues its run; load the weights with checkpoint.load instead"
-        )
     return problems
