@@ -1,12 +1,12 @@
 import os
 import hydra
 import yaml
-from src.core.utils import solve_config_lr
+from src.core.utils import git_commit, solve_config_lr
 from src.core.distributed_training import setup_distributed_training
 import resolver as _  # noqa: F401  side-effect import: registers OmegaConf resolvers
 import logging
 from typing import cast
-from omegaconf import DictConfig
+from omegaconf import DictConfig, OmegaConf
 
 import torch
 import torch.distributed as dist
@@ -489,6 +489,9 @@ def run(cfg: RootSchema, metric_logger=None):
             scheduler=scheduler,
             training_state=training_state,
             metric_logger=metric_logger,
+            # Written beside every checkpoint, so it says what produced it.
+            run_config=OmegaConf.to_container(cfg, resolve=True),
+            code_commit=git_commit(os.getcwd()),
         ).train()
 
         # TODO

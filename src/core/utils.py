@@ -33,3 +33,25 @@ def solve_config_lr(
         ret_lr = 2**-config_lr
         ret_exp_lr = config_lr
     return ret_lr, ret_exp_lr
+
+
+def git_commit(directory):
+    """The commit checked out in `directory`, or None (not a repo, git missing).
+
+    A cluster run's working directory is its experiment dir, a shallow clone of the
+    snapshot branch run_exp.py pushed, so this names the code that ran.
+    """
+    import subprocess
+
+    if not directory:
+        return None
+    try:
+        result = subprocess.run(
+            ["git", "-C", directory, "rev-parse", "HEAD"],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return result.stdout.strip() if result.returncode == 0 else None

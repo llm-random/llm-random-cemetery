@@ -1,4 +1,6 @@
 import os
+from typing import Optional
+
 import torch
 from torch.distributed.fsdp import FullyShardedDataParallel as FSDP
 from torch.distributed.checkpoint.stateful import Stateful
@@ -178,3 +180,117 @@ def load_checkpoint_from_file(load_config, model, optimizer, scheduler):
         banks = get_controller(model)
         if banks is not None:
             banks.load(checkpoint_path, with_optimizer=not only_weights)
+
+
+# ---------------------------------------------------------------------------
+# The checkpoint manifest (documents/notes/ame_inference_plan.md, T1 and format 2):
+# config.yaml and meta.json beside every checkpoint, meta.json written last, after
+# every rank's files exist, so it can list them.
+
+CHECKPOINT_FORMAT = "nano-checkpoint"
+CHECKPOINT_FORMAT_VERSION = 2
+CONFIG_FILE = "config.yaml"
+META_FILE = "meta.json"
+
+# What a continuation may change without being a different run: where it loads
+# from, how it continues, and the infrastructure it runs on (cluster paths, the
+# metric logger, Slurm settings).
+FINGERPRINT_EXCLUDE = (
+    "trainer.checkpoint.load",
+    "trainer.checkpoint.resume",
+    "trainer.checkpoint.resume_allow",
+    "infrastructure",
+)
+
+
+def _without(config, dotted_keys):
+    import copy
+
+    pruned = copy.deepcopy(config)
+    for dotted in dotted_keys:
+        node, parts = pruned, dotted.split(".")
+        for part in parts[:-1]:
+            node = node.get(part) if isinstance(node, dict) else None
+            if node is None:
+                break
+        if isinstance(node, dict):
+            node.pop(parts[-1], None)
+    return pruned
+
+
+def config_fingerprint(config) -> Optional[str]:
+    """A hash of the resolved config, without the keys a continuation may change."""
+    import hashlib
+    import json
+
+    if config is None:
+        return None
+    blob = json.dumps(
+        _without(config, FINGERPRINT_EXCLUDE), sort_keys=True, default=str
+    )
+    return hashlib.sha256(blob.encode()).hexdigest()
+
+
+def config_differences(a, b, exclude=FINGERPRINT_EXCLUDE) -> list:
+    """Dotted keys whose values differ between two configs (excluded keys left out)."""
+
+    def flatten(node, prefix=""):
+        if isinstance(node, dict):
+            out = {}
+            for key, value in node.items():
+                out.update(flatten(value, f"{prefix}{key}."))
+            return out
+        return {prefix[:-1]: node}
+
+    flat_a = flatten(_without(a, exclude))
+    flat_b = flatten(_without(b, exclude))
+    return sorted(
+        key
+        for key in set(flat_a) | set(flat_b)
+        if flat_a.get(key, "<missing>") != flat_b.get(key, "<missing>")
+    )
+
+
+def write_checkpoint_meta(folder, config, meta) -> dict:
+    """config.yaml, then meta.json listing every file in `folder` with its size.
+
+    Called on rank 0 once every rank has written its part; meta.json is the last file
+    written, so a folder whose meta.json is missing is incomplete by construction.
+    """
+    import datetime
+    import json
+
+    from omegaconf import OmegaConf
+
+    if config is not None:
+        with open(os.path.join(folder, CONFIG_FILE), "w", encoding="utf-8") as f:
+            f.write(OmegaConf.to_yaml(OmegaConf.create(config)))
+    files = {
+        name: os.path.getsize(os.path.join(folder, name))
+        for name in sorted(os.listdir(folder))
+        if name != META_FILE and os.path.isfile(os.path.join(folder, name))
+    }
+    record = {
+        "format": CHECKPOINT_FORMAT,
+        "format_version": CHECKPOINT_FORMAT_VERSION,
+        **meta,
+        "config_fingerprint": config_fingerprint(config),
+        "files": files,
+        "created_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+    }
+    temporary = os.path.join(folder, META_FILE + ".tmp")
+    with open(temporary, "w", encoding="utf-8") as f:
+        json.dump(record, f, indent=2)
+    os.replace(temporary, os.path.join(folder, META_FILE))
+    return record
+
+
+def read_checkpoint_meta(folder) -> Optional[dict]:
+    """The manifest of a checkpoint folder, or None when it has none."""
+    import json
+
+    path = os.path.join(folder, META_FILE)
+    if not os.path.exists(path):
+        return None
+    with open(path, encoding="utf-8") as f:
+        return json.load(f)

@@ -32,8 +32,14 @@ from src.core.checkpointing import (
     TrainingState,
     save_training_state,
     step_checkpoint_path,
+    write_checkpoint_meta,
 )
-from src.core.metric_loggers import AveDiffMetric, AveMetric, MetricLogger
+from src.core.metric_loggers import (
+    AveDiffMetric,
+    AveMetric,
+    MetricLogger,
+    WandbLogger,
+)
 from src.core.memory_parallel import get_controller
 from src.core.mfu import model_flops_per_token, peak_flops_bf16
 from src.core.utils import create_batch_fingerprint
@@ -265,6 +271,12 @@ class Trainer:
     # only matters for a memory-parallel controller, which this class steps
     # with the backbone's lr every step -- see _bank_lr.
     bank_lr_ratio: float = 4.0
+    # Passed by main.py, not read from the trainer config: the run's resolved config
+    # and the commit of the code running it. Written beside every checkpoint
+    # (config.yaml, meta.json) so a checkpoint says what produced it
+    # (documents/notes/ame_inference_plan.md, T1).
+    run_config: Optional[dict] = None
+    code_commit: Optional[str] = None
 
     # Checkpoint save types this trainer can actually write. Subclasses widen this;
     # anything outside it is rejected before training starts.
@@ -664,6 +676,8 @@ class Trainer:
         logger.info(f"final_ce over {int(n_samples.item())} samples: {final_ce}")
         self.metric_logger.log("final_ce", final_ce)
         self.metric_logger.flush()
+        # Kept for the final checkpoint's manifest, which is written after this.
+        self.final_ce = final_ce
 
     def save_final_checkpoint(self):
         """Write the checkpoint that is produced once, when training ends.
@@ -1311,3 +1325,67 @@ class Trainer:
                 processed_tokens=self.processed_tokens,
                 metric_logger=self.metric_logger,
             )
+
+        # The manifest lists every rank's files, so it waits for all of them.
+        if dist.is_initialized():
+            dist.barrier()
+        if os.environ["RANK"] == "0":
+            write_checkpoint_meta(
+                checkpoint_folder, self.run_config, self._checkpoint_meta()
+            )
+
+    def _checkpoint_meta(self) -> dict:
+        """The manifest's fields beside the config and the file list."""
+        world_size = int(os.environ.get("WORLD_SIZE", 1))
+        local_world = int(os.environ.get("LOCAL_WORLD_SIZE", world_size) or 1)
+        wandb = None
+        run = getattr(self.metric_logger, "run", None)
+        if isinstance(self.metric_logger, WandbLogger) and run is not None:
+            wandb = {
+                "entity": run.entity,
+                "project": run.project,
+                "run_id": run.id,
+                "step": None,
+            }
+        final = self.step >= self.n_steps - 1
+        return {
+            "step": self.step,
+            "n_steps": self.n_steps,
+            "processed_tokens": self.processed_tokens,
+            "final": final,
+            "final_ce": getattr(self, "final_ce", None) if final else None,
+            "wandb": wandb,
+            "code_commit": self.code_commit,
+            "layout": {
+                "world_size": world_size,
+                "nnodes": max(1, world_size // max(1, local_world)),
+                "distributed": self._distributed_kind(),
+                "mem_parallel_size": (
+                    self._banks.mp_size if self._banks is not None else None
+                ),
+            },
+            "training_numerics": {
+                "device": self.device.type,
+                "autocast_bf16": bool(self.autocast_bf16)
+                and self.device.type == "cuda",
+                "bank_compute_dtype": (
+                    str(self._banks.compute_dtype).replace("torch.", "")
+                    if self._banks is not None
+                    else None
+                ),
+            },
+            "job": {
+                "id": os.environ.get("SLURM_JOB_ID"),
+                "task": os.environ.get("SLURM_ARRAY_TASK_ID"),
+            },
+        }
+
+    def _distributed_kind(self) -> Optional[str]:
+        """How the backbone is actually wrapped: fsdp2, fsdp, ddp, or None."""
+        if self.model.__module__ == "torch.distributed.fsdp._fully_shard._fully_shard":
+            return "fsdp2"
+        if isinstance(self.model, FSDP):
+            return "fsdp"
+        if isinstance(self.model, _DDP):
+            return "ddp"
+        return None

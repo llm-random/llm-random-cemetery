@@ -119,7 +119,17 @@ def train_steps(model, banks, data, steps=STEPS, lr=LR):
     return optimizer, scheduler
 
 
-def save_like_trainer(model, optimizer, scheduler, banks, save_path, step, tokens=0):
+def save_like_trainer(
+    model,
+    optimizer,
+    scheduler,
+    banks,
+    save_path,
+    step,
+    tokens=0,
+    config=None,
+    n_steps=STEPS,
+):
     """Trainer.save_checkpoint, run for real on a stub carrying what it reads."""
 
     class Stub:
@@ -127,11 +137,14 @@ def save_like_trainer(model, optimizer, scheduler, banks, save_path, step, token
         FINAL_ONLY_SAVE_TYPES = Trainer.FINAL_ONLY_SAVE_TYPES
         _validate_save_type = Trainer._validate_save_type
         _save_token_counts = Trainer._save_token_counts
+        _checkpoint_meta = Trainer._checkpoint_meta
+        _distributed_kind = Trainer._distributed_kind
         save_checkpoint = Trainer.save_checkpoint
 
     stub = Stub()
     stub.checkpoint = OmegaConf.create({"save": {**SAVE, "path": save_path}})
     stub.step = step
+    stub.n_steps = n_steps
     stub.model = model
     stub.optimizer = optimizer
     stub.scheduler = scheduler
@@ -139,6 +152,10 @@ def save_like_trainer(model, optimizer, scheduler, banks, save_path, step, token
     stub.processed_tokens = tokens
     stub.metric_logger = None
     stub._token_occurrences = None
+    stub.run_config = config
+    stub.code_commit = None
+    stub.autocast_bf16 = False
+    stub.device = next(model.parameters()).device
     stub.save_checkpoint()
     return step_checkpoint_path(save_path, step)
 
@@ -162,6 +179,7 @@ def write_single_process(root, attention="ame", mem_parallel=True):
         config["trainer"]["checkpoint"]["save"]["path"],
         STEPS - 1,
         tokens=1234,
+        config=config,
     )
     with torch.no_grad():
         logits = model(probe_ids())
@@ -210,6 +228,7 @@ def multi_rank_worker(rank, world_size, port, kind, mp_size, root):
             config["trainer"]["checkpoint"]["save"]["path"],
             STEPS - 1,
             tokens=1234,
+            config=config,
         )
         with torch.no_grad():
             logits = wrapped(probe_ids())

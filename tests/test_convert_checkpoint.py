@@ -48,7 +48,9 @@ def test_the_fixture_is_todays_1gpu_layout(single_ame):
     assert files == [
         "__model_checkpoint_filename.pt",
         "__training_state_filename.pt",
+        "config.yaml",
         "memory_parallel_rank0.pt",
+        "meta.json",
     ]
 
 

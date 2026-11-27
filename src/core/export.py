@@ -25,7 +25,6 @@ import json
 import os
 import re
 import shutil
-import subprocess
 import warnings
 from dataclasses import dataclass
 from typing import Any, Mapping, Optional
@@ -37,6 +36,7 @@ from omegaconf import DictConfig, OmegaConf
 from safetensors.torch import load_file, save_file
 
 import resolver as _  # noqa: F401  side-effect import: registers OmegaConf resolvers
+from src.core.utils import git_commit
 
 EXPORT_FORMAT = "nano-export"
 EXPORT_FORMAT_VERSION = 1
@@ -571,21 +571,6 @@ def default_export_dir(checkpoint_dir: str, config) -> Optional[str]:
         return None
     exp_dir, ids, step_folder = located
     return os.path.join(exp_dir, "export", *ids, step_folder)
-
-
-def git_commit(directory: Optional[str]) -> Optional[str]:
-    if not directory:
-        return None
-    try:
-        result = subprocess.run(
-            ["git", "-C", directory, "rev-parse", "HEAD"],
-            capture_output=True,
-            text=True,
-            timeout=30,
-        )
-    except (OSError, subprocess.SubprocessError):
-        return None
-    return result.stdout.strip() if result.returncode == 0 else None
 
 
 def _verify_written(folder: str, state: Mapping[str, torch.Tensor]) -> None:
