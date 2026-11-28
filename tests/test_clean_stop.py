@@ -127,10 +127,11 @@ def generated(tmp_path, monkeypatch, requeue):
 def test_exp_job_requeues_only_when_asked(tmp_path, monkeypatch):
     plain = generated(tmp_path, monkeypatch, requeue=False)
     assert "scontrol requeue" not in plain and "trap" not in plain
-    assert "--requeue" not in plain
+    assert "--requeue" not in plain and "--open-mode" not in plain
 
     wrapped = generated(tmp_path, monkeypatch, requeue=True)
     assert "#SBATCH --requeue" in wrapped
+    assert "#SBATCH --open-mode=append" in wrapped  # the first segment's log stays
     assert "trap 'touch \"STOP_${SLURM_JOB_ID}\"' USR1" in wrapped
     assert '    scontrol requeue "${SLURM_JOB_ID}"' in wrapped
     assert "+checkpoint_config.slurm_array_task_id=${SLURM_ARRAY_TASK_ID} &" in wrapped

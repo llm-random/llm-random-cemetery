@@ -98,6 +98,10 @@ def generate_sbatch_script(
     lines.extend(slurm_parameters)
     if requeue:
         lines.append("#SBATCH --requeue")
+        # A requeued job keeps its id, so its log file name: append, or the
+        # restart truncates the first segment's log (JobFileAppend is 0 on LEM
+        # and entropy).
+        lines.append("#SBATCH --open-mode=append")
 
     if script is not None and script != []:
         lines.extend(["", "#---------- SCRIPT ----------"])
