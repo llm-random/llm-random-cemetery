@@ -189,3 +189,15 @@ def test_resume_auto_picks_a_killed_run_up(tmp_path):
     )
     assert re.search(r"cannot continue from .*step_11", refused)
     assert "trainer.learning_rate" in refused
+
+
+def test_layout_admits_the_keys_that_describe_a_layout(tmp_path, one_process):
+    folder = checkpoint(str(tmp_path / "step_4"), 4, layout={**LAYOUT, "world_size": 4})
+    moved = json.loads(json.dumps(CONFIG))
+    moved["trainer"]["mem_parallel_size"] = 4
+    moved["trainer"]["distributed"] = {"ddp": {"bucket_cap_mb": 25}}
+    moved["trainer"]["gradient_accumulation_steps"] = 8
+    assert ck.resume_problems(folder, moved, "abc", allow=["layout"]) == []
+    moved["common"]["h"] = 6  # not a layout key
+    [problem] = ck.resume_problems(folder, moved, "abc", allow=["layout"])
+    assert "common.h" in problem and "mem_parallel_size" not in problem

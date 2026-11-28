@@ -59,7 +59,10 @@ def setup_fsdp1_model(model, fsdp_config):
 def setup_fsdp2_model(model, fsdp_config, ignored_params=None):
     modules_to_shard = get_classes_from_dotted_path(fsdp_config.modules_to_shard)
     logger.debug(f"[FSDP2] Sharding model with classes: {modules_to_shard}")
-    device_mesh = init_device_mesh("cuda", (torch.distributed.get_world_size(),))
+    device_mesh = init_device_mesh(
+        "cuda" if torch.cuda.is_available() else "cpu",
+        (torch.distributed.get_world_size(),),
+    )
 
     fsdp2_kwargs = {
         "mp_policy": MixedPrecisionPolicy(
@@ -138,7 +141,7 @@ def setup_ddp_model(model, ddp_config, ignored_params=None):
         logger.info(f"[DDP] ignoring {len(names)} parameters owned by another scheme")
     wrapped = DDP(
         model,
-        device_ids=[device_id],
+        device_ids=[device_id] if torch.cuda.is_available() else None,
         # The banks produce no gradient of their own, and with the backbone
         # alone there is nothing unused left to find; skip the extra traversal.
         find_unused_parameters=bool(options.get("find_unused_parameters", False)),
@@ -149,9 +152,24 @@ def setup_ddp_model(model, ddp_config, ignored_params=None):
     return wrapped
 
 
+CPU_GLOO_ENV = "NANO_CPU_GLOO"
+
+
+def cpu_gloo() -> bool:
+    """Distributed training on the CPU over gloo, opted into with NANO_CPU_GLOO=1.
+
+    For tests that need several ranks of the real main.py without GPUs -- the
+    continuation of a 4-rank run (documents/notes/ame_inference_plan.md, P0 step
+    13). Without the variable a CPU run stays single-process and unwrapped, as
+    always."""
+    return not torch.cuda.is_available() and os.environ.get(CPU_GLOO_ENV) == "1"
+
+
 def setup_distributed_training(model, distributed_config, ignored_params=None):
     if distributed_config is not None:
-        if torch.cuda.is_available():
+        if torch.cuda.is_available() or (
+            cpu_gloo() and torch.distributed.is_initialized()
+        ):
             if distributed_config.get("ddp"):
                 model = setup_ddp_model(
                     model, distributed_config.ddp, ignored_params=ignored_params

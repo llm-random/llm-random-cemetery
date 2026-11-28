@@ -42,6 +42,7 @@ from src.core.checkpointing import (
     STOP_JOB_FILE,
     claim_run,
     job_end_time,
+    read_checkpoint_meta,
     release_run,
     rng_state,
     rotate_checkpoints,
@@ -540,6 +541,9 @@ class Trainer:
         self._timers = LoopTimers(self.profile_timers)
         self._restore_random_state()
         self._begin_run()
+        if self._already_finished():
+            self._end_run()
+            return
         batches = iter(self._batches_from_start_step())
         for step in range(self.start_step, self.n_steps):
             self._kernel_profile_tick(step)
@@ -683,6 +687,19 @@ class Trainer:
                 self._previous_handlers[sig] = signal.signal(sig, self._on_signal)
             except ValueError:
                 pass  # not the main thread
+
+    def _already_finished(self) -> bool:
+        """A continuation of a run that had finished: its final checkpoint is
+        complete, so nothing is trained, evaluated or written again (R2)."""
+        if self._resume_folder is None or self.start_step < self.n_steps:
+            return False
+        meta = read_checkpoint_meta(self._resume_folder) or {}
+        if not meta.get("final"):
+            return False
+        logger.info(
+            f"This run had already finished ({self._resume_folder}); nothing to do"
+        )
+        return True
 
     def _on_signal(self, signum, _frame):
         self._signal_received = signal.Signals(signum).name

@@ -492,6 +492,14 @@ def rotate_checkpoints(save_path, keep_last, run_id, fingerprint) -> list:
 
 # resume_allow entries that are not config keys.
 RESUME_ALLOW_WORDS = ("layout", "code")
+# The config keys that describe a GPU layout: `layout` admits them too, since
+# another layout cannot be reached without changing them. The global batch
+# (common.batch_size) is not among them -- it is part of what the run trains.
+LAYOUT_CONFIG_KEYS = (
+    "trainer.distributed",
+    "trainer.mem_parallel_size",
+    "trainer.gradient_accumulation_steps",
+)
 
 
 def current_layout(config) -> dict:
@@ -499,9 +507,14 @@ def current_layout(config) -> dict:
     effect, so no wrapping without CUDA (setup_distributed_training skips it)."""
     world = int(os.environ.get("WORLD_SIZE", 1))
     local = int(os.environ.get("LOCAL_WORLD_SIZE", world) or 1)
+    from src.core.distributed_training import cpu_gloo
+
     trainer = config.get("trainer") or {}
     distributed = None
-    if torch.cuda.is_available():
+    # The condition setup_distributed_training wraps under -- CUDA, or the
+    # NANO_CPU_GLOO test opt-in with a process group -- so the layout compared is
+    # the one that takes effect.
+    if torch.cuda.is_available() or (cpu_gloo() and torch.distributed.is_initialized()):
         requested = trainer.get("distributed") or {}
         for kind in ("ddp", "fsdp2", "fsdp"):
             if requested.get(kind):
@@ -557,13 +570,14 @@ def resume_problems(folder, config, code_commit, allow=()) -> list:
     saved_path = os.path.join(folder, CONFIG_FILE)
     if os.path.exists(saved_path):
         saved = OmegaConf.to_container(OmegaConf.load(saved_path), resolve=True)
+        admitted = [entry for entry in allow if entry not in RESUME_ALLOW_WORDS]
+        if "layout" in allow:
+            admitted += list(LAYOUT_CONFIG_KEYS)
         keys = [
             key
             for key in config_differences(saved, config)
             if not any(
-                key == entry or key.startswith(entry + ".")
-                for entry in allow
-                if entry not in RESUME_ALLOW_WORDS
+                key == entry or key.startswith(entry + ".") for entry in admitted
             )
         ]
         if keys:

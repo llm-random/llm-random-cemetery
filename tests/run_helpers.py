@@ -24,6 +24,7 @@ def main_py(
     logger="stdout",
     sig=signal.SIGKILL,
     cwd=None,
+    ranks=1,
 ):
     """Run main.py on tiny_local with `overrides`; return (returncode, output).
 
@@ -42,10 +43,18 @@ def main_py(
         "PYTHONUNBUFFERED": "1",
         **(env or {}),
     }
+    launcher = [sys.executable, "-W", "ignore"]
+    if ranks > 1:
+        # Several CPU ranks over gloo: torchrun, and main.py's NANO_CPU_GLOO opt-in.
+        launcher += [
+            "-m",
+            "torch.distributed.run",
+            "--standalone",
+            f"--nproc-per-node={ranks}",
+        ]
+        environment["NANO_CPU_GLOO"] = "1"
     command = [
-        sys.executable,
-        "-W",
-        "ignore",
+        *launcher,
         os.path.join(REPO_ROOT, "main.py"),
         "--config-path",
         os.path.join(REPO_ROOT, "configs"),
@@ -76,12 +85,17 @@ def main_py(
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,
+        # Its own process group, so a kill takes torchrun's workers along.
+        start_new_session=True,
     )
     lines, sent = [], False
     for line in process.stdout:
         lines.append(line)
         if not sent and pattern.search(line):
-            process.send_signal(sig)
+            if sig == signal.SIGKILL:
+                kill_tree(process.pid)
+            else:
+                process.send_signal(sig)
             sent = True
             if sig == signal.SIGKILL:
                 break
@@ -93,11 +107,40 @@ def main_py(
     return process.returncode, output
 
 
-def losses_by_step(output):
-    """step -> train loss string, from the stdout metric logger."""
+def descendants(pid):
+    """Every process below `pid`, from /proc (children of children included)."""
+    found = []
+    try:
+        with open(f"/proc/{pid}/task/{pid}/children") as f:
+            children = [int(child) for child in f.read().split()]
+    except OSError:
+        children = []
+    for child in children:
+        found += [child, *descendants(child)]
+    return found
+
+
+def kill_tree(pid):
+    """SIGKILL a process and everything below it, as a node failure would.
+
+    Killing torchrun's process group is not enough: torch elastic starts every
+    worker in a session of its own (start_new_session=True), so the workers would
+    train on unseen. Slurm kills a job's whole cgroup, so real jobs do not need
+    this; the tests do."""
+    for victim in [*descendants(pid), pid]:
+        try:
+            os.kill(victim, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+
+
+def losses_by_step(output, metric="train/loss"):
+    """step -> value string of `metric`, from rank 0's stdout metric logger."""
     found = {}
     for line in output.splitlines():
-        match = re.search(r"step:(\d+) .*-> train/loss: ([0-9.]+)", line)
+        match = re.search(
+            r"\[device:0\] step:(\d+) .*-> " + re.escape(metric) + r": ([0-9.]+)", line
+        )
         if match:
             found[int(match.group(1))] = match.group(2)
     return found

@@ -2,7 +2,7 @@ import os
 import hydra
 import yaml
 from src.core.utils import git_commit, solve_config_lr
-from src.core.distributed_training import setup_distributed_training
+from src.core.distributed_training import cpu_gloo, setup_distributed_training
 import resolver as _  # noqa: F401  side-effect import: registers OmegaConf resolvers
 import logging
 from typing import Optional, cast
@@ -173,6 +173,14 @@ def setup_enviroment():
 
 def distributed_setup():
     if not torch.cuda.is_available():
+        if cpu_gloo():
+            # NANO_CPU_GLOO=1: several CPU ranks over gloo, for tests.
+            dist.init_process_group(
+                backend="gloo",
+                rank=int(os.environ["RANK"]),
+                world_size=int(os.environ.get("WORLD_SIZE", 1)),
+            )
+            return
         logger.warning(
             "CUDA is not available. Skipping distributed setup - running single-process training on CPU."
         )
