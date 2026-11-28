@@ -69,6 +69,9 @@ trainer:
     # started on this run again -- scripts/resume_run.py, or a requeue --
     # continues from its newest complete checkpoint.
     resume: auto
+    # 10 min before the time limit (or on USR1) the run saves and requeues its
+    # own job, which continues it. Shown to work on LEM and entropy (P0 step 17).
+    requeue: true
     save:
       # In the job's cemetery clone, under checkpoint/<job id>/<task id>/:
       # about 4 GB each, optimizer state included. The periodic ones are

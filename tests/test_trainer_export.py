@@ -252,7 +252,7 @@ def test_the_standard_configs_export_count_and_continue(name):
     validate(cfg)
     checkpoint = cfg.trainer.checkpoint
     assert checkpoint.save.export_path == "export"
-    assert checkpoint.resume == "auto"
+    assert checkpoint.resume == "auto" and checkpoint.requeue is True
     assert checkpoint.save.keep_last == 2
     assert checkpoint.save.interval > 0
     assert cfg.trainer.count_token_updates is True
