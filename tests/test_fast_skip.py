@@ -3,12 +3,16 @@
 documents/notes/ame_inference_plan.md, P0 step 15. A continuing run passes over the
 batches it already trained on. The skip stays exact -- the same documents, tokens and
 packer draws -- but runs on token lengths alone, which the Rust tokenizer counts on
-all cores without building lists of ids. Three things are checked on the local data:
+all cores without building lists of ids. Checked on the local data:
 
 - the lengths are the lengths full tokenization gives;
-- the stream, now tokenized by the dataset instead of an HF map, is the old one;
+- the stream -- now read from the text column alone and tokenized by the dataset
+  instead of an HF map -- is the old pipeline's, rebuilt from the files, through
+  both the C4 and the FineWeb loader;
 - the batches after a skip are the uninterrupted run's, through a real DataLoader,
   with 0 or 2 workers, at 1 or 4 ranks (world_size_independent), odd or even skips.
+
+On LEM's FineWeb the same two equalities held at batch 600 (P0 step 15's record).
 """
 
 import itertools
@@ -32,12 +36,14 @@ def tokenize_fn():
     return gpt_neox_tokenize_fn()
 
 
-def dataset(tokenize_fn, monkeypatch, world_size=1, rank=0, independent=False):
-    from src.core.datasets import C4Dataset
+def dataset(
+    tokenize_fn, monkeypatch, world_size=1, rank=0, independent=False, kind="c4"
+):
+    from src.core.datasets import C4Dataset, FineWebEduDataset
 
     monkeypatch.setenv("WORLD_SIZE", str(world_size))
     monkeypatch.setenv("RANK", str(rank))
-    return C4Dataset(
+    common = dict(
         sequence_length=SEQ,
         tokenize_fn=tokenize_fn,
         path=DATA,
@@ -47,6 +53,32 @@ def dataset(tokenize_fn, monkeypatch, world_size=1, rank=0, independent=False):
         shuffle=True,
         world_size_independent=independent,
     )
+    if kind == "fineweb":
+        # The standard runs' loader, with its holdout cut sized for 300 rows.
+        return FineWebEduDataset(**common, holdout="train", holdout_rows=20)
+    return C4Dataset(**common)
+
+
+def old_mapped_stream(data, tokenize_fn):
+    """The pipeline before R4 (ame_export e6a9f8e1), rebuilt from the files: every
+    column, tokenized by an HF map(batched=True) after the shuffle."""
+    from datasets import load_from_disk
+    from datasets.distributed import split_dataset_by_node
+
+    hf_dataset = load_from_disk(DATA)
+    if hasattr(data, "_holdout_split"):
+        hf_dataset = data._holdout_split(hf_dataset)
+        hf_dataset = hf_dataset.to_iterable_dataset(
+            num_shards=min(data.NUM_SHARDS, len(hf_dataset))
+        )
+    else:
+        hf_dataset = hf_dataset.to_iterable_dataset(num_shards=data.NUM_SHARDS)
+    if not data.world_size_independent:
+        hf_dataset = split_dataset_by_node(
+            hf_dataset, rank=data.rank, world_size=data.world_size
+        )
+    hf_dataset = hf_dataset.shuffle(buffer_size=data.BUFFER_SIZE, seed=data.seed)
+    return hf_dataset.map(tokenize_fn, batched=True)
 
 
 def test_the_lengths_are_full_tokenization_s(tokenize_fn, monkeypatch):
@@ -60,13 +92,17 @@ def test_the_lengths_are_full_tokenization_s(tokenize_fn, monkeypatch):
     assert tokenize_fn.lengths(texts) == full
 
 
-def test_the_stream_is_the_old_hf_map_stream(tokenize_fn, monkeypatch):
-    """The packer used to read an HF `map(tokenize_fn, batched=True)` of the same
-    shuffled stream; tokenizing in the dataset must not move a single token."""
-    data = dataset(tokenize_fn, monkeypatch)
+@pytest.mark.parametrize("kind", ["c4", "fineweb"])
+def test_the_stream_is_the_old_hf_map_stream(tokenize_fn, monkeypatch, kind):
+    """The packer used to read an HF `map(tokenize_fn, batched=True)` of the
+    shuffled stream with every column; tokenizing in the dataset, from the text
+    column alone, must not move a single token."""
+    data = dataset(tokenize_fn, monkeypatch, kind=kind)
     new = [list(s) for s in itertools.islice(iter(data), 400)]
 
-    mapped = dataset(tokenize_fn, monkeypatch).raw_stream.map(tokenize_fn, batched=True)
+    mapped = old_mapped_stream(
+        dataset(tokenize_fn, monkeypatch, kind=kind), tokenize_fn
+    )
 
     def old_sampler():
         epoch = 0
@@ -87,6 +123,12 @@ def test_the_stream_is_the_old_hf_map_stream(tokenize_fn, monkeypatch):
             if len(old) == len(new):
                 break
     assert new == old
+
+
+def test_only_the_text_column_is_read(tokenize_fn, monkeypatch):
+    for kind in ("c4", "fineweb"):
+        data = dataset(tokenize_fn, monkeypatch, kind=kind)
+        assert list(data.raw_stream.features) == ["text"]
 
 
 @pytest.mark.parametrize("workers", [0, 2])

@@ -25,12 +25,19 @@ def _lengths_of(tokenizer):
 
     For the exact data skip (AbstractDataset._fast_forward), which needs only
     lengths: the Rust tokenizer encodes the batch on all cores and the counts are
-    read off its encodings, with no Python list of ids ever built -- building those
-    lists, not tokenizing, is where the ordinary path spends its time.
+    read off its encodings, with no Python list of ids built. Measured on a LEM CPU
+    node (16 cores, FineWeb): encode_batch_fast in calls of 8,000 documents counts
+    6.6M tokens/s; encode_batch in calls of 1,000, as the ordinary path tokenizes,
+    3.3M. Long documents take one thread each, so small calls leave cores idle.
     """
 
+    rust = tokenizer._tokenizer
+    # encode_batch_fast (tokenizers >= 0.20) skips the character offsets, which
+    # no length depends on.
+    encode = getattr(rust, "encode_batch_fast", rust.encode_batch)
+
     def lengths(texts):
-        encodings = tokenizer._tokenizer.encode_batch(
+        encodings = encode(
             [text + tokenizer.eos_token for text in texts], add_special_tokens=True
         )
         return [len(encoding) for encoding in encodings]
@@ -111,6 +118,9 @@ class AbstractDataset(IterableDataset):
     # batch, which this replaces. Tokenization is per document, so the grouping
     # changes nothing but speed.
     TOKENIZE_BATCH = 1000
+    # Documents per tokenizer call in the skip, which keeps no ids: larger calls
+    # keep every core busy past the long documents, which one thread each takes.
+    LENGTHS_BATCH = 8000
     # Set by the trainer when a run continues: how many global batches of this
     # stream the run has already trained on (Trainer._batches_from_start_step).
     skip_batches = 0
@@ -157,7 +167,7 @@ class AbstractDataset(IterableDataset):
         )
         produced = filled = 0
         while True:
-            batch = list(itertools.islice(documents, self.TOKENIZE_BATCH))
+            batch = list(itertools.islice(documents, self.LENGTHS_BATCH))
             if not batch:
                 return iter(())
             texts = [doc["text"] for doc in batch]
@@ -417,6 +427,10 @@ class FineWebEduDataset(AbstractDataset):
             logger.debug(f"Loading dataset from path '{path}'")
             hf_dataset = load_from_disk(path)
             hf_dataset = self._holdout_split(hf_dataset)
+            # Only the text is read. Dropping the other columns keeps every row
+            # and its place, and spares the stream converting nine more per
+            # document: on LEM 0.15 ms a document with all ten, 0.04 with the text.
+            hf_dataset = hf_dataset.select_columns(["text"])
             hf_dataset = hf_dataset.to_iterable_dataset(
                 num_shards=min(self.NUM_SHARDS, len(hf_dataset))
             )
@@ -488,6 +502,8 @@ class C4Dataset(AbstractDataset):
             logger.debug(f"Loading dataset from path '{path}'")
             hf_dataset = load_from_disk(path)
             hf_dataset = hf_dataset.to_iterable_dataset(num_shards=self.NUM_SHARDS)
+        # Only the text is read (see FineWebEduDataset._load_dataset).
+        hf_dataset = hf_dataset.select_columns(["text"])
 
         if not self.world_size_independent:
             hf_dataset = split_dataset_by_node(
