@@ -125,6 +125,11 @@ class WandbLogger(MetricLogger):
                         f"{self.skip_below - 1}; the redone steps are not sent again"
                     )
                     self._skipped = True
+                # Not sent, but kept in the job's log: the redone step's loss, to
+                # compare with the row the failed job wrote.
+                loss = self._pending.get("steps/train/loss")
+                if loss is not None:
+                    logger.info(f"Redone step {self.step}: train/loss {loss}")
                 self._pending = {}
                 return
             self._pending["step"] = self.step

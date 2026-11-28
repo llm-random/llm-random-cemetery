@@ -1460,6 +1460,7 @@ class Trainer:
         final_folder = step_checkpoint_path(self.checkpoint.save.path, self.step)
         checkpoint_folder = final_folder + TMP_SUFFIX
         rank = int(os.environ["RANK"])
+        started = time.perf_counter()
 
         # Fail before writing anything rather than part-writing a checkpoint.
         self._validate_save_type()
@@ -1556,7 +1557,11 @@ class Trainer:
                 # checkpoint was written): the old one gives way.
                 shutil.rmtree(final_folder)
             os.rename(checkpoint_folder, final_folder)
-            logger.info(f"Checkpoint complete: {final_folder}")
+            # The write time, every rank's included: what a save costs the run.
+            logger.info(
+                f"Checkpoint complete: {final_folder} "
+                f"({time.perf_counter() - started:.1f} s)"
+            )
         self._last_saved_step = self.step
         if dist.is_initialized():
             dist.barrier()
@@ -1602,6 +1607,7 @@ class Trainer:
                 logger.info(f"The export of {checkpoint_folder} exists: {found[0]}")
             return found[0]
 
+        started = time.perf_counter()
         state = gather_export_state(self.model, self._banks)
         folder = None
         if rank == 0:
@@ -1612,7 +1618,9 @@ class Trainer:
                 manifest,
                 checkpoint_folder,
             )
-            logger.info(f"Export complete: {folder}")
+            logger.info(
+                f"Export complete: {folder} ({time.perf_counter() - started:.1f} s)"
+            )
         del state
         if dist.is_initialized():
             dist.barrier()

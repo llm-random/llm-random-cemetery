@@ -96,7 +96,9 @@ def written_run(fake, steps):
     return logger.run.id
 
 
-def test_keep_reopens_the_run_and_skips_the_steps_it_holds(fake):
+def test_keep_reopens_the_run_and_skips_the_steps_it_holds(fake, caplog):
+    import logging
+
     from src.core.metric_loggers import get_metric_logger
 
     run_id = written_run(fake, range(10))  # the failed job got to step 9
@@ -104,7 +106,11 @@ def test_keep_reopens_the_run_and_skips_the_steps_it_holds(fake):
         logger_config(), tracker_run_id=run_id, continue_from_step=6
     )
     assert logger.run.id == run_id and logger.skip_below == 10
-    log_steps(logger, range(7, 13), value=lambda s: 100.0 + s)
+    with caplog.at_level(logging.INFO, logger="src.core.metric_loggers"):
+        log_steps(logger, range(7, 13), value=lambda s: 100.0 + s)
+    # The redone steps are not sent, but their losses stay in the job's log.
+    redone = [r.getMessage() for r in caplog.records if "Redone step" in r.getMessage()]
+    assert redone == [f"Redone step {s}: train/loss {100.0 + s}" for s in (7, 8, 9)]
     logger.run.finish()
     rows = fake.history(run_id)
     assert sorted(rows) == list(range(13))
