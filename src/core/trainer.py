@@ -551,6 +551,7 @@ class Trainer:
         self._restore_random_state()
         self._begin_run()
         if self._already_finished():
+            self._complete_finished_run()
             self._end_run()
             return
         batches = iter(self._batches_from_start_step())
@@ -706,9 +707,25 @@ class Trainer:
         if not meta.get("final"):
             return False
         logger.info(
-            f"This run had already finished ({self._resume_folder}); nothing to do"
+            f"This run had already finished ({self._resume_folder}); nothing to train"
         )
         return True
+
+    def _complete_finished_run(self):
+        """What a finished run can still lack when its job died after the final
+        checkpoint: the export, written from the state just loaded, and the
+        removal of the periodic checkpoints. Neither touches the final
+        checkpoint."""
+        rank = int(os.environ.get("RANK", 0))
+        manifest = read_checkpoint_meta(self._resume_folder) if rank == 0 else None
+        self._write_final_export(self._resume_folder, manifest)
+        if rank == 0:
+            rotate_checkpoints(
+                self.checkpoint.save.path,
+                0,
+                (manifest.get("wandb") or {}).get("run_id"),
+                manifest["config_fingerprint"],
+            )
 
     def _on_signal(self, signum, _frame):
         self._signal_received = signal.Signals(signum).name
@@ -1544,20 +1561,62 @@ class Trainer:
         if dist.is_initialized():
             dist.barrier()
 
+        final = self.step >= self.n_steps - 1
+        if final:
+            # The export comes from the state just saved (T4); until it exists,
+            # the periodic checkpoints stay, and a continuation that finds the
+            # final checkpoint writes only the export.
+            self._write_final_export(final_folder, meta)
+
         if rank == 0:
-            run = getattr(self.metric_logger, "run", None)
-            run_id = (
-                run.id if isinstance(self.metric_logger, WandbLogger) and run else None
-            )
-            # After the final checkpoint the periodic ones are spent; before it,
-            # the newest keep_last stay for a continuation to start from.
-            keep_last = 0 if meta["final"] else self.checkpoint.save.get("keep_last", 2)
+            # After the final checkpoint (and its export) the periodic ones are
+            # spent; before it, the newest keep_last stay for a continuation to
+            # start from.
+            keep_last = 0 if final else self.checkpoint.save.get("keep_last", 2)
             rotate_checkpoints(
                 self.checkpoint.save.path,
                 keep_last,
-                run_id,
+                (meta.get("wandb") or {}).get("run_id"),
                 meta["config_fingerprint"],
             )
+
+    def _write_final_export(self, checkpoint_folder, manifest):
+        """The final export (T4, documents/notes/ame_inference_plan.md), when
+        `trainer.checkpoint.save.export_path` is set: the plain model's fp32
+        tensors, gathered to rank 0 and written beside the run as
+        `<export_path>/<job>/<task>/step_<s>`. A collective; `manifest` is the
+        checkpoint's, on rank 0 (None elsewhere). Skipped when this run already
+        holds an export of that checkpoint."""
+        export_path = self.checkpoint.save.get("export_path")
+        if not export_path:
+            return None
+        from src.core.export import find_export, gather_export_state
+        from src.core.export import write_trainer_export
+
+        rank = int(os.environ.get("RANK", 0))
+        found = [find_export(export_path, checkpoint_folder) if rank == 0 else None]
+        if dist.is_initialized():
+            dist.broadcast_object_list(found, src=0)
+        if found[0] is not None:
+            if rank == 0:
+                logger.info(f"The export of {checkpoint_folder} exists: {found[0]}")
+            return found[0]
+
+        state = gather_export_state(self.model, self._banks)
+        folder = None
+        if rank == 0:
+            folder = write_trainer_export(
+                step_checkpoint_path(export_path, manifest["step"]),
+                state,
+                self.run_config,
+                manifest,
+                checkpoint_folder,
+            )
+            logger.info(f"Export complete: {folder}")
+        del state
+        if dist.is_initialized():
+            dist.barrier()
+        return folder
 
     def _restore_random_state(self):
         """Each rank's random state as the checkpoint left it (R2), so a

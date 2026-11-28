@@ -100,6 +100,10 @@ class CheckpointSaveSchema:
     # deleted once a newer one is complete, and all of them once the final one is
     # (documents/notes/ame_inference_plan.md, R1).
     keep_last: int = 2
+    # Where the final export goes, for analysis and eval code
+    # (documents/notes/ame_inference_plan.md, T4): written once, after the final
+    # checkpoint, at <export_path>/<job id>/<task id>/step_<s>. Null writes none.
+    export_path: Optional[str] = None
 
 
 @dataclass
@@ -502,6 +506,14 @@ def validate(cfg) -> None:
         isinstance(keep_last, int) and keep_last >= 1,
         f"trainer.checkpoint.save.keep_last must be >= 1 (the newest periodic "
         f"checkpoint is what a continuation starts from), got {keep_last!r}",
+    )
+    export_path = getattr(save, "export_path", None)
+    check(
+        not export_path
+        or (save.path is not None and getattr(save, "type", None) == "nano"),
+        "trainer.checkpoint.save.export_path needs a nano checkpoint "
+        "(trainer.checkpoint.save.path, save.type: nano): the export is written "
+        "from the final checkpoint",
     )
     resume = getattr(t.checkpoint, "resume", None)
     check(

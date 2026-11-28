@@ -767,3 +767,145 @@ def _v2_banks(checkpoint_dir, files, keys, expected):
             )
         banks[key] = full
     return banks, {"mem_parallel_size": mp_size, "world_size": states[0]["world_size"]}
+
+
+# ---------------------------------------------------------------------------
+# The trainer's export (T4): written once, after the final checkpoint.
+
+
+def gather_export_state(model: nn.Module, controller=None) -> Optional[dict]:
+    """The trained model as an export's tensors: on rank 0, None on the others.
+
+    A collective -- every rank calls it. The backbone comes from
+    `get_model_state_dict(full_state_dict=True, cpu_offload=True)`: FSDP2's
+    shards are gathered to rank 0 (in the fp32 they are kept in, not the bf16
+    they compute in), and DDP's `module.` is dropped. The memory-parallel banks
+    are absent from that state dict (`ShardedBank`), so each bank's fp32 master is
+    gathered to rank 0 from the ranks of its memory-parallel group, one bank at a
+    time, and its slices are concatenated by column -- the group is ranks
+    0..mp-1, and rank r holds the columns from r * slice_width. Other groups hold
+    replicas and send nothing.
+    """
+    import torch.distributed as dist
+    from torch.distributed.checkpoint.state_dict import (
+        StateDictOptions,
+        get_model_state_dict,
+    )
+
+    backbone = get_model_state_dict(
+        model, options=StateDictOptions(full_state_dict=True, cpu_offload=True)
+    )
+    rank = dist.get_rank() if dist.is_initialized() else 0
+    banks = {}
+    for bank in controller.banks if controller is not None else ():
+        if bank.master is None:
+            raise RuntimeError(f"{bank.fqn}: no fp32 master to export")
+        if controller.mp_size == 1:
+            if rank == 0:
+                banks[bank.fqn] = bank.master.detach().to("cpu", copy=True)
+            continue
+        if rank >= controller.mp_size:
+            continue
+        master = bank.master.detach().contiguous()
+        slices = (
+            [torch.empty_like(master) for _ in range(controller.mp_size)]
+            if rank == 0
+            else None
+        )
+        dist.gather(master, slices, dst=0, group=controller.mp_group)
+        if rank == 0:
+            banks[bank.fqn] = torch.cat([s.to("cpu") for s in slices], dim=1)
+    if rank != 0:
+        return None
+    state, _ = _strip_prefixes(backbone)
+    state = {key: value.detach().to("cpu") for key, value in state.items()}
+    overlap = set(state) & set(banks)
+    if overlap:
+        raise ValueError(
+            f"banks both in the backbone and gathered: {_listing(overlap)}"
+        )
+    return {**state, **banks}
+
+
+def export_meta_from_checkpoint(
+    config, manifest: Mapping[str, Any], checkpoint_folder: str
+) -> dict:
+    """An export's meta from the manifest of the checkpoint it was written from:
+    where in training it is, the run, and how the run computed (the layout that
+    wrote the checkpoint, which is the layout it trained at)."""
+    layout = manifest.get("layout") or {}
+    computed = manifest.get("training_numerics") or {}
+    wandb = dict(manifest["wandb"]) if manifest.get("wandb") else None
+    if wandb is not None:
+        wandb.pop("step", None)
+    return make_meta(
+        config=config_container(config),
+        created_by="trainer",
+        step=manifest["step"],
+        n_steps=manifest.get("n_steps"),
+        processed_tokens=manifest.get("processed_tokens"),
+        final=bool(manifest.get("final")),
+        final_ce=manifest.get("final_ce"),
+        wandb=wandb,
+        code_commit=manifest.get("code_commit"),
+        numerics={
+            "device": computed.get("device"),
+            "world_size": layout.get("world_size"),
+            "distributed": layout.get("distributed"),
+            "mem_parallel_size": layout.get("mem_parallel_size"),
+            "autocast_bf16": bool(computed.get("autocast_bf16")),
+            "bank_compute_dtype": computed.get("bank_compute_dtype"),
+        },
+        source={"checkpoint": os.path.abspath(checkpoint_folder)},
+    )
+
+
+def run_export_dirs(export_path: str) -> list:
+    """Every export folder of this run: `<export_path>/*/<task>/step_*` for a Slurm
+    array task (across job ids, as for checkpoints), else `<export_path>/step_*`."""
+    import glob
+
+    task = os.getenv("SLURM_ARRAY_TASK_ID")
+    if task and os.getenv("SLURM_JOB_ID"):
+        pattern = os.path.join(export_path, "*", task, "step_*")
+    else:
+        pattern = os.path.join(export_path, "step_*")
+    return sorted(
+        f for f in glob.glob(pattern) if _STEP_FOLDER.fullmatch(os.path.basename(f))
+    )
+
+
+def find_export(export_path: str, checkpoint_folder: str) -> Optional[str]:
+    """This run's export of `checkpoint_folder`, if one was written."""
+    wanted = os.path.abspath(checkpoint_folder)
+    for folder in run_export_dirs(export_path):
+        try:
+            meta = read_meta(folder)
+        except (OSError, ValueError):
+            continue
+        if (meta.get("source") or {}).get("checkpoint") == wanted:
+            return folder
+    return None
+
+
+def write_trainer_export(
+    folder: str,
+    state: Mapping[str, torch.Tensor],
+    config,
+    manifest: Mapping[str, Any],
+    checkpoint_folder: str,
+) -> str:
+    """Rank 0's half of the trainer's export: check, write, copy the token counts
+    in from the checkpoint, and read the file back to compare it bitwise."""
+    meta = export_meta_from_checkpoint(config, manifest, checkpoint_folder)
+    counts = os.path.join(checkpoint_folder, TOKEN_COUNTS_FILE)
+    folder = write_export(
+        folder,
+        state,
+        config,
+        meta,
+        token_counts=counts if os.path.exists(counts) else None,
+        overwrite=True,
+    )
+    _verify_written(folder, state)
+    return folder

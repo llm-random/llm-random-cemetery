@@ -145,6 +145,7 @@ def save_like_trainer(
         _checkpoint_meta = Trainer._checkpoint_meta
         _distributed_kind = Trainer._distributed_kind
         _trainer_state = Trainer._trainer_state
+        _write_final_export = Trainer._write_final_export
         save_checkpoint = Trainer.save_checkpoint
 
     stub = Stub()
