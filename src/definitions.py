@@ -494,35 +494,38 @@ def validate(cfg) -> None:
         save_interval >= -1,
         f"trainer.checkpoint.save.interval must be >= -1 (-1 means final-only), got {save_interval!r}",
     )
-    keep_last = t.checkpoint.save.get("keep_last", 2)
+    # getattr, not .get: validate also runs on plain namespaces (the schema tests),
+    # and a DictConfig's missing key raises an AttributeError getattr catches.
+    save = t.checkpoint.save
+    keep_last = getattr(save, "keep_last", 2)
     check(
         isinstance(keep_last, int) and keep_last >= 1,
         f"trainer.checkpoint.save.keep_last must be >= 1 (the newest periodic "
         f"checkpoint is what a continuation starts from), got {keep_last!r}",
     )
-    resume = t.checkpoint.get("resume")
+    resume = getattr(t.checkpoint, "resume", None)
     check(
-        not resume or t.checkpoint.save.path is not None,
+        not resume or save.path is not None,
         "trainer.checkpoint.resume needs trainer.checkpoint.save.path: a run "
         "continues from its own checkpoints",
     )
-    margin = t.checkpoint.get("stop_margin_min", 10)
+    margin = getattr(t.checkpoint, "stop_margin_min", 10)
     check(
         isinstance(margin, int) and margin >= 0,
         f"trainer.checkpoint.stop_margin_min must be >= 0, got {margin!r}",
     )
     check(
-        not t.checkpoint.get("requeue", False) or bool(t.checkpoint.get("resume")),
+        not getattr(t.checkpoint, "requeue", False) or bool(resume),
         "trainer.checkpoint.requeue needs trainer.checkpoint.resume (auto): a "
         "requeued job must pick the run up, not start it over",
     )
-    continuation = t.checkpoint.get("wandb_continuation", "keep")
+    continuation = getattr(t.checkpoint, "wandb_continuation", "keep")
     check(
         continuation in ("keep", "rewind"),
         "trainer.checkpoint.wandb_continuation must be 'keep' or 'rewind', got "
         f"{continuation!r}",
     )
-    allow = list(t.checkpoint.get("resume_allow") or [])
+    allow = list(getattr(t.checkpoint, "resume_allow", None) or [])
     check(
         all(isinstance(entry, str) and entry for entry in allow),
         f"trainer.checkpoint.resume_allow takes non-empty names, got {allow!r}",
