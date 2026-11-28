@@ -453,14 +453,23 @@ class Trainer:
         not higher, because the model is being shown examples it already learned.
 
         Skipping start_step batches reproduces the sequence an uninterrupted run would
-        have seen. It costs one pass over the skipped batches, which is the price of a
-        dataset that cannot seek.
+        have seen. The dataset cannot seek, but it can pass over its own share of the
+        skipped batches by token lengths alone (AbstractDataset._fast_forward,
+        documents/notes/ame_inference_plan.md R4): exact, and several times faster
+        than packing them; each skipped batch then arrives as a placeholder that this
+        islice drops. A dataset without that path packs the skipped batches in full.
         """
         if not self.start_step:
             return self.train_dataloader
+        dataset = getattr(self.train_dataloader, "dataset", None)
+        if hasattr(dataset, "skip_batches"):
+            dataset.skip_batches = self.start_step
+            how = "passing over them by token lengths"
+        else:
+            how = "packing them in full"
         logger.info(
-            f"Resuming at step {self.start_step}: skipping that many batches so the run "
-            "does not repeat data it has already trained on."
+            f"Resuming at step {self.start_step}: skipping that many batches, {how}, "
+            "so the run does not repeat data it has already trained on."
         )
         return itertools.islice(self.train_dataloader, self.start_step, None)
 
