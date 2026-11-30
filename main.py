@@ -1,3 +1,4 @@
+import dataclasses
 import os
 import hydra
 import yaml
@@ -142,6 +143,45 @@ def get_device():
     return device
 
 
+def convert_to_float8(float8_cfg, model):
+    """torchao float8 on the blocks' hidden projections, plus the head's if `head`; MoE experts stay bf16."""
+    from torchao.float8 import Float8LinearConfig, convert_to_float8_training
+    from torchao.float8.float8_linear import Float8Linear
+
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability() < (8, 9):
+        raise ValueError("float8 needs an Ada or Hopper GPU (compute capability 8.9+)")
+    config = dataclasses.replace(
+        Float8LinearConfig.from_recipe_name(float8_cfg.recipe),
+        enable_fsdp_float8_all_gather=float8_cfg.fsdp_float8_all_gather,
+    )
+
+    def converted(module, fqn):
+        # _scaled_mm needs both dims divisible by 16
+        fits = module.in_features % 16 == 0 and module.out_features % 16 == 0
+        hidden = fqn.startswith("encoder.blocks.") and ".experts." not in fqn
+        return fits and (hidden or (float8_cfg.head and fqn == "head.linear"))
+
+    convert_to_float8_training(model, module_filter_fn=converted, config=config)
+    if float8_cfg.head:
+        # compile_blocks(_full) leaves the head eager, where float8's casts run unfused.
+        model.head.compile()
+    n_converted = sum(isinstance(m, Float8Linear) for m in model.modules())
+    logger.info(
+        f"float8 {float8_cfg.recipe}: {n_converted} linears converted (head: {float8_cfg.head})"
+    )
+
+
+def add_float8_precompute(cfg, optimizer, model):
+    """Float8 all-gather: every weight's scale in one all-reduce after each step (torchtitan)."""
+    if cfg.get("float8") is None or not cfg.float8.fsdp_float8_all_gather:
+        return
+    from torchao.float8 import precompute_float8_dynamic_scale_for_fsdp
+
+    optimizer.register_step_post_hook(
+        lambda *_: precompute_float8_dynamic_scale_for_fsdp(model)
+    )
+
+
 def get_model_optimizer_scheduler(cfg, model, learning_rate):
     if cfg.get("apply_functions", None):
         for fn in instantiate(cfg.apply_functions):
@@ -149,6 +189,9 @@ def get_model_optimizer_scheduler(cfg, model, learning_rate):
             if res == False:
                 logger.info("Initialization failed, exiting...")
                 return None, None, None
+    if cfg.get("float8") is not None:
+        # Top-level, like compile_blocks; before compile and fully_shard.
+        convert_to_float8(cfg.float8, model)
     if cfg.get("compile_blocks", False):
         # Regional compile, applied before fully_shard wraps the blocks -- the
         # pairing FSDP2 supports. The compiled unit is each block's attention
@@ -276,6 +319,8 @@ def initialize_training_components(cfg: RootSchema, metric_logger=None):
         )
         # After the load: DCP's state init steps the optimizer, which must not clip.
         add_qk_clip(optimizer, model, metric_logger)
+        # After the load and QK-Clip: a scale from pre-load or pre-clip weights would be stale.
+        add_float8_precompute(cfg, optimizer, model)
     else:
         raise Exception(
             f"Not recognized load checkpoint format: {cfg.trainer.checkpoint.load.type}"

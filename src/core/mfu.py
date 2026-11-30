@@ -15,7 +15,8 @@ means the same thing):
 - A looped encoder's core runs n_loops times per forward, so its weights and its
   attention scores count n_loops times: FLOPs follow the effective depth.
 - Peaks are dense BF16 tensor-core numbers, because the production single-GPU path
-  computes in bf16 (FSDP2's MixedPrecisionPolicy). An unknown GPU gives None: the
+  computes in bf16 (FSDP2's MixedPrecisionPolicy). FP8 runs (`float8`) keep the BF16
+  peak, so their MFU compares with bf16 runs. An unknown GPU gives None: the
   caller logs tokens/s and no MFU rather than a wrong one.
 """
 
