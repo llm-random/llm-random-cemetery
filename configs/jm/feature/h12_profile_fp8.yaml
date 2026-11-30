@@ -1,0 +1,37 @@
+# FP8 speed check on 2 GPUs, h12_chinchilla's shape (micro 32 x 1024 per GPU); FP8 off here: add +float8.* and common.h=16/20 on the command line.
+defaults:
+  - /base_schema
+  - ../../_cluster@_here_: lem
+  - ../../_model/h_balanced@_here_: h12
+  - ../../_trainer@_here_: nano
+  - ../../_dataset@_here_: fineweb
+  - ../../_checkpoints@_here_: none
+  - ../../_misc@_here_: default
+  - _self_
+
+common:
+  sequence_length: 1024
+  batch_size: 64
+
+trainer:
+  gradient_accumulation_steps: 1
+  # median train/step_time over steps 50-199, after compile warm-up
+  n_steps: 200
+  learning_rate: 10
+  eval_interval: 0
+  eval_dataloader: null
+
+infrastructure:
+  metric_logger:
+    name: h${common.h}_profile_fp8
+    heavy_metrics_calculation_interval: 0
+    tags:
+      - nano
+      - h${common.h}
+      - qk_norm
+      - fp8_dev
+
+  slurm:
+    time: "00:30:00"
+    gres: gpu:hopper:2
+    job-name: ${infrastructure.metric_logger.name}

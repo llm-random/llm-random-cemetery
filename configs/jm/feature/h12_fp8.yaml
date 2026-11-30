@@ -1,0 +1,24 @@
+# h12_chinchilla with float8 training (torchao) on the hidden projections; FP8 adds no counted FLOPs, so 50_000 steps.
+defaults:
+  - ../h12_chinchilla@_global_
+  - _self_
+
+# learning_rate 10 inherited. MFU stays on the bf16 peak, so it compares with h12_chinchilla.
+# Fastest at h12 on 2 GPUs, still 7% slower per step than bf16 (plan/lines/line6_fp8.md).
+float8:
+  recipe: tensorwise
+  fsdp_float8_all_gather: false
+  # the LM head stays bf16 until the 4-GPU sweep (fp8_sweep_4gpu) measures it
+  head: false
+
+infrastructure:
+  metric_logger:
+    name: h12_fp8
+    tags:
+      - nano
+      - h12
+      - chinchilla
+      - wsd
+      - qk_norm
+      - bs64
+      - fp8

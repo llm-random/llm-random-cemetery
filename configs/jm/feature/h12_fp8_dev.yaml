@@ -1,0 +1,29 @@
+# h12_fp8 in line 6's interactive job: 300 steps, a save every 100 (resume from step_199), in-loop eval; a does-it-run check.
+defaults:
+  - h12_fp8@_global_
+  - _self_
+
+trainer:
+  n_steps: 300
+  scheduler:
+    warmup_steps: 30
+  checkpoint:
+    save:
+      interval: 100
+      path: ${oc.env:PROJECT_HOME_PATH,/storage_nvme_4/nano/pretraining}/${oc.env:USER}/fp8_dev/checkpoints
+  eval_dataloader:
+    dataset:
+      # final_ce on 640 samples, not 8192
+      max_samples: 640
+
+# No lm-eval: on 2 GPUs even an idle Evaluator loads every task's dataset at build.
+downstream_evaluator: null
+
+infrastructure:
+  metric_logger:
+    name: h12_fp8_dev
+    tags:
+      - nano
+      - h12
+      - fp8
+      - fp8_dev
