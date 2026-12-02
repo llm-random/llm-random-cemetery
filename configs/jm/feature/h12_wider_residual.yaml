@@ -1,0 +1,24 @@
+# h12_chinchilla with 4 mHC residual streams (arXiv 2512.24880, DeepSeek-V4), FLOPs-matched to it.
+defaults:
+  - ../h12_chinchilla@_global_
+  - _self_
+
+common:
+  residual_streams: 4
+
+trainer:
+  # FLOPs-matched: 50_000 * 854_544_384 / 865_234_944 FLOPs/token (mfu.py at s=1023; mHC projections +1.25%) = 49_382 -> 49_380
+  n_steps: 49_380
+
+infrastructure:
+  metric_logger:
+    name: h12_wider_residual
+    tags:
+      - nano
+      - h12
+      - chinchilla
+      - wsd
+      - qk_norm
+      - bs64
+      - wider_residual
+      - feature_compare2
