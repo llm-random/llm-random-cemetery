@@ -42,6 +42,8 @@ common:
     n_coda: 0
     # none | concat (re-feed the prelude output before each loop, Huginn-style)
     injection: none
+  # residual streams; above 1 they are mixed by mHC (arXiv 2512.24880, DeepSeek-V4 uses 4); 1 = plain residual
+  residual_streams: 1
 
 
 model:
@@ -63,9 +65,12 @@ model:
     n_blocks: ${common.n_blocks}
     dmodel: ${common.dmodel}
     loop: ${common.loop}
+    residual_streams: ${common.residual_streams}
     block_fn:
       _target_: src.core.model.TransformerBlock
       _partial_: true
+      dmodel: ${common.dmodel}
+      residual_streams: ${common.residual_streams}
       norm_fn:
         _target_: src.core.model.RMSNorm
         _partial_: true
