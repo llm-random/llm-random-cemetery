@@ -9,11 +9,32 @@ from torch.distributed.checkpoint.state_dict import (
     set_state_dict,
 )
 import torch.distributed.checkpoint as dcp
+from torch.distributed.tensor import DTensor
 
 from src.core.metric_loggers import WandbLogger
 import logging
 
 logger = logging.getLogger(__name__)
+
+
+def plain_float8_weights(model_state_dict):
+    """Float8 all-gather keeps weights in a torchao subclass that weights_only loads
+    reject: save the plain tensor, so bf16 and FP8 runs load each other's checkpoints.
+    """
+    from torchao.float8.fsdp_utils import WeightWithDynamicFloat8CastTensor
+
+    def plain(t):
+        if isinstance(t, DTensor) and isinstance(
+            t._local_tensor, WeightWithDynamicFloat8CastTensor
+        ):
+            # Same storage, so DCP's in-place load still writes into the parameter.
+            local = t._local_tensor._tensor.detach()
+            return DTensor.from_local(
+                local, t.device_mesh, t.placements, shape=t.shape, stride=t.stride()
+            )
+        return t
+
+    return {name: plain(t) for name, t in model_state_dict.items()}
 
 
 class TrainingState(Stateful):
@@ -28,7 +49,7 @@ class TrainingState(Stateful):
             self.model, self.optimizer
         )
         return {
-            "model": model_state_dict,
+            "model": plain_float8_weights(model_state_dict),
             "optim": optimizer_state_dict,
             "scheduler": self.scheduler.state_dict(),
         }
