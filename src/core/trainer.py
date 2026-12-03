@@ -385,6 +385,7 @@ class Trainer:
             # into a stream no aggregator could split -- and scripts/kprof_agg.py
             # would read N x every kernel's time.
             if int(os.environ.get("RANK", 0)) == 0:
+                cpu_rows = []
                 for ka in self._kprof.key_averages():
                     # With CPU activity recorded, key_averages() holds both the
                     # operators and the kernels they launch, and an operator can
@@ -414,6 +415,15 @@ class Trainer:
                             f"kprof_op: cuda_total={total_us:.0f} self={self_us:.0f} "
                             f"count={ka.count} name={ka.key}"
                         )
+                    if not is_kernel:
+                        cpu_rows.append(ka)
+                # Host time: a `section:` range's self_cpu is Python outside any op (profiler overhead inflates all rows).
+                cpu_rows.sort(key=lambda ka: ka.self_cpu_time_total, reverse=True)
+                for ka in cpu_rows[:60]:
+                    logger.info(
+                        f"kprof_cpu: self_cpu={ka.self_cpu_time_total:.0f} "
+                        f"cpu_total={ka.cpu_time_total:.0f} count={ka.count} name={ka.key}"
+                    )
             self._kprof = None
 
     def train(self):
