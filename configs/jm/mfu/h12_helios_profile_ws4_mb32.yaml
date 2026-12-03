@@ -1,0 +1,43 @@
+# helios MFU profile: 4 GH200s at the micro batch h12_chinchilla meant (32 x 1024 per GPU), batch 256, GA 2.
+defaults:
+  - /base_schema
+  - ../../_cluster@_here_: helios_probe
+  - ../../_model/h_balanced@_here_: h12
+  - ../../_trainer@_here_: nano
+  - ../../_dataset@_here_: fineweb
+  - ../../_checkpoints@_here_: none
+  - ../../_misc@_here_: default
+  - _self_
+
+common:
+  sequence_length: 1024
+  batch_size: 256
+
+trainer:
+  # micro 32 x 1024 per GPU: 2 chunks of batch 256 over 4 GPUs
+  gradient_accumulation_steps: 2
+  # kernel profile at steps 12-13, timers_ms every step; node probe lines (scripts/node_probe.sh) are in the slurm log
+  n_steps: 300
+  learning_rate: 10
+  kernel_profile: true
+  profile_timers: true
+  eval_interval: 0
+  eval_dataloader: null
+
+infrastructure:
+  metric_logger:
+    name: h12_helios_profile_ws4_mb32
+    heavy_metrics_calculation_interval: 0
+    tags:
+      - nano
+      - h12
+      - qk_norm
+      - jm_mfu_benchmarking
+      - helios_mfu_profile
+      - dense
+
+  slurm:
+    # FineWeb holdout indexing alone takes 10-20 min on helios storage
+    time: "01:00:00"
+    gres: gpu:4
+    job-name: ${infrastructure.metric_logger.name}
