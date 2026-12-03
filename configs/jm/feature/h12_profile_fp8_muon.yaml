@@ -1,0 +1,9 @@
+# h12_profile_fp8 with Muon on the hidden matrices (FSDP2 split Newton-Schulz), for the FP8 + Muon check.
+defaults:
+  - h12_profile_fp8@_global_
+  - override ../../_trainer/_optimizer@optimizer: muon
+  - _self_
+
+infrastructure:
+  metric_logger:
+    name: h${common.h}_profile_fp8_muon

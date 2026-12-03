@@ -117,3 +117,34 @@ def test_sharded_checkpoint_round_trips(cpu_process_group, tmp_path):
     torch.testing.assert_close(
         next(iter(fresh.parameters())).full_tensor(), saved, rtol=0, atol=0
     )
+
+
+def test_float8_all_gather_checkpoint_loads_anywhere(cpu_process_group, tmp_path):
+    """Float8 all-gather's torchao weight subclass is saved plain: bf16 and FP8 models load it."""
+    import torch.distributed.checkpoint as dcp
+    from torchao.float8 import Float8LinearConfig, convert_to_float8_training
+
+    from src.core.checkpointing import TrainingState
+
+    def build(float8):
+        model = torch.nn.Sequential(torch.nn.Linear(16, 16), torch.nn.Linear(16, 16))
+        if float8:
+            config = Float8LinearConfig(enable_fsdp_float8_all_gather=True)
+            convert_to_float8_training(model, config=config)
+        model = _shard(model)
+        optimizer = torch.optim.AdamW(model.parameters(), lr=1e-3)
+        scheduler = torch.optim.lr_scheduler.ConstantLR(optimizer, factor=1.0)
+        return TrainingState(model, optimizer, scheduler)
+
+    torch.manual_seed(0)
+    state = build(float8=True)
+    saved = next(iter(state.model.parameters())).full_tensor().clone()
+    folder = str(tmp_path / "float8")
+    dcp.save({"app": state}, checkpoint_id=folder)
+
+    for float8 in (False, True):
+        torch.manual_seed(99)
+        fresh = build(float8)
+        dcp.load(state_dict={"app": fresh}, checkpoint_id=folder)
+        loaded = next(iter(fresh.model.parameters())).full_tensor()
+        torch.testing.assert_close(loaded, saved, rtol=0, atol=0)

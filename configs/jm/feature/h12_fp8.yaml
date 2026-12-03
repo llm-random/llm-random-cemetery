@@ -1,0 +1,23 @@
+# h12_chinchilla with FP8 (torchao float8) in the hidden layers and the LM head, token-matched: same batch, data and 50_000 steps.
+defaults:
+  - ../h12_chinchilla@_global_
+  - _self_
+
+# A loss check of the setting meant for h24+, not a speed run: at h12 FP8 is ~9% slower per
+# step (plan/lines/line6_fp8.md). learning_rate 10 inherited; MFU stays on the bf16 peak.
+float8:
+  recipe: tensorwise
+  fsdp_float8_all_gather: false
+  head: true
+
+infrastructure:
+  metric_logger:
+    name: h12_fp8
+    tags:
+      - nano
+      - h12
+      - chinchilla
+      - wsd
+      - qk_norm
+      - bs64
+      - fp8
