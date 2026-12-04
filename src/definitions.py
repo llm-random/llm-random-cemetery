@@ -174,6 +174,7 @@ class TrainerSchema:
     checkpoint: CheckpointSchema = field(default_factory=CheckpointSchema)
     distributed: Optional[DistributedSchema] = MISSING
     batch_size_warmup: Optional[BatchSizeWarmupSchema] = MISSING
+    gc_interval: int = MISSING
     # Dataloaders are dataset-world `_target_` trees (out of scope this round);
     # eval_dataloader is null in the audit configs that switch eval off.
     train_dataloader: Any = MISSING
