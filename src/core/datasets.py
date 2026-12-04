@@ -395,6 +395,11 @@ def collate_wrapper(examples):
     return torch.from_numpy(np.array(examples))
 
 
+def _single_threaded_tokenizer(_worker_id):
+    # Otherwise each 1000-doc map batch is tokenized on every core, stalling the training thread every ~12 batches.
+    os.environ["TOKENIZERS_PARALLELISM"] = "false"
+
+
 def get_dataloader(
     dataset: AbstractDataset,
     total_batch_size: int,
@@ -414,6 +419,7 @@ def get_dataloader(
         collate_fn=collate_fn,
         pin_memory=True,
         num_workers=num_workers,
+        worker_init_fn=_single_threaded_tokenizer,
     )
 
     return dataloader

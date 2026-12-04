@@ -16,6 +16,8 @@ trainer:
   learning_rate: null
   weight_decay: 0.1
   batch_size_warmup: null
+  # Python GC: 0 = automatic; N = automatic off, a generation-1 collect every N steps.
+  gc_interval: 0
   # Token superposition (arXiv 2605.06546) for the first `steps` steps; 0 = off.
   token_superposition:
     bag_size: 1
@@ -24,6 +26,8 @@ trainer:
 
   distributed:
     fsdp2:
+      # Gather params / reduce grads once per step, not per micro-step: helios h12 micro 16 MFU 13.6% -> 25.7%.
+      reshard_once_per_step: true
       modules_to_shard:
         - ${model.embedding._target_}
         - ${model.encoder.block_fn._target_}
