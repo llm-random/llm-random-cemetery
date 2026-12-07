@@ -1,0 +1,8 @@
+# fp8_sweep_4gpu at h30 (1.52B params, the largest planned): micro 16 x 1024 per GPU (41.9 GiB peak in bf16).
+defaults:
+  - fp8_sweep_4gpu@_global_
+  - _self_
+
+common:
+  ^h: [30]
+  batch_size: 64

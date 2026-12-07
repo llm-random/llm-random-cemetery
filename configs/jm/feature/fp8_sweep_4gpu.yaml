@@ -1,0 +1,75 @@
+# FP8 speed sweep on 4 GPUs: bf16 / FP8 hidden / FP8 hidden + LM head at h12-h24, 200 steps each (plan/lines/line6_fp8.md).
+defaults:
+  # no /base_schema: it rejects the `^` keys below; run_exp checks each grid point instead
+  - ../../_cluster@_here_: lem
+  - ../../_model/h_balanced@_here_: h12
+  - ../../_trainer@_here_: nano
+  - ../../_dataset@_here_: fineweb
+  - ../../_checkpoints@_here_: none
+  - ../../_misc@_here_: default
+  - _self_
+
+common:
+  ^h: [12, 16, 20, 24]
+  sequence_length: 1024
+  # micro 32 x 1024 per GPU, as line 6's 2-GPU runs
+  batch_size: 128
+
+# Tensorwise without float8 all-gather: the fastest FP8 setting at h12-h24 on 2 GPUs.
+^float8:
+  - null
+  - recipe: tensorwise
+    fsdp_float8_all_gather: false
+    head: false
+  - recipe: tensorwise
+    fsdp_float8_all_gather: false
+    head: true
+
+trainer:
+  gradient_accumulation_steps: 1
+  # speed only: median train/step_time over steps 50-199, after compile warm-up
+  n_steps: 200
+  learning_rate: 10
+  # steps 12-13, outside the median window; kprof lines land in the W&B output.log
+  kernel_profile: true
+  eval_interval: 0
+  eval_dataloader: null
+  train_dataloader:
+    dataset:
+      # 2 FineWeb files copied to node-local NVMe (script below): Lustre stalled the loader on 2026-11-30
+      path: ${oc.env:TMPDIR_LOCAL,/tmp}/fineweb_2files
+      holdout_rows: 8192
+
+infrastructure:
+  metric_logger:
+    name: h${common.h}_fp8_sweep
+    heavy_metrics_calculation_interval: 0
+    tags:
+      - nano
+      - qk_norm
+      - fp8_dev
+      - fp8_sweep
+
+  slurm:
+    time: "00:30:00"
+    gres: gpu:hopper:4
+    job-name: fp8_sweep
+
+  # lem.yaml's script (a list override replaces it whole), then the local FineWeb copy
+  script:
+    - '${export_env_variables_placeholders:}'
+    - 'export PROJECT_HOME_PATH=/lustre/pd03/plgrid/plgllmefficont3/nano/pretraining'
+    - 'export HF_HOME=$PROJECT_HOME_PATH/hf_cache'
+    - 'export HYDRA_FULL_ERROR=1'
+    - 'export USER_HOME_PATH=$PROJECT_HOME_PATH/$USER'
+    - 'export HF_DATASETS_CACHE="$USER_HOME_PATH/hf_datasets"'
+    - 'export HF_MODULES_CACHE="$USER_HOME_PATH/hf_modules"'
+    - 'export HF_HUB_CACHE="$USER_HOME_PATH/hf_cache"'
+    - 'export HF_DATASETS_TRUST_REMOTE_CODE=1'
+    - 'export XDG_DATA_HOME="$USER_HOME_PATH/data"'
+    - 'export XDG_CACHE_HOME="$USER_HOME_PATH/cache"'
+    - 'export XDG_STATE_HOME="$USER_HOME_PATH/state"'
+    - 'export PIXI_PACK_DIR=${infrastructure.pixi_pack_dir}'
+    - 'export PIXI_LOCK_HASH=${pixi_lock_hash:}'
+    - 'source scripts/pixi_unpack_env.sh'
+    - 'python scripts/fineweb_local_subset.py ${cluster_switch.train_path_fineweb} $TMPDIR_LOCAL/fineweb_2files 2 || exit 1'

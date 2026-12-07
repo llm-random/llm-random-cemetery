@@ -1,0 +1,23 @@
+# h12_fp8 with the LM head back in bf16, token-matched to h12_chinchilla: is the FP8 head what made h12_fp8 unstable?
+defaults:
+  - ../h12_chinchilla@_global_
+  - _self_
+
+# FP8 in the hidden layers only; learning_rate 10 inherited.
+float8:
+  recipe: tensorwise
+  fsdp_float8_all_gather: false
+  head: false
+
+infrastructure:
+  metric_logger:
+    name: h12_fp8_no_head
+    tags:
+      - nano
+      - h12
+      - chinchilla
+      - wsd
+      - qk_norm
+      - bs64
+      - fp8
+      - feature_compare
