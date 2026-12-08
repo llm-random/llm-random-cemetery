@@ -574,7 +574,14 @@ def _attention(qk_clip, qk_norm=False):
         "document_masking": False,
     }
     return build_attention(
-        0, attention=attention, n_blocks=1, dmodel=64, q_heads=4, kv_heads=2, seq_len=16
+        0,
+        attention=attention,
+        ngpt=False,
+        n_blocks=1,
+        dmodel=64,
+        q_heads=4,
+        kv_heads=2,
+        seq_len=16,
     )
 
 

@@ -6,6 +6,7 @@ import torch.nn as nn
 from typing import Callable, Optional
 import torch.nn.functional as F
 import torch.distributed as dist
+from torch.distributed.tensor import DTensor, Shard
 from torch.nn.attention import SDPBackend
 from torch.nn.attention.flex_attention import (
     create_block_mask,
@@ -21,6 +22,8 @@ HC_EPS = 1e-6
 # mHC init: gating factors 0.01 (paper Table 5); bias logits +-3, the pattern in DeepSeek-V4's checkpoint.
 HC_SCALE_INIT = 0.01
 HC_BIAS_INIT = 3.0
+# nGPT (arXiv 2410.01131) as NVIDIA's ngpt/model.py: the eigen learning rates alpha start at 0.05.
+NGPT_ALPHA_INIT = 0.05
 from torch.nn.init import trunc_normal_ as trunc_normal_
 from torch.nn import (
     LayerNorm as LayerNorm,
@@ -256,6 +259,45 @@ def _sinkhorn(logits):
     return comb
 
 
+class NGPTResidual(Residual):
+    """nGPT's residual on the unit sphere (arXiv 2410.01131 Eq. 10-11): h <- norm(h + alpha (norm(layer(h)) - h))."""
+
+    def __init__(self, norm, layer, log_name, dmodel):
+        # norm is None: nGPT has no norm layers.
+        super().__init__(norm, layer, log_name)
+        self.alpha = NGPTScale(dmodel, NGPT_ALPHA_INIT, dmodel**-0.5)
+
+    def forward(self, x, **layer_kwargs):
+        out = self.layer(x, **layer_kwargs)
+        # The reference renormalizes h here too ("normally not needed"): it also covers bf16 drift.
+        h = _unit(x)
+        update = self.alpha().abs() * (_unit(out) - h)
+        if (
+            self.metric_logger is not None
+            and self.metric_logger.heavy_metrics_this_step
+        ):
+            # The stream's norm is 1; the update is the step along the sphere, before renormalizing.
+            self._accumulate_intermediate_metrics(x, update)
+        return _unit(h + update).to(x.dtype)
+
+
+class NGPTScale(nn.Module):
+    """An nGPT scaling vector (arXiv 2410.01131 Sec. 2.5): stored at `scaling`, read as weight * init / scaling."""
+
+    def __init__(self, size, init, scaling):
+        super().__init__()
+        self.weight = nn.Parameter(torch.full((size,), float(scaling)))
+        self.factor = init / scaling
+
+    def forward(self):
+        return self.weight * self.factor
+
+
+def _unit(x):
+    """x over its norm along the last dim, in fp32 (nGPT's justnorm)."""
+    return F.normalize(x.float(), dim=-1)
+
+
 class RoPE(nn.Module):
     """
     This code is mostly taken from HF for Llama #TODO (add url)
@@ -365,6 +407,7 @@ class RoPEAttention(nn.Module):
         rope: bool,
         qk_norm: bool,
         qk_clip,
+        ngpt: bool,
         factor=32,
         low_freq_factor=1,
         high_freq_factor=4,
@@ -420,6 +463,25 @@ class RoPEAttention(nn.Module):
                 "max_logits", torch.full((q_heads,), float("-inf")), persistent=False
             )
 
+        # nGPT's scales, built last and only when on.
+        self.ngpt = ngpt
+        if ngpt:
+            if qk_norm or qk_clip is not None:
+                raise ValueError(
+                    "ngpt normalizes q and k itself; it can't take qk_norm or qk_clip"
+                )
+            # s_qk per kv head and dim, shared by its query heads (the paper's MHA has one per head).
+            self.s_qk = NGPTScale(kv_heads * self.dhead, 1.0, dmodel**-0.5)
+            if self.output_gate:
+                # Unit rows give the gate logits of ~1/sqrt(dmodel): scaled back as s_v is in the FF.
+                self.s_g = NGPTScale(q_heads * self.dhead, dmodel**0.5, 1.0)
+
+    def _ngpt_qk(self, q, k):
+        """Unit q, k per head times s_qk; q also times dhead, so SDPA's 1/sqrt(dhead) gives nGPT's sqrt(dhead)."""
+        s_k = self.s_qk().view(self.kv_heads, 1, self.dhead)
+        s_q = s_k.repeat_interleave(self.q_heads // self.kv_heads, dim=0)
+        return (_unit(q) * s_q * self.dhead).to(q.dtype), (_unit(k) * s_k).to(k.dtype)
+
     def _attention_tracking_max_logits(self, q, k, v):
         """Causal attention that also raises max_logits to each head's largest logit here.
 
@@ -459,6 +521,9 @@ class RoPEAttention(nn.Module):
         if self.use_rope:
             q = self.rope(q)
             k = self.rope(k)
+        if self.ngpt:
+            # After RoPE, as the reference: s_qk scales the rotated dims.
+            q, k = self._ngpt_qk(q, k)
 
         v = value_states.view(batch, seq_len, self.kv_heads, -1).transpose(1, 2)
 
@@ -485,7 +550,10 @@ class RoPEAttention(nn.Module):
         attention_output = attention_output.transpose(1, 2).contiguous().flatten(-2)
         if self.output_gate:
             # Elementwise, head-specific, query-dependent gate (Qwen's best variant).
-            attention_output = attention_output * torch.sigmoid(self.g_proj(x))
+            gate = self.g_proj(x)
+            if self.ngpt:
+                gate = gate * self.s_g()
+            attention_output = attention_output * torch.sigmoid(gate)
         output = self.o_proj(attention_output)
 
         return output
@@ -506,6 +574,28 @@ class GatedFeedForward(nn.Module):
         x = x * gated
         x = self.ff_post_act(x)
         return x
+
+
+class NGPTFeedForward(nn.Module):
+    """nGPT's SwiGLU (arXiv 2410.01131 Eq. 20-21): a GatedFeedForward's matrices, branches scaled by s_u, s_v."""
+
+    def __init__(self, ff):
+        super().__init__()
+        if type(ff) is not GatedFeedForward:
+            raise ValueError(
+                f"ngpt scales SwiGLU's branches; it needs GatedFeedForward, got {type(ff).__name__}"
+            )
+        self.ff_pre_act = ff.ff_pre_act
+        self.ff_post_act = ff.ff_post_act
+        self.gate = ff.gate
+        dff, dmodel = self.gate.weight.shape
+        # Read as weight * sqrt(dmodel), as the reference's suv: SiLU's input starts at unit scale.
+        self.s_u = NGPTScale(dff, dmodel**0.5, 1.0)
+        self.s_v = NGPTScale(dff, dmodel**0.5, 1.0)
+
+    def forward(self, x):
+        gated = F.silu(self.gate(x) * self.s_v())
+        return self.ff_post_act(self.ff_pre_act(x) * self.s_u() * gated)
 
 
 class GeluFeedForward(nn.Module):
@@ -538,6 +628,7 @@ class TransformerBlock(nn.Module):
         ff_layer_fn,
         dmodel,
         residual_streams,
+        ngpt,
     ):
         super().__init__()
         self.log_name = f"block[{block_id}]"
@@ -550,17 +641,23 @@ class TransformerBlock(nn.Module):
                 dmodel=dmodel,
                 read_stream=block_id % residual_streams,
             )
+        if ngpt:
+            if residual_streams > 1:
+                raise ValueError(
+                    "ngpt keeps one stream on the unit sphere; it can't take residual_streams > 1"
+                )
+            residual = partial(NGPTResidual, dmodel=dmodel)
 
         # attention_fn takes the block id so the attention type can vary per
         # layer (see src.core.attention.build_attention and the mix patterns).
         self.attention_layer = residual(
-            norm=norm_fn(),
+            norm=None if ngpt else norm_fn(),
             layer=attention_fn(block_id),
             log_name=f"{self.log_name}/residual_attention",
         )
         self.ff_layer = residual(
-            norm=norm_fn(),
-            layer=ff_layer_fn(),
+            norm=None if ngpt else norm_fn(),
+            layer=NGPTFeedForward(ff_layer_fn()) if ngpt else ff_layer_fn(),
             log_name=f"{self.log_name}/residual_feedforward",
         )
 
@@ -690,12 +787,19 @@ class ConcatInjection(nn.Module):
 
 
 class TransformerHead(nn.Module):
-    def __init__(self, linear_fn: Callable, norm_fn: Callable):
+    def __init__(self, linear_fn: Callable, norm_fn: Callable, ngpt: bool):
         super().__init__()
-        self.norm = norm_fn()
+        # nGPT: no final norm (the stream is unit-norm); a learned s_z scales the logits.
+        self.ngpt = ngpt
+        self.norm = None if ngpt else norm_fn()
         self.linear = linear_fn()
+        if ngpt:
+            vocab_size, dmodel = self.linear.weight.shape
+            self.s_z = NGPTScale(vocab_size, 1.0, dmodel**-0.5)
 
     def forward(self, x):
+        if self.ngpt:
+            return self.linear(x) * self.s_z()
         x = self.norm(x)
         x = self.linear(x)
         return x
@@ -709,6 +813,7 @@ class LLM(nn.Module):
         head: nn.Module,
         document_masking: bool,
         eos_token_id: int,
+        ngpt: bool,
     ):
         super().__init__()
         self.embedding = embedding
@@ -716,6 +821,10 @@ class LLM(nn.Module):
         self.head = head
         self.document_masking = document_masking
         self.eos_token_id = eos_token_id
+        self.ngpt = ngpt
+        if ngpt:
+            # Same init draws as off, then onto the unit sphere; add_ngpt_renorm keeps them there.
+            ngpt_normalize_(ngpt_matrices(self))
 
     def forward(self, input_ids):
         seq_len = input_ids.shape[1]
@@ -749,6 +858,71 @@ class LLM(nn.Module):
 
         batch, seq_len = input_ids.shape
         return _create_block_mask(mask_mod, batch, seq_len, input_ids.device)
+
+
+def ngpt_matrices(model):
+    """Every nGPT matrix with its dmodel dim, as NVIDIA's normalize_matrices: 1 for inputs, 0 for outputs."""
+    pairs = []
+    for m in model.modules():
+        if isinstance(m, nn.Embedding):
+            pairs.append((m.weight, 1))
+        elif isinstance(m, TransformerHead):
+            pairs.append((m.linear.weight, 1))
+        elif isinstance(m, RoPEAttention):
+            inputs = [m.q_proj, m.k_proj, m.v_proj] + (
+                [m.g_proj] if m.output_gate else []
+            )
+            pairs += [(p.weight, 1) for p in inputs] + [(m.o_proj.weight, 0)]
+        elif isinstance(m, NGPTFeedForward):
+            pairs += [(m.ff_pre_act.weight, 1), (m.gate.weight, 1)]
+            pairs.append((m.ff_post_act.weight, 0))
+    covered = {id(w) for w, _ in pairs}
+    missing = [
+        n for n, p in model.named_parameters() if p.ndim > 1 and id(p) not in covered
+    ]
+    if missing:
+        raise ValueError(f"ngpt has no unit-norm rule for {missing}")
+    return pairs
+
+
+@torch.no_grad()
+def ngpt_normalize_(matrices):
+    """Each matrix over its norms along dmodel; FSDP2 shards dim 0, so dim-0 norms sum squares over ranks."""
+    local = [w.to_local() if isinstance(w, DTensor) else w for w, _ in matrices]
+    norms = [
+        torch.linalg.vector_norm(t, dim=dim, keepdim=True)
+        for t, (_, dim) in zip(local, matrices)
+    ]
+    spanning = [
+        i for i, (w, dim) in enumerate(matrices) if dim == 0 and isinstance(w, DTensor)
+    ]
+    if spanning:
+        # One all-reduce for every matrix whose dmodel columns cross the shards.
+        squares = torch.cat([norms[i].flatten() ** 2 for i in spanning])
+        dist.all_reduce(squares, group=matrices[spanning[0]][0].device_mesh.get_group())
+        sizes = [norms[i].numel() for i in spanning]
+        for i, square in zip(spanning, squares.split(sizes)):
+            norms[i] = square.sqrt().view_as(norms[i])
+    for t, norm in zip(local, norms):
+        t.div_(norm)
+
+
+def add_ngpt_renorm(optimizer, model):
+    """nGPT: matrices back to unit norm along dmodel after every optimizer step. Call on the sharded model."""
+    if not model.ngpt:
+        return
+    matrices = ngpt_matrices(model)
+    placements = {w.placements for w, _ in matrices if isinstance(w, DTensor)}
+    if placements - {(Shard(0),)}:
+        raise ValueError(
+            f"ngpt's renorm handles FSDP2's Shard(0) only, got {placements}"
+        )
+
+    def renorm(optimizer, args, kwargs):
+        with torch.profiler.record_function("ngpt_renorm"):
+            ngpt_normalize_(matrices)
+
+    optimizer.register_step_post_hook(renorm)
 
 
 def attention_mechanism(

@@ -79,6 +79,8 @@ class CommonSchema:
     loop: LoopSchema = field(default_factory=LoopSchema)
     # Parallel residual streams (mHC, src/core/model.py HyperConnection); 1 = one plain residual.
     residual_streams: int = MISSING
+    # nGPT: unit-norm weights and hidden states (src/core/model.py NGPTResidual); false = the plain model.
+    ngpt: bool = MISSING
 
 
 @dataclass

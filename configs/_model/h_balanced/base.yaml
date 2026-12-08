@@ -44,11 +44,14 @@ common:
     injection: none
   # residual streams, mixed by mHC above 1 (arXiv 2512.24880; 4 cost ~1.7x step time at h12, no fused kernel); 1 = plain residual
   residual_streams: 1
+  # nGPT (arXiv 2410.01131): weights and hidden states on the unit sphere, no norm layers; needs qk_norm off
+  ngpt: false
 
 
 model:
   _target_: src.core.model.LLM
   document_masking: ${common.attention.document_masking}
+  ngpt: ${common.ngpt}
   # GPT-NeoX <|endoftext|>, which ends every document (checked 2026-11-12)
   eos_token_id: 0
 
@@ -71,6 +74,7 @@ model:
       _partial_: true
       dmodel: ${common.dmodel}
       residual_streams: ${common.residual_streams}
+      ngpt: ${common.ngpt}
       norm_fn:
         _target_: src.core.model.RMSNorm
         _partial_: true
@@ -81,6 +85,7 @@ model:
         _target_: src.core.attention.build_attention
         _partial_: true
         attention: ${common.attention}
+        ngpt: ${common.ngpt}
         n_blocks: ${common.n_blocks}
         dmodel: ${common.dmodel}
         q_heads: ${common.q_heads}
@@ -116,6 +121,7 @@ model:
 
   head:
     _target_: src.core.model.TransformerHead
+    ngpt: ${common.ngpt}
     linear_fn:
       _target_: src.core.model.Linear
       _partial_: true

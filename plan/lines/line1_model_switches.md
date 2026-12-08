@@ -2,7 +2,7 @@
 
 ## Human
 
-Line 1 adds seven model-code switches, one task at a time. Now: Task 6/7, Wider residual, done
+Line 1 adds seven model-code switches, one task at a time. Now: Task 7/7, nGPT, done
 (task 5 waits for its go/no-go). Every switch is off by default, and off means identical
 training to before.
 
@@ -12,14 +12,15 @@ training to before.
 - [x] Document masking: attend only within each document; h12: lower loss, steps 1.6% slower
 - [ ] Indexer sparse attention (tentative): attend to top-k keys
 - [x] Wider residual: 4 mHC streams; h12: loss −0.023, steps 1.72× slower
-- [ ] nGPT: weights and activations on the unit sphere
+- [x] nGPT: unit-norm weights and stream; h12 run ready
 
 **Needs Janek:**
 - Before task 5: still wanted, and at what sequence length and k?
 - Decided 2026-12-02, yes: the loaders read sequence_length + 1 tokens, so the model input is 1024, not 1023.
 - Add wider residual to the feature_compare2 runs? Its config now matches the new base (14,850 steps, ~1.7× the baseline's run time).
+- nGPT's h12 run uses the baseline's one LR (2^-10); nGPT's best LR may differ. Add an LR grid?
 
-**Last change:** 2026-12-07: wider residual rebased and ready to land. Its batch-64 h12 run had loss 0.023 below the baseline at equal FLOPs, with steps 1.72× slower; a fused kernel can come later.
+**Last change:** 2026-12-08: nGPT built; off trains exactly as before. Its h12 config (same FLOPs, no weight decay or warmup, QK-norm off) is ready to launch.
 
 ## AI
 
@@ -83,7 +84,7 @@ Janek can't review everything, so most calls are yours.
 | 4 | Document masking | done | `common.attention.document_masking`, off (`false`) in `base.yaml`, in `SWITCHES` (planned types raise). `LLM` takes `document_masking` (interpolated) and `eos_token_id` (`0` in `base.yaml`'s model node). When on, `LLM.document_block_mask` builds one `create_block_mask(B=batch, H=None)` per forward: causal AND equal `doc_ids` (exclusive EOS cumsum); RoPE stays global. `block_mask` goes `TransformerEncoder.forward(x, block_mask)` → `TransformerBlock.forward(x, block_mask)` → attention `Residual(x, block_mask=...)` (`Residual.forward(x, **layer_kwargs)`; the FF residual gets none) → `RoPEAttention.forward(x, block_mask)`, which calls `_flex_attention` (borrowed from `origin/ame_improve`, default scale) or, on `None`, the untouched SDPA call. Departures: `block_mask` is a required argument (no default) at every level, including `_PlannedAttention.forward`; `LLM.forward(*args, **kwargs)` became `forward(input_ids)`; token-superposition bags (3-D input) raise with the switch on. Rebased onto `7efc200c` (looped transformer, Muon): the looped encoder passes `block_mask` at all three block calls (prelude, every pass of the core, coda); `qk_clip` with `document_masking` raises at build, because QK-Clip's max-logit path calls the causal flash kernel and would drop the mask. `mfu.py`: one docstring line, count stays dense, so `h12_document_masking` keeps 50_000 steps (drops the `baseline` tag). Configs in `configs/jm/feature/`: `tiny_local_document_masking` (seq 256: 76% of its training sequences hold a boundary, 8.5% at 16), `h12_document_masking` (its run used lem's installed pixi env through an `infrastructure.script` override, since dropped now that this lock is packed), `h12_profile_document_masking` (step profile: masking off/on × input 1023/1024; `LLM.forward` wraps the mask build in a `document_block_mask` profiler range), and the switch in `tiny_local_line1_all`. Compiled path first ran in the h12 run, clean (12 blocks compiled, no recompiles). h12 result (`gv010md5` vs baseline `kiu7rawb`, on lem's installed pixi env): `final_ce` 3.1000 vs 3.1063 (−0.0063); train-loss 5k-step window means lower in every window, −0.013 at 0–5k shrinking to −0.0055 at 45–50k (NoPE's wander ±0.006 around 0); downstream mean (9 tasks, `acc_norm` where present) 40.8 vs 41.8%, plain `acc` 41.1 vs 41.0% (noise band); lambada ppl 465 vs 490. Speed: 563k vs 649k tokens/s (−13%; the baseline LR grid spans 636–654k), step 0.116 vs 0.101 s, MFU 24.3 vs 28.0%; peak memory equal (20.89 GiB, so flex ran fused); downstream eval 130 vs 70 s per eval (1.85×, eager flex unfused). Step profile (`h12_profile_document_masking`, 2026-11-29, masking off/on × input 1023/1024): of the +15 ms/step at input 1023, ~11 ms is flex's kernels (24.6 vs flash's 13.8 ms/step), which run ~1.8× slower when the length isn't a multiple of 128; at input 1024 flex costs only +1.5 ms (forward +2.0, backward −0.5, skipped blocks pay off). The other ~4 ms is building the mask once per forward: 0.7 ms of kernels, the rest GPU idle while the CPU launches its ~75 eager ops. Fixed (2026-11-29; re-profile 2026-11-30: 102.45 vs 100.8 ms/step off, +1.6%, was +15.0 ms; flex kernels 13.6 vs flash 13.8 ms/step; mask build 0.06 ms of kernels, ~0.55 ms span): with masking on, `LLM.forward` pads the input with EOS to a multiple of `FLEX_BLOCK_SIZE` (128) and cuts the padding before the head (causal, so real tokens never see it); `_rope_attention` rounds RoPE's table length up to match; `_create_block_mask` compiles `create_block_mask` on GPU (one graph, no recompile when each forward passes a new `mask_mod`, mask identical to eager). |
 | 5 | Indexer sparse attention (tentative) | todo | |
 | 6 | Wider residual stream (tentative) | done | `common.residual_streams`, off (`1`) in `base.yaml`. Pick: mHC exactly as DeepSeek-V4's `inference/model.py` (dynamic coefficients, 4 streams in the configs). Per sublayer, `HyperConnection` maps the RMS-normalized flattened streams through `fn` (`[(2+n)·n, n·dmodel]`) to pre = σ(α·…+b)+ε, post = 2σ(α·…+b), comb = Sinkhorn(α·…+b) (softmax, then 20 column/row passes, ε 1e-6); the layer reads Σ pre_j x_j, and stream k becomes post_k·out + Σ_j comb[j,k]·x_j. The streams start as copies of the embedding; `HyperHead` (sigmoid pre only) collapses them before `TransformerHead`. Matches a transcription of DeepSeek's `hc_pre`/`hc_post`/`hc_split_sinkhorn` (read, post, comb exact; write 5e-7). Init (the paper gives only α = 0.01, DeepSeek's code none): α 0.01, `fn` 0, b_pre +3 on stream `block_id mod n` and −3 elsewhere (both sublayers; the head reads `n_blocks mod n`), b_post 0, b_res +3 diagonal / −3 off. That is the pattern in DeepSeek-V4-Flash's released biases (pre peaks at stream `layer mod 4` in every layer checked; res sits at ±3 where training left it). At init the 4-stream model computes the 1-stream function (logits within 2e-5). Code: `HyperResidual(Residual)`, which `TransformerBlock` builds when `residual_streams > 1` (1 builds plain `Residual`); `TransformerBlock` takes `dmodel` and `residual_streams`, `TransformerEncoder` takes `residual_streams`; `LLM` is unchanged, since expanding and collapsing happen inside the encoder, so `block_mask` and the looped encoder's injection pass through per stream. Departure: `fn`'s matmul runs in the stream's dtype (bf16 under FSDP2, which casts `fn` to bf16 anyway; the paper uses tf32); coefficients and Sinkhorn run in fp32. Residual metrics keep their names: `residual_stream` is what the sublayer reads (Σ pre_j x_j, before its norm), `updates` is the sublayer output before the post weights. `mfu.py`: `fn` is a per-token matmul, so 6·P is right (h12 +10,690,560 FLOPs/token, +1.25%); the uncounted elementwise mixing is ~0.4% (one docstring line). `h12_wider_residual`: 4 streams on the feature_compare2 base (batch ramp 64/128/256, seed 2026), 14,850 steps (FLOPs-matched at s=1024), tags + `wider_residual`, `feature_compare2`, 6 h limit. Configs in `configs/jm/feature/`: `tiny_local_wider_residual`, `h12_wider_residual`, `h12_profile_wider_residual` (1 vs 4 streams), and `residual_streams: 4` in `tiny_local_line1_all`. Profile (lem job 6485592, 2 GPUs, one job running both points, compiled, no recompiles): step 174.1 vs 98.7 ms (+76%; forward 48 vs 32, backward 119 vs 61 ms), MFU 16.4 vs 28.7%, 376k vs 663k tokens/s, peak memory 27.7 vs 21.3 GiB (+30%). The extra time is memory-bound Triton kernels over the 4×-wide stream (read, write, the comb/pre gradient reductions, the rms before `fn`), the skinny `fn` GEMMs (N=24) and 4× larger bf16 adds. The paper's +6.7% needs fused TileLang kernels with recomputation, at d ≥ 4096, where matmuls dominate. |
-| 7 | nGPT | todo | |
+| 7 | nGPT | done | `common.ngpt`, off (`false`) in `base.yaml`; `LLM`, `TransformerBlock`, `TransformerHead` and `build_attention` take `ngpt` (interpolated); `build_attention` passes it to every builder beside `rope`, `_planned` refuses it. As NVIDIA's `ngpt/model.py` and `train.py` (constants read from the code): `NGPTResidual(Residual)`, with no norm, does h ← norm(norm(h) + \|α\|(norm(layer(h)) − norm(h))) in fp32, α per dim (0.05 at init); `RoPEAttention` unit-normalizes q and k per head after RoPE, scales both by s_qk (1 at init) and multiplies q by dhead, so every attention path's default 1/√dhead gives nGPT's √dhead; `NGPTFeedForward` takes a built `GatedFeedForward`'s three matrices (same state-dict names) and scales its u and v (SiLU) branches by s_u, s_v (√dmodel at init, as the reference's suv); `TransformerHead` drops its norm and multiplies the logits by s_z (1 at init). Each scale is an `NGPTScale` (1-D `weight` stored at the reference's init scaling, read as weight · init / scaling), so line 2's groups put it in `vector`. `LLM.__init__` normalizes the init draws (the same as off) onto the sphere: embedding and head rows, q/k/v (and g) rows (dim 1), o_proj and ff_post_act columns (dim 0). Post-step renorm: `add_ngpt_renorm(optimizer, model)` (`model.py`), called in `main.py`'s `get_model_optimizer_scheduler` right after `build_optimizer_and_scheduler`, on the sharded model; `ngpt_normalize_` divides FSDP2's Shard(0) local rows by their norms directly and sums the dim-0 squares of every o_proj/ff_post_act shard in one all-reduce. `ngpt_matrices` raises on a 2-D parameter it has no rule for. Departures: under GQA one s_qk per kv head and dim, shared by its query heads (the paper is MHA, one per head; identical there); with the gate on, g_proj rows are unit-norm too and a learned s_g (√dmodel at init, like s_v) scales the gate logits, which unit rows would otherwise hold at ~1/√dmodel (not in the paper). Raises at build with `qk_norm`, `qk_clip`, `residual_streams > 1`, any FF but `GatedFeedForward` (MoE, GELU), the planned types and `loop.injection: concat`; works with the gate, NoPE, document masking and a looped encoder without injection. Residual metrics: `residual_stream` is the unit-norm stream (norm 1), `updates` is \|α\|(norm(out) − h), the step along the sphere before renormalizing. `mfu.py`: one docstring line; counted FLOPs equal the dense model's (854,654,976/token at s=1024). `h12_ngpt`: feature_compare2 base (batch ramp, seed 2026), 15_000 steps, QK-norm off, weight decay 0, warmup 0, LR 2^-10, 5 h limit (unprofiled), tags drop `baseline` and `qk_norm`, add `ngpt`. Configs in `configs/jm/feature/`: `tiny_local_ngpt`, `h12_ngpt`; not in `tiny_local_line1_all`, where it raises (residual streams, QK-norm). |
 
 Tasks run in order. Proposal, not decided yet: run 5 and 6 in parallel once 4 has landed (they
 touch different classes; see task 6).
@@ -506,10 +507,11 @@ and into your report, not into the diff. Don't add new test files unless your se
   - No weight decay and no warmup; that goes in the configs, not the code. So
     `h12_ngpt.yaml` sets those beside the switch (departures beyond stage 2's switch, `n_steps`
     and tags), and its comment says why. nGPT adds only 1-D scales and drops 1-D norms, so its
-    counted FLOPs don't change and it keeps 50_000 steps.
+    counted FLOPs don't change and it keeps the baseline's steps (15_000 on the
+    feature_compare2 base).
 - **The post-step renorm** needs a hook where the optimizer is built, which is line 2's code in
-  `main.py` (`optimizer.register_step_post_hook`). Agree with Janek on where it goes. By then
-  line 2 has likely landed.
+  `main.py` (`optimizer.register_step_post_hook`). Line 2 has landed: `main.py`'s
+  `get_model_optimizer_scheduler` registers it right after `build_optimizer_and_scheduler`.
 - **FSDP2:** for `o_proj` and `ff_post_act`, dmodel is dim 0, which FSDP2 shards. Their norms
   cross shards; check this.
 - **FFN slot:** `s_u` and `s_v` touch line 3's slot. Put them in an nGPT feed-forward class, not
@@ -518,6 +520,27 @@ and into your report, not into the diff. Don't add new test files unless your se
   - Raises with QK-norm (nGPT normalizes q and k itself), the indexer and wider residual.
   - Works with the gate, NoPE and document masking.
 - **Size:** this is the largest diff of the line and may be split into two prompts.
+- **As built (2026-12-08):**
+  - One prompt. Constants, init scalings, the RoPE-then-norm order, the √dhead softmax scale
+    and the renorm dims were read from NVIDIA's `ngpt/model.py` and `train.py`, not recalled.
+    The init keeps the off model's draws and normalizes them.
+  - QK-Clip also raises (it rescales W_q and W_k, which nGPT renormalizes). The indexer
+    doesn't exist yet, so task 5 adds its own raise with `ngpt`. The loop's concat injection
+    raises through `ngpt_matrices` (its `[I | 0]` init has zero columns).
+  - The q/k norms, the residual's norms and the gate scale run in fp32 and cast back. Under
+    FSDP2 the scales reach the forward in bf16 (as every gain does); the reference keeps them
+    in fp32.
+  - The reference's extra `norm(h)` in the residual stays: it also absorbs bf16 drift and the
+    token-superposition bag mean, which isn't unit-norm.
+  - Checks: off is bit-identical on tiny_local (201 logged values); FSDP2 on 2 and 3 CPU gloo
+    ranks (3 gives uneven shards): gathered weights match the unsharded renorm to 9e-8 and the
+    o_proj/ff_post_act column norms are within 5e-7 of 1, also after a real AdamW step; a
+    tiny_local run's checkpoint has every matrix unit-norm within 5e-7, so the hook runs in
+    `main.py`; whole-block `torch.compile(fullgraph=True)` on CPU gives one graph for all
+    blocks, no recompiles. The compiled GPU path first runs in `h12_ngpt`.
+  - Cost not profiled. The extra norms are elementwise and fuse into the compiled block; the
+    renorm runs eager over 86 matrices at h12 (a norm and a divide each) plus one all-reduce
+    per step, inside an `ngpt_renorm` profiler range.
 
 ### Cross-cutting issues
 

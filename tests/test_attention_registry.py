@@ -22,7 +22,8 @@ REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 REAL = ("mha", "mqa", "gqa")
 PLANNED = ("mla", "mamba2", "gated_deltanet")
 
-DIMS = dict(dmodel=64, q_heads=4, kv_heads=2, seq_len=16)
+# ngpt is common.ngpt, a builder keyword beside the dims rather than an attention key.
+DIMS = dict(dmodel=64, q_heads=4, kv_heads=2, seq_len=16, ngpt=False)
 
 # Every line-1 attention switch off, and an on value for each; each task adds its key.
 SWITCHES_OFF = {
@@ -94,6 +95,13 @@ def test_a_planned_type_refuses_a_switch_at_build(name, switch):
     attention = {"type": name, **SWITCHES_OFF, switch: SWITCHES_ON[switch]}
     with pytest.raises(ValueError, match=switch):
         build_attention(0, attention=attention, n_blocks=1, **DIMS)
+
+
+@pytest.mark.parametrize("name", PLANNED)
+def test_a_planned_type_refuses_ngpt_at_build(name):
+    attention = {"type": name, **SWITCHES_OFF}
+    with pytest.raises(ValueError, match="ngpt"):
+        build_attention(0, attention=attention, n_blocks=1, **{**DIMS, "ngpt": True})
 
 
 def test_an_unknown_type_is_named_in_the_error():

@@ -1,0 +1,34 @@
+# h12_chinchilla with nGPT (arXiv 2410.01131): unit-norm weights and hidden states, no norm layers.
+defaults:
+  - ../h12_chinchilla@_global_
+  - _self_
+
+common:
+  ngpt: true
+  attention:
+    # nGPT normalizes q and k itself (s_qk); ngpt raises with qk_norm on
+    qk_norm: false
+
+trainer:
+  # Counted FLOPs/token unchanged (854,654,976 at s=1024: nGPT adds only 1-D scales), so n_steps stays 15_000.
+  # nGPT's recipe (NVIDIA ngpt train.py): no weight decay, no LR warmup; the batch ramp stays.
+  weight_decay: 0
+  scheduler:
+    warmup_steps: 0
+
+infrastructure:
+  metric_logger:
+    name: h12_ngpt
+    tags:
+      - nano
+      - h12
+      - chinchilla
+      - wsd
+      - bs256
+      - batch_warmup
+      - ngpt
+      - feature_compare2
+
+  slurm:
+    # nGPT's extra normalizations aren't profiled yet: margin over the baseline's 2.46 h on helios
+    time: "05:00:00"

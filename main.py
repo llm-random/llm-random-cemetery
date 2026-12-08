@@ -17,7 +17,7 @@ from src.core.checkpointing import (
     get_full_checkpoint_path,
 )
 from src.core.metric_loggers import WandbLogger, get_metric_logger
-from src.core.model import Residual
+from src.core.model import Residual, add_ngpt_renorm
 from src.core.optimizers import add_qk_clip, build_optimizer_and_scheduler
 
 # Importing src.definitions registers `base_schema` in Hydra's ConfigStore, which
@@ -207,6 +207,8 @@ def get_model_optimizer_scheduler(cfg, model, learning_rate):
         logger.info("torch.compile applied to the whole model")
     model = setup_distributed_training(model, cfg.trainer.distributed)
     optimizer, scheduler = build_optimizer_and_scheduler(cfg, model, learning_rate)
+    # After sharding: nGPT's dim-0 norms cross FSDP2 shards.
+    add_ngpt_renorm(optimizer, model)
 
     return model, optimizer, scheduler
 

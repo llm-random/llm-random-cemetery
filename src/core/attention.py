@@ -3,9 +3,10 @@
 Every type shares one constructor contract so they are interchangeable per layer:
 
     (dmodel, q_heads, kv_heads, seq_len, rope_base, rope_scale_freqs, init_scale,
-     rope, **one keyword per SWITCHES entry)
+     rope, ngpt, **one keyword per SWITCHES entry)
 
-`rope` is the layer's RoPE on/off, resolved from `common.attention.no_rope_layers`.
+`rope` is the layer's RoPE on/off, resolved from `common.attention.no_rope_layers`;
+`ngpt` is the model-wide `common.ngpt`.
 
 `mha`, `mqa` and `gqa` are real today and are all the same `RoPEAttention` -- they
 differ only in how many kv heads they keep (mha: q_heads, mqa: 1, gqa: the config's
@@ -53,6 +54,7 @@ def _rope_attention(
     rope_scale_freqs,
     init_scale,
     rope,
+    ngpt,
     qk_norm,
     output_gate,
     qk_clip,
@@ -82,6 +84,7 @@ def _rope_attention(
         rope=rope,
         qk_norm=qk_norm,
         qk_clip=qk_clip,
+        ngpt=ngpt,
     )
 
 
@@ -148,10 +151,12 @@ class GatedDeltaNet(_PlannedAttention):
 
 
 def _planned(cls):
-    def build(dmodel, q_heads, kv_heads, rope, **kwargs):
+    def build(dmodel, q_heads, kv_heads, rope, ngpt, **kwargs):
         on = [key for key in SWITCHES if kwargs.pop(key)]
         if not rope:
             on.append("no_rope_layers")
+        if ngpt:
+            on.append("ngpt")
         if on:
             raise ValueError(f"attention type {cls.__name__} does not support {on}")
         return cls(dmodel, q_heads, kv_heads, **kwargs)
@@ -228,6 +233,7 @@ def build_attention(
     block_id,
     *,
     attention,
+    ngpt,
     n_blocks,
     dmodel,
     q_heads,
@@ -243,6 +249,7 @@ def build_attention(
     an optional "mix" (see resolve_layer_types) to swap the type on some layers,
     plus every key in SWITCHES, which goes to the layer's builder as a keyword,
     plus "no_rope_layers", a layer pattern resolved to the builder's `rope` bool.
+    `ngpt` (common.ngpt) goes to the builder as is.
     """
     unknown = set(attention) - {"type", "mix", "no_rope_layers", *SWITCHES}
     if unknown:
@@ -268,5 +275,6 @@ def build_attention(
         rope_scale_freqs=rope_scale_freqs,
         init_scale=init_scale,
         rope=rope,
+        ngpt=ngpt,
         **{key: attention[key] for key in SWITCHES},
     )

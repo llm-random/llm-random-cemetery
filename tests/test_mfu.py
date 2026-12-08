@@ -86,7 +86,7 @@ def test_concat_injection_adds_its_matrix_once_per_loop():
 
 def test_an_mqa_layer_reports_its_smaller_kv_cost():
     """The count is measured, so kv_heads=1 must shave exactly the kv width."""
-    dims = dict(dmodel=256, q_heads=4, kv_heads=2, seq_len=128)
+    dims = dict(dmodel=256, q_heads=4, kv_heads=2, seq_len=128, ngpt=False)
     gqa = build_attention(
         0, attention={"type": "gqa", **SWITCHES_OFF}, n_blocks=1, **dims
     )

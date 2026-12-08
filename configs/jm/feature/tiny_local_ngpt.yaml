@@ -1,0 +1,18 @@
+# tiny_local with nGPT. Run: pixi run python main.py --config-path configs/jm/feature --config-name tiny_local_ngpt
+defaults:
+  - ../../tiny_local@_global_
+  - _self_
+
+common:
+  ngpt: true
+  attention:
+    # nGPT normalizes q and k itself; ngpt raises with qk_norm on
+    qk_norm: false
+
+trainer:
+  # nGPT's recipe; h12_ngpt also drops the warmup, which tiny_local's cosine scheduler can't take at 0
+  weight_decay: 0
+
+infrastructure:
+  metric_logger:
+    type: stdout
