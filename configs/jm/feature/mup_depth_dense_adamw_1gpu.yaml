@@ -1,0 +1,65 @@
+# Depth sweep, dense AdamW: SP (adamw_groups) vs simpleP (base h4) on the H family (n_blocks = h), h4-h12 on 1 GPU; 31 runs, h16-h28 in the _4gpu config.
+defaults:
+  # no /base_schema: `^` sweep keys under trainer are rejected by it (see src/definitions.py)
+  - ../../_cluster@_here_: lem
+  - ../../_model/h_balanced@_here_: h12
+  - ../../_trainer@_here_: nano
+  - ../../_dataset@_here_: fineweb
+  - ../../_checkpoints@_here_: none
+  - ../../_misc@_here_: default
+  - override ../../_trainer/_optimizer@optimizer: adamw_groups
+  - _self_
+
+# One grid point per (arm, h, lr). base_dmodel 256 makes adamw_groups adamw_simplep; at h4 (m = 1) both arms are one config.
+# SP: depth-4 best 2^-6 at h4, one power lower per width step, guessed a bit lower with depth.
+# simpleP: depth-4 best 2^-6 at every width; grid shifted one lower from h12 for depth drift.
+^sweep:
+  - {arm: sp, base_dmodel: null, h: 4, ^lr: [4, 5, 6, 7, 8]}
+  - {arm: sp, base_dmodel: null, h: 8, ^lr: [5, 6, 7, 8, 9]}
+  - {arm: sp, base_dmodel: null, h: 12, ^lr: [6, 7, 8, 9, 10, 11]}
+  - {arm: simplep, base_dmodel: 256, ^h: [4, 8], ^lr: [4, 5, 6, 7, 8]}
+  - {arm: simplep, base_dmodel: 256, h: 12, ^lr: [5, 6, 7, 8, 9]}
+
+common:
+  h: ${sweep.h}
+  sequence_length: 1024
+  # the loader's batch; batch_size_warmup slices it into 64 and 128 first
+  batch_size: 256
+
+optimizer:
+  base_dmodel: ${sweep.base_dmodel}
+
+trainer:
+  # micro 64 x 1024 on 1 GPU at every stage: 4 chunks of batch 256, fewer during the ramp
+  gradient_accumulation_steps: 4
+  # 1.01B tokens: 600 at 64 + 600 at 128 + 3_400 at 256, h12_chinchilla's 12% of tokens in the ramp
+  n_steps: 4_600
+  batch_size_warmup:
+    batch_sizes: [64, 128]
+    steps: [600, 600]
+    final_batch_size: 256
+  learning_rate: ${sweep.lr}
+  scheduler:
+    # = the batch-64 stage, so the LR warmup ends before the batch grows
+    warmup_steps: 600
+    # last 20%, all at batch 256, as the depth-4 width sweeps
+    decay_steps: 920
+  # eval batches are 256 wide: every 200 steps keeps periodic eval at ~2% of compute
+  eval_interval: 200
+
+infrastructure:
+  metric_logger:
+    name: mup_depth_dense_adamw
+    tags:
+      - nano
+      - mup_depth_sweep
+      - ${sweep.arm}
+      - wsd
+      - qk_norm
+      - batch_warmup
+      - bs256
+
+  slurm:
+    time: "02:00:00"
+    gres: gpu:hopper:1
+    job-name: ${infrastructure.metric_logger.name}
