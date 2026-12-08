@@ -3,13 +3,15 @@
 Every type shares one constructor contract so they are interchangeable per layer:
 
     (dmodel, q_heads, kv_heads, seq_len, rope_base, rope_scale_freqs, init_scale,
-     rope, **one keyword per SWITCHES entry)
+     rope, dsa, **one keyword per SWITCHES entry)
 
 `rope` is the layer's RoPE on/off, resolved from `common.attention.no_rope_layers`.
+`dsa` is `common.attention.dsa` on dsa layers and None on every other layer.
 
 `mha`, `mqa` and `gqa` are real today and are all the same `RoPEAttention` -- they
 differ only in how many kv heads they keep (mha: q_heads, mqa: 1, gqa: the config's
-kv_heads) and in the k/v projection widths that follow. `mla`, `mamba2` and
+kv_heads) and in the k/v projection widths that follow. `dsa` is gqa plus DSA's
+indexer, with its options in `common.attention.dsa`. `mla`, `mamba2` and
 `gated_deltanet` are registered interfaces: they construct (so a config naming them
 composes and instantiates today) and raise on forward until their real
 implementations land. Adding a type = one builder function + one registry line.
@@ -25,6 +27,7 @@ import torch.nn as nn
 
 from src.core.model import (
     FLEX_BLOCK_SIZE,
+    Indexer,
     Linear,
     RoPEAttention,
     llm_random_weight_init,
@@ -33,6 +36,7 @@ from src.core.model import (
 # Line-1 switch keys in common.attention, passed to every builder; base.yaml holds their defaults.
 SWITCHES = ("qk_norm", "output_gate", "qk_clip", "document_masking")
 # no_rope_layers is not in SWITCHES: build_attention resolves it to each layer's `rope`.
+# Nor is dsa, the dsa type's options: build_attention passes them to dsa layers, None to the rest.
 
 
 def _linear_fn(in_features, out_features, init_scale):
@@ -57,7 +61,10 @@ def _rope_attention(
     output_gate,
     qk_clip,
     document_masking,
+    dsa,
 ):
+    if qk_clip is not None and dsa is not None:
+        raise ValueError("qk_clip's max-logit path is causal-only; it can't take dsa")
     # LLM passes the block_mask at forward; RoPE needs room for the input it pads to flex's block size.
     if document_masking:
         if qk_clip is not None:
@@ -67,6 +74,18 @@ def _rope_attention(
         seq_len = -(-seq_len // FLEX_BLOCK_SIZE) * FLEX_BLOCK_SIZE
     dhead = dmodel // q_heads
     g_proj_fn = _linear_fn(dmodel, dhead * q_heads, init_scale) if output_gate else None
+    indexer_fn = None
+    if dsa is not None:
+        indexer_fn = partial(
+            Indexer,
+            q_proj_fn=_linear_fn(dmodel, dhead * dsa["n_heads"], init_scale),
+            k_proj_fn=_linear_fn(dmodel, dhead, init_scale),
+            w_proj_fn=_linear_fn(dmodel, dsa["n_heads"], init_scale),
+            n_heads=dsa["n_heads"],
+            dhead=dhead,
+            topk=dsa["topk"],
+            sparse=dsa["sparse"],
+        )
     return RoPEAttention(
         q_proj_fn=_linear_fn(dmodel, dhead * q_heads, init_scale),
         k_proj_fn=_linear_fn(dmodel, dhead * kv_heads, init_scale),
@@ -82,6 +101,7 @@ def _rope_attention(
         rope=rope,
         qk_norm=qk_norm,
         qk_clip=qk_clip,
+        indexer_fn=indexer_fn,
     )
 
 
@@ -100,6 +120,11 @@ def _build_gqa(dmodel, q_heads, kv_heads, **kwargs):
     if q_heads % kv_heads:
         raise ValueError(f"gqa needs q_heads % kv_heads == 0, got {q_heads}/{kv_heads}")
     return _rope_attention(dmodel, q_heads, kv_heads, **kwargs)
+
+
+def _build_dsa(dmodel, q_heads, kv_heads, **kwargs):
+    """DeepSeek sparse attention (arXiv 2512.02556): gqa whose queries attend to their indexer's top-k keys."""
+    return _build_gqa(dmodel, q_heads, kv_heads, **kwargs)
 
 
 class _PlannedAttention(nn.Module):
@@ -148,7 +173,7 @@ class GatedDeltaNet(_PlannedAttention):
 
 
 def _planned(cls):
-    def build(dmodel, q_heads, kv_heads, rope, **kwargs):
+    def build(dmodel, q_heads, kv_heads, rope, dsa, **kwargs):
         on = [key for key in SWITCHES if kwargs.pop(key)]
         if not rope:
             on.append("no_rope_layers")
@@ -163,6 +188,7 @@ ATTENTION_TYPES = {
     "mha": _build_mha,
     "mqa": _build_mqa,
     "gqa": _build_gqa,
+    "dsa": _build_dsa,
     "mla": _planned(MLAttention),
     "mamba2": _planned(Mamba2Mixer),
     "gated_deltanet": _planned(GatedDeltaNet),
@@ -242,19 +268,24 @@ def build_attention(
     `attention` is the config mapping: {"type": <name>} for a uniform stack, plus
     an optional "mix" (see resolve_layer_types) to swap the type on some layers,
     plus every key in SWITCHES, which goes to the layer's builder as a keyword,
-    plus "no_rope_layers", a layer pattern resolved to the builder's `rope` bool.
+    plus "no_rope_layers", a layer pattern resolved to the builder's `rope` bool,
+    plus "dsa", the dsa type's options, which only dsa layers get.
     """
-    unknown = set(attention) - {"type", "mix", "no_rope_layers", *SWITCHES}
+    unknown = set(attention) - {"type", "mix", "no_rope_layers", "dsa", *SWITCHES}
     if unknown:
         raise ValueError(
             f"unknown attention config keys {sorted(unknown)}; "
-            f"expected type, mix, no_rope_layers, {', '.join(SWITCHES)}"
+            f"expected type, mix, no_rope_layers, dsa, {', '.join(SWITCHES)}"
         )
     if not 0 <= block_id < n_blocks:
         raise ValueError(f"block_id {block_id} outside 0..{n_blocks - 1}")
-    name = resolve_layer_types(n_blocks, attention["type"], attention.get("mix"))[
-        block_id
-    ]
+    types = resolve_layer_types(n_blocks, attention["type"], attention.get("mix"))
+    if (attention["dsa"] is not None) != ("dsa" in types):
+        raise ValueError(
+            "common.attention.dsa holds the dsa type's options: "
+            "set it exactly when some layer is of type dsa"
+        )
+    name = types[block_id]
     no_rope = attention["no_rope_layers"]
     rope = no_rope is None or block_id not in _layer_indices(
         n_blocks, no_rope, "no_rope_layers"
@@ -268,5 +299,6 @@ def build_attention(
         rope_scale_freqs=rope_scale_freqs,
         init_scale=init_scale,
         rope=rope,
+        dsa=attention["dsa"] if name == "dsa" else None,
         **{key: attention[key] for key in SWITCHES},
     )

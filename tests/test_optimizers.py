@@ -572,6 +572,7 @@ def _attention(qk_clip, qk_norm=False):
         "no_rope_layers": None,
         "qk_clip": qk_clip,
         "document_masking": False,
+        "dsa": None,
     }
     return build_attention(
         0, attention=attention, n_blocks=1, dmodel=64, q_heads=4, kv_heads=2, seq_len=16

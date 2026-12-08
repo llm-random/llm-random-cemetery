@@ -6,8 +6,11 @@ means the same thing):
 - FLOPs/token (training) = 6 * P + score_flops, the PaLM convention: a matmul of P
   parameters costs 2P per token forward and 4P backward; attention scores add
   12 * s * datt per layer (QK^T and AV each cost 2 * s * datt per token forward),
-  with no discount for causal masking.
+  with no discount for causal masking. Each attention module states its own
+  score FLOPs through `attention_score_flops_per_token(seq_len)`.
 - Document masking keeps the dense count, so its MFU overstates useful work; compare it in tokens/s.
+- dsa counts k keys plus its indexer's scores over all s keys. Left as is: its KL target's
+  QK^T (forward only, uncounted) and its detached indexer's input-gradient matmuls (in 6 * P, never run; 0.7% at h12).
 - mHC's fn projections are per-token matmuls, rightly 6 * P; its stream mixing (~0.4% at h12, 4 streams) isn't counted, like norms.
 - P is *measured*, not assumed: every 2-D weight in the live model except the
   embedding lookup (norms are 1-D and drop out naturally; the untied head counts).
@@ -22,7 +25,7 @@ means the same thing):
 
 import logging
 
-from src.core.model import RoPEAttention, TransformerEncoder
+from src.core.model import TransformerEncoder
 from src.core.moe import MoE
 
 logger = logging.getLogger(__name__)
@@ -66,8 +69,9 @@ def model_flops_per_token(model, seq_len):
     score_flops = 0
     for module in model.modules():
         n_runs = runs.get(id(module), 1)
-        if isinstance(module, RoPEAttention):
-            score_flops += n_runs * 12 * seq_len * module.q_heads * module.dhead
+        score_fn = getattr(module, "attention_score_flops_per_token", None)
+        if score_fn is not None:
+            score_flops += n_runs * score_fn(seq_len)
         if isinstance(module, MoE):
             # 3D expert weights are skipped above; a token runs topk of the experts
             experts = sum(p.numel() for p in module.expert_weights())

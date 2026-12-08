@@ -21,6 +21,8 @@ HC_EPS = 1e-6
 # mHC init: gating factors 0.01 (paper Table 5); bias logits +-3, the pattern in DeepSeek-V4's checkpoint.
 HC_SCALE_INIT = 0.01
 HC_BIAS_INIT = 3.0
+# DSA's KL enters the backward x0.01: Adam ignores the scale; unscaled it rivals the main grad norm under the clip.
+INDEXER_LOSS_SCALE = 0.01
 from torch.nn.init import trunc_normal_ as trunc_normal_
 from torch.nn import (
     LayerNorm as LayerNorm,
@@ -78,6 +80,9 @@ class Residual(nn.Module):
 
     def set_metric_logger(self, metric_logger):
         self.metric_logger = metric_logger
+        # A layer with metrics of its own (dsa's indexer) logs through the same logger.
+        if hasattr(self.layer, "set_metric_logger"):
+            self.layer.set_metric_logger(metric_logger, self.log_name)
 
     def forward(self, x, **layer_kwargs):
         normalized = self.norm(x)
@@ -348,6 +353,55 @@ class ZeroCenteredRMSNorm(nn.Module):
         return (normed * (1.0 + self.weight.float())).type_as(x)
 
 
+class Indexer(nn.Module):
+    """DSA's lightning indexer (DeepSeek-V3.2 inference/model.py): I(t,s) = sum_j w_j(t) ReLU(q_j(t) . k(s)).
+
+    n_heads query heads share one key head, all of the layer's dhead. Left out: DeepSeek's FP8 and
+    Hadamard rotation (which keeps q . k) and its partial RoPE; the layer's RoPE covers the whole head.
+    """
+
+    def __init__(self, q_proj_fn, k_proj_fn, w_proj_fn, n_heads, dhead, topk, sparse):
+        super().__init__()
+        self.q_proj = q_proj_fn()
+        self.k_proj = k_proj_fn()
+        self.k_norm = nn.LayerNorm(dhead, eps=1e-6)
+        self.w_proj = w_proj_fn()
+        self.n_heads = n_heads
+        self.dhead = dhead
+        self.topk = topk
+        self.sparse = sparse
+
+    def forward(self, x, rope, allowed):
+        """fp32 scores [B, S, S], -inf off `allowed`, and each query's top-k allowed keys."""
+        batch, seq_len = x.shape[:-1]
+        q = self.q_proj(x).view(batch, seq_len, self.n_heads, self.dhead)
+        q = q.transpose(1, 2)
+        k = self.k_norm(self.k_proj(x)).unsqueeze(1)
+        if rope is not None:
+            q, k = rope(q), rope(k)
+        weights = self.w_proj(x).float() * (self.n_heads * self.dhead) ** -0.5
+        logits = F.relu(q @ k.transpose(-2, -1)).float()
+        scores = (logits * weights.transpose(1, 2).unsqueeze(-1)).sum(1)
+        scores = scores.masked_fill(~allowed, float("-inf"))
+        top = scores.topk(min(self.topk, seq_len), dim=-1).indices
+        selected = torch.zeros_like(scores, dtype=torch.bool).scatter_(-1, top, True)
+        return scores, selected & allowed
+
+
+class AddAuxiliaryLoss(torch.autograd.Function):
+    """Identity on x whose backward also gives `loss` gradient 1 (DeepSeek-V3's MoE aux loss): trainer.py never sees it."""
+
+    @staticmethod
+    def forward(ctx, x, loss):
+        ctx.loss_dtype = loss.dtype
+        return x
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        grad_loss = torch.ones((), dtype=ctx.loss_dtype, device=grad_output.device)
+        return grad_output, grad_loss
+
+
 class RoPEAttention(nn.Module):
     def __init__(
         self,
@@ -365,6 +419,7 @@ class RoPEAttention(nn.Module):
         rope: bool,
         qk_norm: bool,
         qk_clip,
+        indexer_fn,
         factor=32,
         low_freq_factor=1,
         high_freq_factor=4,
@@ -420,6 +475,51 @@ class RoPEAttention(nn.Module):
                 "max_logits", torch.full((q_heads,), float("-inf")), persistent=False
             )
 
+        # DSA's indexer (None = off), built last so the off model's RNG draws don't move.
+        self.indexer = indexer_fn() if indexer_fn is not None else None
+        self.metric_logger = None
+
+    def set_metric_logger(self, metric_logger, log_name):
+        """The indexer logs its KL and recall next to the attention residual's metrics."""
+        self.metric_logger = metric_logger
+        self.log_name = f"{log_name}/indexer"
+
+    def attention_score_flops_per_token(self, seq_len):
+        """QK^T and AV at 2 * keys * datt each per token forward, tripled for the backward; no causal discount."""
+        keys, indexer = seq_len, 0
+        if self.indexer is not None:
+            if self.indexer.sparse:
+                keys = min(self.indexer.topk, seq_len)
+            # The indexer's q . k over every key, forward and backward like QK^T.
+            indexer = 6 * seq_len * self.indexer.n_heads * self.dhead
+        return 12 * keys * self.q_heads * self.dhead + indexer
+
+    def _train_indexer(self, output, q, k, scores, selected, allowed):
+        """Attach the indexer's KL to the attention's distribution (DeepSeek-V3.2 Eqs. 3, 4) to output."""
+        keep = selected if self.indexer.sparse else allowed
+        with torch.no_grad():
+            target = _attention_probs(q, k, keep)
+        log_probs = scores.masked_fill(~keep, float("-inf")).log_softmax(-1)
+        log_probs = log_probs.masked_fill(~keep, 0)
+        kl = (torch.xlogy(target, target) - target * log_probs).sum(-1).mean()
+        if (
+            self.metric_logger is not None
+            and self.metric_logger.heavy_metrics_this_step
+        ):
+            with torch.no_grad():
+                # The dense attention's mass on the top-k keys, also in the dense warm-up.
+                recall = (_attention_probs(q, k, allowed) * selected).sum(-1).mean()
+            self._log_indexer(kl.detach(), recall)
+        return AddAuxiliaryLoss.apply(output, INDEXER_LOSS_SCALE * kl)
+
+    @torch.compiler.disable
+    def _log_indexer(self, kl, recall):
+        self.metric_logger.accumulate_metrics(
+            layer_name=self.log_name,
+            calculate_fn=_indexer_metrics,
+            metrics={"kl": kl, "recall": recall},
+        )
+
     def _attention_tracking_max_logits(self, q, k, v):
         """Causal attention that also raises max_logits to each head's largest logit here.
 
@@ -462,9 +562,22 @@ class RoPEAttention(nn.Module):
 
         v = value_states.view(batch, seq_len, self.kv_heads, -1).transpose(1, 2)
 
+        if self.indexer is not None:
+            # DSA: the indexer reads a detached input, so only its KL trains it.
+            allowed = _allowed_keys(block_mask, batch, seq_len, x.device)
+            rope = self.rope if self.use_rope else None
+            scores, selected = self.indexer(x.detach(), rope, allowed)
+            if self.indexer.sparse:
+                block_mask = _create_block_mask(
+                    lambda b, h, q_idx, kv_idx: selected[b, q_idx, kv_idx],
+                    batch,
+                    seq_len,
+                    x.device,
+                )
+
         # k, v stay on their kv heads: the kernels take GQA (enable_gqa) without a repeat_kv copy.
         if block_mask is not None:
-            # Document masking; default scale 1/sqrt(dhead), as SDPA and QK-norm use.
+            # Document masking or DSA's top-k; default scale 1/sqrt(dhead), as SDPA and QK-norm use.
             attention_output = _flex_attention(
                 q, k, v, block_mask=block_mask, enable_gqa=self.q_heads != self.kv_heads
             )
@@ -480,6 +593,10 @@ class RoPEAttention(nn.Module):
         else:
             attention_output = self.attention_mechanism(
                 query=q, key=k, value=v, causal=True
+            )
+        if self.indexer is not None and self.training and torch.is_grad_enabled():
+            attention_output = self._train_indexer(
+                attention_output, q, k, scores, selected, allowed
             )
 
         attention_output = attention_output.transpose(1, 2).contiguous().flatten(-2)
@@ -802,6 +919,29 @@ def _dense_mask_attention(q, k, v, block_mask, enable_gqa):
     return F.scaled_dot_product_attention(
         q, k, v, attn_mask=mask, enable_gqa=enable_gqa
     )
+
+
+def _allowed_keys(block_mask, batch, seq_len, device):
+    """The keys each query may see before DSA's top-k, [B or 1, S, S]: causal, or block_mask's."""
+    if block_mask is None:
+        causal = torch.ones(seq_len, seq_len, dtype=torch.bool, device=device)
+        return causal.tril()[None]
+    return create_mask(block_mask.mask_mod, batch, 1, seq_len, seq_len, device)[:, 0]
+
+
+def _attention_probs(q, k, keep):
+    """The attention's distribution over the `keep` keys, averaged over heads: DSA's indexer target."""
+    q = q.unflatten(1, (k.shape[1], -1))
+    logits = (q @ k.unsqueeze(2).transpose(-2, -1)).float() * q.shape[-1] ** -0.5
+    logits = logits.masked_fill(~keep[:, None, None], float("-inf"))
+    return logits.softmax(-1).mean((1, 2))
+
+
+def _indexer_metrics(kl, recall):
+    return {
+        "kl": torch.stack(kl).mean().item(),
+        "recall": torch.stack(recall).mean().item(),
+    }
 
 
 _COMPILED_BLOCK_MASK = None

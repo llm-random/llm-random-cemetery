@@ -19,7 +19,7 @@ from src.core.attention import ATTENTION_TYPES, build_attention, resolve_layer_t
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
-REAL = ("mha", "mqa", "gqa")
+REAL = ("mha", "mqa", "gqa", "dsa")
 PLANNED = ("mla", "mamba2", "gated_deltanet")
 
 DIMS = dict(dmodel=64, q_heads=4, kv_heads=2, seq_len=16)
@@ -31,6 +31,7 @@ SWITCHES_OFF = {
     "no_rope_layers": None,
     "qk_clip": None,
     "document_masking": False,
+    "dsa": None,
 }
 SWITCHES_ON = {
     "qk_norm": True,
@@ -38,6 +39,7 @@ SWITCHES_ON = {
     "no_rope_layers": "all",
     "qk_clip": 100.0,
     "document_masking": True,
+    "dsa": {"n_heads": 2, "topk": 4, "sparse": True},
 }
 
 
