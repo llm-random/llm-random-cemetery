@@ -1,0 +1,83 @@
+# Smoke (does it run) after the 2026-12-07 landing, 2 lem H100s: batch ramp 64/128/256 (GA 1/2/4) under the
+# fsdp2.reshard_once_per_step default, periodic eval, fp32 final_ce, a mid-run and a final checkpoint save.
+defaults:
+  - /base_schema
+  - ../../_cluster@_here_: lem
+  - ../../_model/h_balanced@_here_: h12
+  - ../../_trainer@_here_: nano
+  - ../../_dataset@_here_: fineweb
+  - ../../_checkpoints@_here_: none
+  - ../../_misc@_here_: default
+  - _self_
+
+common:
+  sequence_length: 1024
+  batch_size: 256
+
+cluster_switch:
+  # 2-file FineWeb copy the job script makes; the fallback only satisfies run_exp's laptop check
+  train_path_fineweb: ${oc.env:FINEWEB_SUBSET,/set/by/the/job/script}
+  eval_path_fineweb: ${oc.env:FINEWEB_SUBSET,/set/by/the/job/script}
+
+trainer:
+  # micro 32 x 1024 per GPU at batch 256 on 2 GPUs; 1 and 2 chunks during the ramp
+  gradient_accumulation_steps: 4
+  n_steps: 400
+  batch_size_warmup:
+    batch_sizes: [64, 128]
+    steps: [100, 100]
+    final_batch_size: 256
+  learning_rate: 10
+  scheduler:
+    warmup_steps: 100
+    decay_steps: ${eval:'${trainer.n_steps} // 10'}
+  eval_interval: 100
+  eval_dataloader:
+    dataset:
+      # same holdout_rows as train_dataloader, so the two slices of the subset are disjoint
+      holdout_rows: 8192
+  train_dataloader:
+    dataset:
+      # the 2-file subset has ~195k rows, fewer than the default 262144
+      holdout_rows: 8192
+  checkpoint:
+    save:
+      type: nano
+      path: ${oc.env:PROJECT_HOME_PATH,/storage_nvme_4/nano/pretraining}/${oc.env:USER}/smoke_checkpoints
+      # step_199 mid-run (training continues after it), step_399 final
+      interval: 200
+
+infrastructure:
+  metric_logger:
+    name: h12_smoke_landed
+    tags:
+      - nano
+      - h12
+      - smoke
+      - smoke_landed_2026_12_07
+
+  slurm:
+    time: "00:30:00"
+    gres: gpu:hopper:2
+    job-name: ${infrastructure.metric_logger.name}
+
+  # lem.yaml's script (lists replace on merge) plus _cluster/lem_probe.yaml's FineWeb copy, without its node probe
+  script:
+    - '${export_env_variables_placeholders:}'
+    - 'export PROJECT_HOME_PATH=/lustre/pd03/plgrid/plgllmefficont3/nano/pretraining'
+    - 'export HF_HOME=$PROJECT_HOME_PATH/hf_cache'
+    - 'export HYDRA_FULL_ERROR=1'
+    - 'export USER_HOME_PATH=$PROJECT_HOME_PATH/$USER'
+    - 'export HF_DATASETS_CACHE="$USER_HOME_PATH/hf_datasets"'
+    - 'export HF_MODULES_CACHE="$USER_HOME_PATH/hf_modules"'
+    - 'export HF_HUB_CACHE="$USER_HOME_PATH/hf_cache"'
+    - 'export HF_DATASETS_TRUST_REMOTE_CODE=1'
+    - 'export XDG_DATA_HOME="$USER_HOME_PATH/data"'
+    - 'export XDG_CACHE_HOME="$USER_HOME_PATH/cache"'
+    - 'export XDG_STATE_HOME="$USER_HOME_PATH/state"'
+    - 'export PIXI_PACK_DIR=${infrastructure.pixi_pack_dir}'
+    - 'export PIXI_LOCK_HASH=${pixi_lock_hash:}'
+    - 'source scripts/pixi_unpack_env.sh'
+    # inside the unpacked env's node-local dir, so pixi_unpack_env.sh's EXIT trap removes it too
+    - 'export FINEWEB_SUBSET=$PIXI_ENV_DIR/fineweb_subset'
+    - 'bash scripts/fineweb_subset.sh /lustre/pd01/plgrid/plgllmefficont2/crewtool/proba2/fineweb-edu/train/train "$FINEWEB_SUBSET" 2 || exit 1'
