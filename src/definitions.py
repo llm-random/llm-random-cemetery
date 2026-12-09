@@ -36,6 +36,15 @@ from omegaconf import MISSING, DictConfig, OmegaConf
 
 
 @dataclass
+class DSASchema:
+    # DSA's indexer (Indexer in src/core/model.py): heads of dhead each, keys kept per query.
+    n_heads: int = MISSING
+    topk: int = MISSING
+    # false: the dense warm-up (dense attention, only the indexer learns); true: top-k attention.
+    sparse: bool = MISSING
+
+
+@dataclass
 class AttentionSchema:
     type: str = MISSING
     # Optional per-layer override, e.g. {type: mla, layers: every_4th} -- see
@@ -48,6 +57,8 @@ class AttentionSchema:
     # QK-Clip's max-logit threshold (src/core/optimizers.py qk_clip_); null is off.
     qk_clip: Optional[float] = MISSING
     document_masking: bool = MISSING
+    # The dsa type's options; null exactly when no layer is dsa.
+    dsa: Optional[DSASchema] = MISSING
 
 
 @dataclass

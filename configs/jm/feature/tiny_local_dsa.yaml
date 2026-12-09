@@ -1,0 +1,16 @@
+# tiny_local with DeepSeek sparse attention on every layer: top-4 of 16 keys. Run: pixi run python main.py --config-path configs/jm/feature --config-name tiny_local_dsa
+defaults:
+  - ../../tiny_local@_global_
+  - _self_
+
+common:
+  attention:
+    type: dsa
+    dsa:
+      n_heads: 2
+      topk: 4
+      sparse: true
+
+infrastructure:
+  metric_logger:
+    type: stdout

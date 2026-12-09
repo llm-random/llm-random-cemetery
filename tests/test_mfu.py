@@ -103,6 +103,30 @@ def test_an_mqa_layer_reports_its_smaller_kv_cost():
     )
 
 
+@pytest.mark.parametrize("sparse", [True, False])
+def test_a_dsa_layer_counts_its_kept_keys_and_its_indexer(sparse):
+    """Sparse dsa scores k keys, its dense warm-up all s; the indexer adds its matmuls and 6*s*H_I*dhead."""
+    dims = dict(dmodel=256, q_heads=4, kv_heads=2, seq_len=128)
+    gqa = build_attention(
+        0, attention={"type": "gqa", **SWITCHES_OFF}, n_blocks=1, **dims
+    )
+    options = {"n_heads": 2, "topk": 32, "sparse": sparse}
+    dsa = build_attention(
+        0,
+        attention={**SWITCHES_OFF, "type": "dsa", "dsa": options},
+        n_blocks=1,
+        **dims,
+    )
+    dhead = 64
+    indexer_params = sum(p.numel() for p in dsa.indexer.parameters() if p.dim() == 2)
+    assert indexer_params == 256 * (2 * dhead + dhead + 2)
+    keys = 32 if sparse else 128
+    scores = 12 * (keys - 128) * 256 + 6 * 128 * 2 * dhead
+    assert model_flops_per_token(dsa, 128) == (
+        model_flops_per_token(gqa, 128) + 6 * indexer_params + scores
+    )
+
+
 def _meta_model(config_dir, config_name, overrides=()):
     with initialize_config_dir(
         version_base=None, config_dir=os.path.join(REPO_ROOT, config_dir)

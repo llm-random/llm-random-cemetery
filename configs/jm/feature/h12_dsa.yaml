@@ -1,0 +1,35 @@
+# h12_chinchilla with DeepSeek sparse attention (arXiv 2512.02556) on every layer: top-256 of 1024 keys, 4 indexer heads, FLOPs-matched to it.
+defaults:
+  - ../h12_chinchilla@_global_
+  - _self_
+
+common:
+  attention:
+    type: dsa
+    dsa:
+      n_heads: 4
+      topk: 256
+      # sparse from step 0, no dense warm-up stage
+      sparse: true
+
+trainer:
+  # FLOPs-matched: 3_276_800_000 * 854_654_976 / 806_510_592 FLOPs/token (mfu.py at s=1024; k=256 keys + indexer, -5.63%) = 3_472_407_496 tokens; 4_000 ramp steps carry 393_216_000, the rest at batch 256 = 15_746 -> 15_750
+  n_steps: 15_750
+
+infrastructure:
+  metric_logger:
+    name: h12_dsa
+    tags:
+      - nano
+      - h12
+      - chinchilla
+      - wsd
+      - qk_norm
+      - bs256
+      - batch_warmup
+      - dsa
+      - feature_compare2
+
+  slurm:
+    # flex runs dense attention under the top-k mask, plus the indexer and its KL target: steps likely well above the baseline's
+    time: "06:00:00"

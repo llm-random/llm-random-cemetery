@@ -5,6 +5,11 @@ defaults:
 
 common:
   attention:
+    type: dsa
+    dsa:
+      n_heads: 2
+      topk: 4
+      sparse: true
     qk_norm: true
     output_gate: true
     no_rope_layers: every_4th

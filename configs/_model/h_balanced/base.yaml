@@ -35,6 +35,9 @@ common:
     qk_clip: null
     # attend only within each document; LLM finds the boundaries from EOS tokens
     document_masking: false
+    # options of the dsa type (DeepSeek sparse attention, arXiv 2512.02556), set when a layer is dsa:
+    #   {n_heads: <indexer heads>, topk: <keys per query>, sparse: <false = dense warm-up>}
+    dsa: null
   # Looped depth: blocks [n_prelude, n_blocks - n_coda) run n_loops times; n_loops 1 = plain stack.
   loop:
     n_loops: 1
