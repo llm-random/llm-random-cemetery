@@ -80,8 +80,8 @@ handing it `c(L)` — with the caveat that these `c` are *not* constants:
 The notebook carries this table as code: `ATTENTION_METHODS` in
 [`../scripts/h_balanced_flops.ipynb`](../scripts/h_balanced_flops.ipynb) lists each method with its
 prefill `c(L)` and its decode retention (the share of the `L` cached keys one new token attends to),
-and the last two figures draw the vanilla model under all nine against AME and AMEm, per prefill and
-per generated token.
+and the last two figures draw the vanilla model under all nine against AME at three sizes, per
+prefill and per generated token.
 
 Two structural facts follow and are worth stating before the individual papers:
 
@@ -374,7 +374,8 @@ At 1M tokens dense decode attention is **43×** the weight cost at `H = 50` and 
 No production system pays this. A 2048-token budget turns the curve from linear-in-`L` into a flat
 line a few percent above the weights. AME's decode curve in our notebook has that budget built in - a
 top-2048 value sum - but not that flatness: with the KV shift it also scans every cached bigram, which
-keeps growing at `3H²` per token, 1/85 of the dense rate. Its score row is a read from a precomputed
+keeps growing at `4H²` per token (two row reads and the distance bias per head), 1/64 of the dense
+rate. Its score row is a read from a precomputed
 table and costs no FLOPs; computing the row from the banks instead would add a term that grows until
 the context holds every token type.
 
@@ -421,20 +422,21 @@ against vanilla `H = 80`, the notebook's last two figures, with the score table 
 KV shift on.
 
 1. **There is nothing to win per prefill.** An AME prefill is ordinary causal attention over gathered
-   bank rows, so AME pays the full score path there - at `H = 100` 1.58x the dense `H = 80` prefill at
+   bank rows, so AME pays the full score path there - at `H = 100` 1.59x the dense `H = 80` prefill at
    1M - and every method surveyed here only widens the gap. At 1M and `c = 6 %` the score path is 26 %
    of an `H = 200` prefill and 58 % of an `H = 50` one, and under MInference-grade sparsity 4 % and 14 %:
    against a vanilla model that uses any of these methods, a prefill comparison is about weights alone.
 2. **Per generated token AME is itself a top-k method**: no `QKᵀ`, a top-2048 value sum, its score row
    read from the precomputed table, and with the KV shift a scan over every cached bigram. It carries
-   1.82x the reference's weight work, so the reference costs more than AME only once it scores more
-   than 52,479 keys per query at a 1M-token cache. That beats dense attention - and MInference, which
-   decodes densely - past 34k tokens, Gemma 2's 1:1 schedule past 65k, the 3:1 hybrids past 144k,
-   Gemma 3's 5:1 past 219k and the 7:1 hybrids past 312k; NSA and DSA past 718k and 768k (only past
-   1.61M and 1.73M if every row is computed from the banks instead); and a plain 1k window **never**.
-   At equal weights - AMEm, AME with its FF widened to the vanilla `H = 80` weight count - it beats NSA
-   and DSA at every context, as it does every other method except three: the 3:1 and 7:1 hybrids,
-   which it beats past 4k and 9k, and a 1k window, which it never beats.
+   1.95x the reference's weight work, so the reference costs more than AME only once it scores more
+   than 63,879 keys per query at a 1M-token cache. That beats dense attention - and MInference, which
+   decodes densely - past 39k tokens, Gemma 2's 1:1 schedule past 76k, the 3:1 hybrids past 170k,
+   Gemma 3's 5:1 past 263k and the 7:1 hybrids past 381k; NSA and DSA past 965k and 1.05M, the second
+   right at a 1M-token cache (only past 2.00M and 2.18M if every row is computed from the banks
+   instead); and a plain 1k window **never**. At equal weights - AME at `H = 80`, whose read gate
+   (recipe v5) gives it exactly the vanilla `H = 80` weight work - it beats NSA and DSA at every
+   context, as it does every other method except three: the 3:1 and 7:1 hybrids, which it beats past
+   4k and 9k, and a 1k window, which it never beats.
 3. **The selection problem has an answer, and it moved the cost.** NSA, MoBA, DSA and Quest all decide
    *what to attend to* from a query–key similarity, which an id-scored layer does not compute. AME's
    answer is its own score table: the score of key `j` is `T[t_i, t_j]`, a "free lightning indexer"

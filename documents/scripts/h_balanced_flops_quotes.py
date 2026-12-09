@@ -65,6 +65,11 @@ def mega(x):
     return f"{x / 1e6:.2f}M"
 
 
+def km(x):
+    """k below a million tokens, M from there."""
+    return mega(x) if x >= 1e6 else k(x)
+
+
 def checks(g):
     """(cell id, the text that cell should contain at the current defaults)."""
     inf, V, KW, HV = g["inference_flops"], g["VOCAB"], g["KW"], g["H_VALUES"]
@@ -74,6 +79,8 @@ def checks(g):
         g["ame_pass"],
     )
     W, HR, HA, HM = g["WEIGHTS"], g["H_REF"], g["H_AME"], g["H_MID"]
+    # FLOPs per cached position's score; AME's blocks in units of 128 H^3
+    B, CA = g["BIGRAM_SCORE_FLOPS"], g["CA"]
     methods = {m[0]: m for m in g["ATTENTION_METHODS"]}
     out = []
 
@@ -102,6 +109,23 @@ def checks(g):
         f"{table_gb:.2f} GB in bf16 and {table_gb * 100**2 / 1000:.1f} TB at `H = 100`",
     )
 
+    tp, wp, label = g["total_params"], g["weight_params"], g["size_label"]
+
+    def banks_x(H):
+        return wp(V, H, variant="ame")["qk_banks"] / tp(
+            V, H, variant="ame", banks=False
+        )
+
+    need(
+        "cell-00",
+        f"{banks_x(16):.1f}x the rest of the model at `H = 16` and {banks_x(100):.1f}x at "
+        f"`H = 100`",
+    )
+    gap = max(tp(V, H, variant="ame", banks=False) / tp(V, H) - 1 for H in HV)
+    assert 0 < gap < 1e-4  # "within 0.01%"
+    need("cell-08", "backbone within 0.01% of it")
+    need("cell-08", f"`{label(16, 'ame')}` at `H = 16`")
+
     # cell 12: one generated token at H = 16
     a, v, a1 = dec(16, M), dec(16, M, "vanilla"), dec(16, M, row_miss=1)
     need(
@@ -110,6 +134,14 @@ def checks(g):
         f"{gf(v):.1f}, at 1M tokens",
     )
     need("cell-12", f"raise the step to {gf(a1):.2f}")
+    need(
+        "cell-12",
+        f"`{B} H²` per cached token, 1/{256 // B} of the vanilla model's `256 H²`",
+    )
+    need(
+        "cell-12",
+        f"AME: 2 · ({CA * 64:g} H³ + 64 V H) + 128 H² · (min(L, k) + miss · U(L)) + {B} H² L",
+    )
 
     # cell 15: the ratio
     def ratios(**over):
@@ -127,17 +159,32 @@ def checks(g):
         "cell-15", f"{min(rtn):.1f}-{max(rtn):.1f}x and {min(rcn):.1f}-{max(rcn):.1f}x"
     )
     edge = [dec(H, 256, "vanilla").total / dec(H, 256).total for H in HV]
-    need("cell-15", f"**{min(edge):.2f}-{max(edge):.2f}**")
+    need("cell-15", f"**{min(edge):.3f}-{max(edge):.3f}**")
     need("cell-15", f"about {k((2048 + V) / 2)} key-units")
+    need(
+        "cell-15",
+        f"({CA / 2:g} H + V/(2H) + (min(L, k) + miss · U(L)) / 2 + {B} L / 256)",
+    )
+    need("cell-15", f"**256/{B} = {256 / B:.0f}x**")
 
     # cell 17: where a decode step is half attention
     ct = [g["crossover_exact"](H, variant="ame", mode="decode") for H in HV]
     with knobs(g, row_miss=1):
         cc = [g["crossover_exact"](H, variant="ame", mode="decode") for H in HV]
     need("cell-17", f"lands at {k(min(ct))}-{mega(max(ct))} tokens")
+    need("cell-17", f"L ({CA * 128:g} H³ + 128 V H) -> L* = ({CA:g} H + V / H) / c")
+    need("cell-17", f"{B} L / 128` reaches `{CA:g} H + V / H`")
     need("cell-17", f"would land at {k(min(cc))}-{k(max(cc))} with every row computed")
 
-    # cell 20: the decode breakdown
+    # cell 20: the breakdowns
+    pv = inf(V, 16, M, variant="vanilla", **KW).attention_share
+    pa = inf(V, 16, M, variant="ame", **KW).attention_share
+    assert f"{pv:.0%}" == f"{pa:.0%}"
+    need("cell-20", f"at 1M tokens both are {pv:.0%} attention")
+    need(
+        "cell-20",
+        f"The vanilla step is {v.attention_share:.0%} attention at a 1M-token cache",
+    )
     need(
         "cell-20",
         f"costs {gf(a):.2f} GFLOPs against {gf(v):.1f}, of which "
@@ -161,6 +208,11 @@ def checks(g):
         f"{min(s32):.1f} to {max(s32):.1f} GFLOPs per token at 32k, against the vanilla "
         f"model's {gf(dec(50, 32768, 'vanilla')):.1f}",
     )
+    assert all(
+        dec(50, L, row_miss=m).total < dec(50, L, "vanilla").total
+        for m in g["SWEEP_ROW_MISS"]
+        for L in g["CONTEXTS"]
+    )  # "the cheaper of the two at every context and every share"
     t50, c50, v50 = (
         gf(dec(50, M)),
         gf(dec(50, M, row_miss=1)),
@@ -171,6 +223,35 @@ def checks(g):
         f"{t50:.1f} GFLOPs with the table and {c50:.1f} with every row computed, against "
         f"{v50:.0f} - {v50 / t50:.0f}x and {v50 / c50:.0f}x cheaper",
     )
+
+    def weights_of(H, variant="ame"):
+        return inf(V, H, 1, mode="decode", variant=variant, top_k=0, shift=False).total
+
+    def backbone(H):
+        return f"{tp(V, H, variant='ame', banks=False) / 1e9:.2f}B"
+
+    def banks(H):
+        return f"{wp(V, H, variant='ame')['qk_banks'] / 1e9:.1f}B"
+
+    need(
+        "cell-24",
+        f"AME at `H = 50` has an {backbone(50)} backbone, plus {banks(50)} of banks, against "
+        f"vanilla `H = 40`'s {label(40)}, so it does "
+        f"{weights_of(50) / weights_of(40, 'vanilla'):.2f}x the weight work",
+    )
+    need(
+        "cell-26",
+        f"`H = 100` AME (a {backbone(100)} backbone and {banks(100)} of banks) against "
+        f"`H = 80` vanilla ({label(80)}), with "
+        f"{weights_of(100) / weights_of(80, 'vanilla'):.2f}x the weight work",
+    )
+    need(
+        "cell-28",
+        f"`H = 252` AME (a {backbone(252)} backbone and {banks(252)} of banks) against "
+        f"`H = 200` vanilla ({label(200)}) - "
+        f"{weights_of(252) / weights_of(200, 'vanilla'):.2f}x the weight work",
+    )
+    factors = []
     for cid, ha, hv in [
         ("cell-24", 50, 40),
         ("cell-26", 100, 80),
@@ -195,49 +276,27 @@ def checks(g):
             return f"{x:.0f}" if x >= 10 else f"{x:.1f}"
 
         need(cid, f"{short(lo)}-{short(hi)}")
+        factors.append(f"{short(lo)}-{short(hi)}x")
     need(
         "cell-24",
         f"{gf(dec(50, 4096)):.1f} against {gf(dec(40, 4096, 'vanilla')):.1f} GFLOPs per "
         f"token at a 4k cache",
     )
+    need("cell-28", f"shrinks with every size class - {', '.join(factors)} -")
     need(
         "cell-28",
         f"{gf(dec(252, 4096)):,.0f}-{gf(dec(252, 4096, row_miss=1)):,.0f} against "
         f"{gf(dec(200, 4096, 'vanilla')):,.0f}",
     )
 
-    # cell 32: AME and AMEm as a share of the vanilla step
-    def pct(variant, L):
-        return [dec(H, L, variant).total / dec(H, L, "vanilla").total * 100 for H in HV]
-
-    p256, pM, a256 = pct("amem", 256), pct("amem", M), pct("ame", 256)
-    half = [
-        cheaper_past(
-            lambda L, H=H: dec(H, L, "amem").total < 0.5 * dec(H, L, "vanilla").total
-        )
-        for H in HV
-    ]
-    need("cell-32", f"{min(p256):.1f}-{max(p256):.1f}% of the vanilla step")
-    need(
-        "cell-32",
-        f"below half past {k(min(half))}-{k(max(half))} tokens, to "
-        f"{min(pM):.1f}-{max(pM):.1f}% at 1M",
-    )
-    need(
-        "cell-32", f"where AME is {min(a256):.1f}-{max(a256):.1f}% of the vanilla step"
-    )
-
-    def gap(H):
-        return (dec(H, 4096, "amem").total - dec(H, 4096).total) / 1e9
-
-    need("cell-32", f"{gap(16):.3f} per token at `H = 16`, {gap(50):.2f} at `H = 50`")
-
     # cell 34: the three references, and AME against an SSM
-    for H, variant in [(HA, "ame"), (HM, "ame"), (HR, "amem")]:
-        need("cell-34", g["size_label"](H, variant))
+    for H in (HA, HM, HR):
+        need("cell-34", g["size_label"](H, "ame"))
     need("cell-34", f"{table_gb * HR**2 / 1000:.1f} TB at `H = {HR}` in bf16")
     need(
-        "cell-34", f"{3 * HR * HR * 1000 / 1e9:.3f} GFLOPs per 1k tokens at `H = {HR}`"
+        "cell-34",
+        f"{B * HR * HR * 1000 / 1e9:.3f} GFLOPs per 1k tokens at `H = {HR}`, 1/{256 // B} "
+        f"of the vanilla rate",
     )
     need(
         "cell-34",
@@ -261,7 +320,7 @@ def checks(g):
 
     A, AM, AMID = (
         ame_pass(HA, M, "decode"),
-        ame_pass(HR, M, "decode", "amem"),
+        ame_pass(HR, M, "decode"),
         ame_pass(HM, M, "decode"),
     )
     b_star = 480 * HR + V / (2 * HR)
@@ -282,9 +341,9 @@ def checks(g):
     nsa, dsa = (sparse_pass(HR, M, methods[n][4](M), "decode") for n in ("NSA", "DSA"))
     need(
         "cell-37",
-        f"above AME's {(A - W) / (256 * HR**2) / 1000:.1f}k at 1M, where they cost "
-        f"{nsa / A:.2f}x and {dsa / A:.2f}x as much as AME, but AME overtakes them only past "
-        f"{k(num(wins('NSA')))} and {k(num(wins('DSA')))}",
+        f"just above AME's {(A - W) / (256 * HR**2) / 1000:.1f}k at 1M, where they cost "
+        f"{nsa / A:.2f}x and {dsa / A:.2f}x as much as AME: AME overtakes them only past "
+        f"{km(num(wins('NSA')))} and {wins('DSA')} tokens",
     )
     assert wins("local only").startswith(">")
     need(
@@ -302,11 +361,11 @@ def checks(g):
             f"{mega(num(wins('NSA')))} and {mega(num(wins('DSA')))} (at 1M AME costs "
             f"{A1 / nsa:.2f}x and {A1 / dsa:.2f}x as much)",
         )
-        mid_rows = [k(num(wins(n, HM))) for n in ("NSA", "DSA")]
+        mid_rows = [km(num(wins(n, HM))) for n in ("NSA", "DSA")]
     with knobs(g, row_miss=0.25):
         need(
             "cell-37",
-            f"crossovers are {k(num(wins('NSA')))} and {mega(num(wins('DSA')))}",
+            f"crossovers are {km(num(wins('NSA')))} and {km(num(wins('DSA')))}",
         )
     # ... the AME between the two sizes
     b_mid = (AMID - W) / (256 * HR**2)
@@ -333,7 +392,7 @@ def checks(g):
         "cell-37",
         f"at 1M it is {nsa / AMID:.2f}x and {dsa / AMID:.2f}x cheaper per token than NSA and DSA",
     )
-    # ... AMEm, at the reference's weights
+    # ... AME at the reference's own H, i.e. at its weights
     need("cell-37", f"{W / 1e9:.1f} GFLOPs per token")
     dense = sparse_pass(HR, M, 1.0, "decode")
     need(
@@ -341,15 +400,15 @@ def checks(g):
         f"costs {(AM - W) / 1e9:.1f} GFLOPs on top of those weights ({AM / W:.2f}x in all) "
         f"and dense attention's {(dense - W) / 1e9:,.0f} ({dense / W:.1f}x)",
     )
-    every = [n for n in methods if wins(n, HR, "amem") == "1"]
+    every = [n for n in methods if wins(n, HR) == "1"]
     assert sorted(every) == sorted(
         set(methods) - {"linear 3:1", "linear 7:1", "local only"}
     ), every
-    assert wins("local only", HR, "amem").startswith(">")
+    assert wins("local only", HR).startswith(">")
     need(
         "cell-37",
-        f"the 3:1 hybrids past {k(num(wins('linear 3:1', HR, 'amem')))}, the 7:1 hybrids "
-        f"past {k(num(wins('linear 7:1', HR, 'amem')))}",
+        f"the 3:1 hybrids past {k(num(wins('linear 3:1', HR)))}, the 7:1 hybrids "
+        f"past {k(num(wins('linear 7:1', HR)))}",
     )
     need(
         "cell-37",
