@@ -33,7 +33,7 @@ trainer:
   autocast_bf16: false # bf16 comes from FSDP2's mixed precision
   checkpoint:
     save:
-      interval: 1150 # about 1 h of training at ~3.1 s/step
+      interval: 1150 # about 1 h of training: the v4 baseline ran 3.2 s/step (15259 steps in 13.71 h), v5's gate adds ~2%
 
 infrastructure:
   slurm:

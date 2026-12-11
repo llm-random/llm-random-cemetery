@@ -116,7 +116,7 @@ trainer:
       # about 23 GB each, optimizer state included. The periodic ones are
       # removed once the final checkpoint and the export exist.
       path: checkpoint
-      interval: 500 # about 1 h of training at ~7.1 s/step
+      interval: 500 # about 1 h of training: the v4 baseline ran 7.25 s/step (7630 steps in 15.36 h), v5's gate adds ~1%
       keep_last: 2
       # The analysis export, the fp32 plain model, at export/<job id>/<task id>/.
       export_path: export

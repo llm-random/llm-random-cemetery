@@ -132,7 +132,7 @@ trainer:
       # about 37 GB each, optimizer state included. The periodic ones are
       # removed once the final checkpoint and the export exist.
       path: checkpoint
-      interval: 300 # about 1 h of training at ~12 s/step
+      interval: 300 # about 1 h of training at ~12 s/step, v5's gate included (an estimate: the v4 baseline's time is mostly Lustre stalls)
       keep_last: 2
       # The analysis export, the fp32 plain model, at export/<job id>/<task id>/.
       export_path: export
