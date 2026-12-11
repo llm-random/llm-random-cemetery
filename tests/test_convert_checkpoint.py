@@ -125,6 +125,69 @@ def test_a_4_rank_fsdp2_checkpoint_converts_bitwise(fsdp2_mp4, tmp_path):
     assert loaded.meta["source"]["stripped_prefixes"] == []
 
 
+# The attention gates (src/core/attention_gates.py) in the layouts the gate study's runs
+# wrote with ame_main's save code: one GPU (torch.save and the rank-0 sidecar) and four
+# with FSDP2 (DCP and a v1 sidecar per rank). Plain Linears, so the converter carries
+# them like any backbone weight; the dense attention's gate too.
+@pytest.fixture(scope="module")
+def single_ame_gated(tmp_path_factory):
+    return fx.write_single_process(
+        str(tmp_path_factory.mktemp("single_ame_gated")), overrides=fx.AME_GATES
+    )
+
+
+@pytest.fixture(scope="module")
+def fsdp2_mp4_gated(tmp_path_factory):
+    return fx.write_multi_rank(
+        str(tmp_path_factory.mktemp("fsdp2_mp4_gated")),
+        "fsdp2",
+        4,
+        overrides=fx.AME_GATES,
+    )
+
+
+def gate_weights(loaded):
+    return [key for key in loaded.model.state_dict() if "gate_proj" in key]
+
+
+def test_a_gated_1gpu_ame_checkpoint_converts_bitwise(single_ame_gated, tmp_path):
+    folder = ex.convert_checkpoint(
+        single_ame_gated["folder"],
+        single_ame_gated["config"],
+        out=str(tmp_path / "export"),
+        cuda=False,
+    )
+    logits, loaded = export_logits(folder)
+    assert torch.equal(logits, single_ame_gated["logits"])
+    assert loaded.meta["source"]["sidecars"] == "v1"
+    assert len(gate_weights(loaded)) == 2 * 4  # A and B in each of h4's 4 layers
+
+
+def test_a_gated_dense_checkpoint_converts_bitwise(tmp_path):
+    fixture = fx.write_single_process(
+        str(tmp_path / "run"), "gqa", False, overrides=fx.DENSE_GATE
+    )
+    folder = ex.convert_checkpoint(
+        fixture["folder"], fixture["config"], out=str(tmp_path / "export"), cuda=False
+    )
+    logits, loaded = export_logits(folder)
+    assert torch.equal(logits, fixture["logits"])
+    assert len(gate_weights(loaded)) == 4
+
+
+def test_a_gated_4_rank_fsdp2_checkpoint_converts_bitwise(fsdp2_mp4_gated, tmp_path):
+    folder = ex.convert_checkpoint(
+        fsdp2_mp4_gated["folder"],
+        fsdp2_mp4_gated["config"],
+        out=str(tmp_path / "export"),
+        cuda=False,
+    )
+    logits, loaded = export_logits(folder)
+    assert torch.equal(logits, fsdp2_mp4_gated["logits"])
+    assert loaded.meta["source"]["backbone_layout"] == "dcp"
+    assert len(gate_weights(loaded)) == 2 * 4
+
+
 def _copy_checkpoint(fixture, destination):
     shutil.copytree(fixture["folder"], destination)
     return str(destination)

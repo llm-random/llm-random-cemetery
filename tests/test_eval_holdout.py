@@ -79,8 +79,19 @@ def composed(overrides):
     [
         ("common.attention.type=ame", "+trainer.mem_parallel_size=1"),
         ("common.attention.type=gqa",),
+        # The attention gates (src/core/attention_gates.py), whose readout runs in
+        # the eval forwards: AME recipe v5's read gate, and the dense option.
+        (
+            "common.attention.type=ame",
+            "+trainer.mem_parallel_size=1",
+            "++common.attention.ame={read_gate: elementwise, gate_activation: sigmoid}",
+        ),
+        (
+            "common.attention.type=gqa",
+            "++common.attention.gqa={read_gate: elementwise, gate_activation: sigmoid}",
+        ),
     ],
-    ids=["ame_mp1", "dense"],
+    ids=["ame_mp1", "dense", "ame_mp1_v5_gate", "dense_gate"],
 )
 def test_a_converted_run_reproduces_its_logged_final_ce(tmp_path, model_overrides):
     save_path = str(tmp_path / "checkpoint")

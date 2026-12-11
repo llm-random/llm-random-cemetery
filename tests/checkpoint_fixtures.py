@@ -39,6 +39,17 @@ SEQ = 16
 STEPS = 3
 GA = 2
 LR = 1e-2
+# The attention gates (src/core/attention_gates.py; on in AME since recipe v5, ame_main
+# 8d247d2a): plain Linears after every other parameter of their layer. AME with both A
+# (v5's Aelem_sig) and B, so a fixture holds both gates' weights; the dense attention
+# with A, its gate option.
+AME_GATES = (
+    "++common.attention.ame={read_gate: elementwise, output_gate: elementwise, "
+    "gate_activation: sigmoid}",
+)
+DENSE_GATE = (
+    "++common.attention.gqa={read_gate: elementwise, gate_activation: sigmoid}",
+)
 SAVE = {
     "type": "nano",
     "interval": -1,
@@ -209,10 +220,13 @@ def save_legacy(model, optimizer, scheduler, banks, save_path, step, tokens=0):
     return folder
 
 
-def write_single_process(root, attention="ame", mem_parallel=True, legacy=True):
-    """The 1-GPU layout: plain model, controller at mp=1 (or none)."""
+def write_single_process(
+    root, attention="ame", mem_parallel=True, legacy=True, overrides=()
+):
+    """The 1-GPU layout: plain model, controller at mp=1 (or none). `overrides`
+    change the model, e.g. AME_GATES."""
     os.environ["RANK"] = "0"
-    config = h4_config(attention, save_path=os.path.join(root, "checkpoint"))
+    config = h4_config(attention, overrides, save_path=os.path.join(root, "checkpoint"))
     model = build(config)
     banks = (
         MemoryParallelController(model, 1, compute_dtype=torch.float32)
@@ -241,7 +255,9 @@ def write_single_process(root, attention="ame", mem_parallel=True, legacy=True):
     return {"folder": folder, "config": config, "logits": logits}
 
 
-def multi_rank_worker(rank, world_size, port, kind, mp_size, root, legacy=True):
+def multi_rank_worker(
+    rank, world_size, port, kind, mp_size, root, legacy=True, overrides=()
+):
     """One rank of a 4-rank fixture: DDP or FSDP2 backbone, banks at `mp_size`."""
     out = os.path.join(root, "reference.pt")
     try:
@@ -253,7 +269,7 @@ def multi_rank_worker(rank, world_size, port, kind, mp_size, root, legacy=True):
             LOCAL_RANK=str(rank),
         )
         dist.init_process_group("gloo", rank=rank, world_size=world_size)
-        config = h4_config("ame", save_path=os.path.join(root, "checkpoint"))
+        config = h4_config("ame", overrides, save_path=os.path.join(root, "checkpoint"))
         model = build(config)
         banks = MemoryParallelController(model, mp_size, compute_dtype=torch.float32)
         ignored = banks.ignored_parameters()
@@ -308,13 +324,21 @@ def multi_rank_worker(rank, world_size, port, kind, mp_size, root, legacy=True):
             dist.destroy_process_group()
 
 
-def write_multi_rank(root, kind, mp_size, world_size=4, legacy=True):
+def write_multi_rank(root, kind, mp_size, world_size=4, legacy=True, overrides=()):
     from conftest import spawn_on_free_port
 
     os.makedirs(root, exist_ok=True)
     spawn_on_free_port(
         multi_rank_worker,
-        lambda port: (world_size, port, kind, mp_size, root, legacy),
+        lambda port: (
+            world_size,
+            port,
+            kind,
+            mp_size,
+            root,
+            legacy,
+            tuple(overrides),
+        ),
         world_size,
     )
     payload = torch.load(os.path.join(root, "reference.pt"), weights_only=False)

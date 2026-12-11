@@ -25,6 +25,9 @@ HAS_DATA = os.path.isdir(os.path.join(REPO_ROOT, "data")) and os.path.isdir(
 )
 needs_data = pytest.mark.skipif(not HAS_DATA, reason="local dummy dataset not present")
 AME = ["common.attention.type=ame", "trainer.count_token_updates=true"]
+# AME recipe v5's read gate (src/core/attention_gates.py), as configs/standard has it.
+V5_GATE = "++common.attention.ame={read_gate: elementwise, gate_activation: sigmoid}"
+GATES = pytest.mark.parametrize("gates", [[], [V5_GATE]], ids=["ungated", "v5_gate"])
 EXPORT_FILES = {"model.safetensors", "config.yaml", "meta.json", "token_counts.pt"}
 
 
@@ -72,13 +75,15 @@ def assert_counts_equal(export_folder, checkpoint_folder):
 
 @pytest.mark.slow
 @needs_data
-def test_a_run_writes_one_export_equal_to_its_final_checkpoint_s(tmp_path):
+@GATES
+def test_a_run_writes_one_export_equal_to_its_final_checkpoint_s(tmp_path, gates):
     from run_helpers import main_py, scratch_dir
 
     save, export = str(tmp_path / "checkpoint"), str(tmp_path / "export")
     _, output = main_py(
         [
             *AME,
+            *gates,
             "+trainer.mem_parallel_size=1",
             "trainer.n_steps=12",
             "trainer.checkpoint.save.interval=3",
@@ -115,11 +120,16 @@ def test_a_run_writes_one_export_equal_to_its_final_checkpoint_s(tmp_path):
     assert_bitwise(folder, converted)
     # Loads strict, and computes what the final model computes.
     assert torch.equal(logits(folder), logits(converted))
+    # One read gate per layer of the 4-layer stack, when on.
+    assert len([k for k in tensors(folder) if "read_gate_proj" in k]) == 4 * len(gates)
 
 
 @pytest.mark.slow
 @needs_data
-def test_four_ranks_fsdp2_and_sliced_banks_export_what_the_converter_does(tmp_path):
+@GATES
+def test_four_ranks_fsdp2_and_sliced_banks_export_what_the_converter_does(
+    tmp_path, gates
+):
     """FSDP2 shards and banks at mem_parallel_size 4 (the standard 4-GPU layout),
     gathered to rank 0 in memory -- equal to the converter's reading of the DCP
     shards and the four v2 sidecars."""
@@ -129,6 +139,7 @@ def test_four_ranks_fsdp2_and_sliced_banks_export_what_the_converter_does(tmp_pa
     main_py(
         [
             *AME,
+            *gates,
             "+trainer.mem_parallel_size=4",
             "common.batch_size=8",
             "trainer.n_steps=6",
@@ -150,6 +161,7 @@ def test_four_ranks_fsdp2_and_sliced_banks_export_what_the_converter_does(tmp_pa
     )
     assert_bitwise(folder, converted)
     assert_counts_equal(folder, final)
+    assert len([k for k in tensors(folder) if "read_gate_proj" in k]) == 4 * len(gates)
 
 
 @pytest.mark.slow

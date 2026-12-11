@@ -71,10 +71,34 @@ def ids(batch=2, seed=1):
     )
 
 
-@pytest.mark.parametrize("attention", ["ame", "gqa"])
-def test_an_export_round_trips_bitwise(tmp_path, attention):
-    config = h4_config(attention)
+# The attention gates (src/core/attention_gates.py): AME with A (recipe v5's
+# Aelem_sig) and B, the dense attention with A. -> (gate weights in the h4 stack)
+GATED = {
+    "ame_gated": (
+        "ame",
+        [
+            "++common.attention.ame={read_gate: elementwise, output_gate: "
+            "elementwise, gate_activation: sigmoid}"
+        ],
+        8,
+    ),
+    "gqa_gated": (
+        "gqa",
+        ["++common.attention.gqa={read_gate: elementwise, gate_activation: sigmoid}"],
+        4,
+    ),
+}
+
+
+@pytest.mark.parametrize(
+    "attention, overrides, gates",
+    [("ame", [], 0), ("gqa", [], 0), *GATED.values()],
+    ids=["ame", "gqa", *GATED],
+)
+def test_an_export_round_trips_bitwise(tmp_path, attention, overrides, gates):
+    config = h4_config(attention, overrides)
     model = trained_model(config)
+    assert len([k for k in model.state_dict() if "gate_proj" in k]) == gates
     folder = ex.write_export(
         str(tmp_path / "export" / "step_9"),
         model.state_dict(),

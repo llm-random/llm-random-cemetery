@@ -45,11 +45,17 @@ COMMON = [
     "common.attention.type=ame",
 ]
 FOUR_RANKS = ["+trainer.mem_parallel_size=4", "common.batch_size=8"]
+# AME recipe v5's read gate (src/core/attention_gates.py), as configs/standard has it.
+V5_GATE = "++common.attention.ame={read_gate: elementwise, gate_activation: sigmoid}"
 CASES = {
     # name: (ranks, layout overrides, n_steps, kill after, bitwise)
     # 130 steps: the 100-step average's window spans the continuation.
     "one_process": (1, ["+trainer.mem_parallel_size=1"], 130, 60, True),
     "four_ranks_fsdp2": (4, FOUR_RANKS, 60, 30, True),
+    # The standard layouts with v5's gate on: its weights are backbone weights, so
+    # the continuation restores them, and their AdamW state, like any other.
+    "one_process_v5_gate": (1, ["+trainer.mem_parallel_size=1", V5_GATE], 40, 18, True),
+    "four_ranks_fsdp2_v5_gate": (4, [*FOUR_RANKS, V5_GATE], 60, 30, True),
     "four_ranks_ddp": (
         4,
         [
