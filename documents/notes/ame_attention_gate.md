@@ -20,7 +20,8 @@ passed, 0 skipped, 0 failed (baseline: 580 passed, 0 skipped, 0 failed). Slow CP
 passed, 0 failed (baseline: 7 passed). `black --check` clean. GPU tests: 39 passed on h100a
 ([Stage 0](#stage-0-before-any-run)). What was built, and where it departs from the plan:
 [As built](#as-built-on-ame_gate). Branch `ame_gate` (cut from `ame_main`), merged into
-`ame_main` on 2026-12-07 by PR #207. Designed 2026-11-27 (Maciej).
+`ame_main` on 2026-12-07 by PR #207 and deleted on 2026-12-08; every commit cited here stays
+reachable from `ame_main` through the merge commit `d49040f5`. Designed 2026-11-27 (Maciej).
 [Experiments at h12](#experiments-at-h12): Stage 0 passed; Stage 1 finished on 2026-11-28
 with one win, `Aelem_sig` at −0.029, five ties and three losses, each loss a blow-up. The
 same nine arms at h16, on 4 GPUs each, finished on 2026-11-29: `Aelem_sig` wins again
@@ -136,6 +137,25 @@ by PR #207, with the standard AME configs switched to the gate (recipe v5, `8d24
   2⁻⁸ (h12) and 2⁻⁹ (h16); 2⁻⁷ beats them by 0.020 (h12, inside the tie band) and 0.044
   (h16, across clusters).
 - **Not tested:** a second seed, and h20.
+
+**Recommended order of the open items (2026-12-08, not decided):**
+1. **Ungated AME at 2⁻⁷ and 2⁻⁹, h12 only, on entropy,** paired with `pl7uweqs`: 2 runs,
+   about 8 GPU-h. It is the one check the v5 decision lacks; on dense, the gate's lead turned
+   out to be the LR step. h12 is the sensitive size: ungated AME 0.007 better at either LR
+   puts the gate's −0.029 inside the tie band (0.013 at h16). Add h16 only if h12's best
+   moves: every grid so far (gated AME, gated dense, ungated dense) has the same best LR at
+   h12 and h16.
+2. **The dense standard LR to 2⁻⁷ at h12 and h16:** a config change, no runs (`pc13v40d` and
+   `ykvdysy0` exist). Until then, every comparison against the standard dense flatters AME by
+   0.02–0.04, including the coming v5 baselines. h20 stays at 2⁻⁹: its only grid (S1c-D,
+   2⁻⁸ to 2⁻¹⁰) is on an older recipe, and 2⁻⁹ already spiked early in three of its four
+   h20 runs.
+3. **Once 1 confirms 2⁻⁸, AME v5 at h20:** the 4-GPU twin on LEM (about 14 h, paired with
+   v4's `vmoh0pel`) and a 60-step smoke of the 1-GPU config, which peaked at 67.7 GiB at
+   micro-batch 4 before the gate's +2–3.5% memory. v5 has run at h12 and h16 (`f61hxi18`,
+   `apwaw6a9`), never at h20.
+- **A second seed** only for a paper claim: the win repeated at h16 with the same sign and
+  size.
 
 ## Outcome (Maciej, 2026-12-01)
 
