@@ -617,15 +617,23 @@ def test_a_model_is_found_by_its_folder(tmp_path):
         downstream.find_export(str(tmp_path / "nowhere"))
 
 
-def test_a_model_is_found_by_its_run(tmp_path, monkeypatch):
+@pytest.mark.parametrize("absolute", [False, True])
+def test_a_model_is_found_by_its_run(tmp_path, monkeypatch, absolute):
     """From the run's own record of where its jobs worked. The run was requeued once:
-    its last job holds the final checkpoint."""
+    its last job holds the final checkpoint. A run that saved under an absolute path,
+    as on entropy, has nothing in its working folder."""
     work = tmp_path / "experiment"
     made = trained_model(work, "gqa")
     shutil.rmtree(made["export"])
-    job = {"working_dir": str(work), "slurm_array_task_id": "0"}
+    config = made["config"]
+    if absolute:
+        config["trainer"]["checkpoint"]["save"]["path"] = str(work / "checkpoint")
+    job = {
+        "working_dir": str(tmp_path / "clone" if absolute else work),
+        "slurm_array_task_id": "0",
+    }
     config = {
-        **made["config"],
+        **config,
         "run_env": {**job, "slurm_job_id": "11"},
         "run_env_history": [
             {**job, "slurm_job_id": "11"},
@@ -635,14 +643,18 @@ def test_a_model_is_found_by_its_run(tmp_path, monkeypatch):
     monkeypatch.setattr(ex, "from_wandb", lambda path: (config, 3.5, dict(IDS)))
 
     found = downstream.find_export("us/nano/abc")
-    assert found == str(work / "export" / "12" / "0" / f"step_{fx.STEPS - 1}")
+    exports = work / "checkpoint" / "export" if absolute else work / "export"
+    assert found == str(exports / "12" / "0" / f"step_{fx.STEPS - 1}")
     meta = ex.read_meta(found)
     assert meta["wandb"] == IDS and meta["final_ce"] == 3.5 and meta["final"]
     # The next time the export itself is found, with the checkpoint gone.
-    shutil.rmtree(work / "checkpoint")
+    shutil.rmtree(work / "checkpoint" / "12")
     assert downstream.find_export("us/nano/abc") == found
-    shutil.rmtree(work / "export")
+    shutil.rmtree(exports)
     with pytest.raises(FileNotFoundError, match="trained elsewhere"):
+        downstream.find_export("us/nano/abc")
+    config["trainer"]["checkpoint"]["save"]["path"] = None
+    with pytest.raises(ValueError, match="saved no checkpoint"):
         downstream.find_export("us/nano/abc")
 
 

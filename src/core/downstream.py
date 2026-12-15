@@ -436,16 +436,21 @@ def find_export(model):
         config, final_ce, ids = ex.from_wandb(path)
         if not config.get("run_env"):
             raise ValueError(f"{path} does not say where it ran: name its folder")
-        for folder, meta in _exports_in(
-            os.path.join(
-                config["run_env"]["working_dir"],
-                config["trainer"]["checkpoint"]["save"].get("export_path") or "export",
-            )
+        save = config["trainer"]["checkpoint"]["save"]
+        if not save.get("path"):
+            raise ValueError(f"{path} saved no checkpoint")
+        # Where a run leaves its exports, and where default_export_dir puts the export
+        # of one that saved under an absolute path.
+        for place in (
+            save.get("export_path") or "export",
+            os.path.join(save["path"], "export"),
         ):
-            if meta.get("final") and (meta.get("wandb") or {}).get("run_id") == (
-                ids["run_id"]
+            for folder, meta in _exports_in(
+                os.path.join(config["run_env"]["working_dir"], place)
             ):
-                return folder
+                run_id = (meta.get("wandb") or {}).get("run_id")
+                if meta.get("final") and run_id == ids["run_id"]:
+                    return folder
         checkpoint = _run_checkpoint(config)
         source = f"wandb:{path}"
 
