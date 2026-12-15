@@ -1,0 +1,75 @@
+_run_: true
+
+cluster_switch:
+  eval_path_c4: /storage_nvme_1/llm-random/datasets/c4/validation
+  eval_path_fineweb: /storage_nvme_4/llm-random/datasets/fineweb/train
+  train_path_c4: /storage_nvme_1/llm-random/datasets/c4/train
+  train_path_fineweb: /storage_nvme_4/llm-random/datasets/fineweb/train
+
+downstream:
+  models:
+  - ideas_cv/nano-ame/f61hxi18
+  - ideas_cv/nano-ame/apwaw6a9
+  - ideas_cv/nano-ame/ykvdysy0
+  overwrite: false
+  tasks: full
+
+infrastructure:
+  cemetery_experiments_dir: ${oc.select:infrastructure.cluster_cemetery_dir,'~/llmrandom_cemetery'}
+  generated_configs_path: generated_configs
+  git:
+    remote_name: cemetery
+    remote_url: git@github.com:llm-random/llm-random-cemetery.git
+    sparse_exclude:
+    - tests
+    - scripts
+    - documents
+  max_concurrent_jobs: null
+  metric_logger:
+    heavy_metrics_calculation_interval: 100
+    name: downstream_v5
+    new_wandb_job: true
+    project_name: llm-random-test
+    tags:
+    - new_wandb_job
+    type: wandb
+    wandb_entity: ideas_cv
+  script:
+  - ${export_env_variables_placeholders:}
+  - export PROJECT_HOME_PATH=/storage_nvme_4/nano
+  - export HF_HOME=$PROJECT_HOME_PATH/hf_cache
+  - export HYDRA_FULL_ERROR=1
+  - export PIXI_HOME=$PROJECT_HOME_PATH/$USER/pixi
+  - export PATH="$HOME/.pixi/bin:$PATH"
+  - export XDG_DATA_HOME="$PIXI_HOME/data"
+  - export XDG_CACHE_HOME="$PIXI_HOME/cache"
+  - export XDG_STATE_HOME="$PIXI_HOME/state"
+  - cd "$PIXI_HOME"
+  - eval "$(pixi shell-hook)"
+  - cd -
+  server: entropy
+  slurm:
+    cpus_per_gpu: 30
+    gres: gpu:h100:1
+    job-name: downstream_v5
+    mem_per_gpu: 114G
+    nodes: 1
+    partition: h100
+    time: 0-01:30:00
+
+overrides: []
+
+trainer:
+  checkpoint:
+    load:
+      model_checkpoint_filename: __model_checkpoint_filename.pt
+      only_weights: true
+      path: null
+      training_state_filename: null
+      type: nano
+    save:
+      interval: -1
+      model_checkpoint_filename: __model_checkpoint_filename.pt
+      path: null
+      training_state_filename: __training_state_filename.pt
+      type: nano

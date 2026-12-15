@@ -1,0 +1,30 @@
+#!/bin/bash -l
+
+#SBATCH --array=0-0
+#SBATCH --cpus-per-gpu=30
+#SBATCH --gres=gpu:h100:1
+#SBATCH --job-name=downstream_v5
+#SBATCH --mem-per-gpu=114G
+#SBATCH --nodes=1
+#SBATCH --partition=h100
+#SBATCH --time=0-01:30:00
+
+#---------- SCRIPT ----------
+# export WANDB_API_KEY="__WANDB_API_KEY_PLACEHOLDER__"  # Warning: WANDB_API_KEY not found in environment. This might lead to issues.
+# export HF_TOKEN="__HF_TOKEN_PLACEHOLDER__"  # Warning: HF_TOKEN not found in environment. This might lead to issues.
+export PROJECT_HOME_PATH=/storage_nvme_4/nano
+export HF_HOME=$PROJECT_HOME_PATH/hf_cache
+export HYDRA_FULL_ERROR=1
+export PIXI_HOME=$PROJECT_HOME_PATH/$USER/pixi
+export PATH="$HOME/.pixi/bin:$PATH"
+export XDG_DATA_HOME="$PIXI_HOME/data"
+export XDG_CACHE_HOME="$PIXI_HOME/cache"
+export XDG_STATE_HOME="$PIXI_HOME/state"
+cd "$PIXI_HOME"
+eval "$(pixi shell-hook)"
+cd -
+#-------- SCRIPT END --------
+
+
+srun --nodes=1 --ntasks=1 python -m src.core.downstream \
+  --config=generated_configs/config_${SLURM_ARRAY_TASK_ID}.yaml
