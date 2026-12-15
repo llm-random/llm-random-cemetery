@@ -17,16 +17,23 @@ The gate passes if the import works, nothing crashes, every fp32 ratio is below 
 bound of fla's own test) and every bf16 output ratio is below 0.02. The last line says which
 it was, and so does the exit code: 0 passed, 1 failed.
 
-It also times the kernel at the model's shapes, each in a process of its own: the first call,
-which compiles and tunes every kernel variant, then a steady forward + backward. The first
-shape starts from an empty Triton cache, as every training job does (main.py's
-isolate_triton_cache); the later ones find its compiled kernels on disk. The cache is a
-temporary folder on the node's own disk: Triton's default, under $HOME, is NFS on entropy.
+The comparisons come first and run at the same time, one process per shape and dtype: each
+compiles the kernel for its own case, which takes minutes on one CPU core.
 
-`--timing-only` and `--compare-only` run one half. Needs torch and fla, nothing else of ours.
+Then it times the kernel at the model's shapes, one process after another: the first call,
+which compiles and tunes every kernel variant, and a steady forward + backward. The h12 shape
+runs twice on one Triton cache. The first run finds it empty, as every training job does
+(main.py's isolate_triton_cache), and the second finds its compiled kernels, so the difference
+is the cost of compiling. The other shapes compile their own: the number of heads is a
+compile-time constant of these kernels.
+
+Triton's caches are temporary folders on the node's own disk; its default, under $HOME, is NFS
+on entropy. `--compare-only` and `--timing-only` run one half. Needs torch and fla, nothing
+else of ours.
 """
 
 import argparse
+import contextlib
 import json
 import os
 import statistics
@@ -44,12 +51,15 @@ NAMES = ("q", "k", "v", "g", "b", "w")
 
 # [batch, tokens, heads, head dim]; 200 tokens is not a multiple of the kernel's chunk, 64.
 COMPARED = ((2, 2048, 6, 128), (1, 200, 2, 128), (2, 64, 2, 32))
+DTYPES = {"float32": torch.float32, "bfloat16": torch.bfloat16}
 TIMED = {
     "h12": (32, 2048, 6, 128),
     "h16": (32, 2048, 8, 128),
     "h20": (16, 2048, 10, 128),
 }
+TIMING_ORDER = ("h12", "h12", "h16", "h20")
 DEVICE = "cuda"
+SELF = [sys.executable, os.path.abspath(__file__)]
 
 
 def record(kind, **fields):
@@ -172,6 +182,9 @@ def compare(shape, dtype, autocast=False, seed=0):
     # The loop computes in fp32 from the same (already rounded) values, so a ratio is the
     # kernel's error alone.
     expected = run(loop, leaves(inputs, torch.float32), cotangent)
+    # The loop kept a state per token, gigabytes of them. The other cases, which run at the
+    # same time, need that memory.
+    torch.cuda.empty_cache()
     with torch.autocast(DEVICE, dtype=torch.bfloat16, enabled=autocast):
         actual = run(kernel, leaves(inputs), cotangent)
         again = run(kernel, leaves(inputs), cotangent)
@@ -202,8 +215,45 @@ def compare(shape, dtype, autocast=False, seed=0):
     return passed
 
 
+def compare_one(position, dtype_name):
+    """One process's share. The first shape's bf16 process repeats it under autocast, which
+    needs no kernel that it has not compiled."""
+    shape, dtype = COMPARED[position], DTYPES[dtype_name]
+    passed = compare(shape, dtype)
+    if position == 0 and dtype == torch.bfloat16:
+        passed = compare(shape, dtype, autocast=True) and passed
+    return passed
+
+
+def comparisons():
+    """Every shape and dtype at the same time, a process each. Returns name -> passed."""
+    children = {
+        f"{list(shape)} {dtype_name}": subprocess.Popen(
+            [*SELF, "--compare-one", str(position), dtype_name],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        for position, shape in enumerate(COMPARED)
+        for dtype_name in DTYPES
+    }
+    results = {}
+    for name, child in children.items():
+        stdout, stderr = child.communicate()
+        print(stdout, end="", flush=True)
+        results[name] = child.returncode == 0
+        if child.returncode:
+            record(
+                "compare_failed",
+                case=name,
+                exit=child.returncode,
+                stderr=stderr.strip().splitlines()[-15:],
+            )
+    return results
+
+
 def time_shape(label, repeats=20):
-    """One process per shape: the first forward + backward, then the steady state."""
+    """One process's share: the first forward + backward, then the steady state."""
     shape = TIMED[label]
     started = time.perf_counter()
     import fla.ops.gdn2  # noqa: F401  (its cost belongs to the first call)
@@ -253,14 +303,12 @@ def time_shape(label, repeats=20):
 
 
 def timings():
-    """Each shape in its own process. The first finds the Triton cache empty."""
-    ok = True
-    for position, label in enumerate(TIMED):
+    """One process after another, on one Triton cache. Returns whether all of them ran."""
+    ok, compiled = True, set()
+    for label in TIMING_ORDER:
         begin = time.perf_counter()
         result = subprocess.run(
-            [sys.executable, os.path.abspath(__file__), "--time-one", label],
-            capture_output=True,
-            text=True,
+            [*SELF, "--time-one", label], capture_output=True, text=True
         )
         print(result.stdout, end="", flush=True)
         if result.returncode:
@@ -274,43 +322,48 @@ def timings():
         record(
             "timing_process",
             label=label,
-            triton_cache="empty" if position == 0 else "warm",
+            kernels_on_disk=label in compiled,
             wall_s=round(time.perf_counter() - begin, 1),
         )
+        compiled.add(label)
     return ok
 
 
-def probe(args):
-    results = {"import": import_without_transformers()}
-    environment()
-    if not args.compare_only:
-        results["timing"] = timings()
-    if not args.timing_only:
-        for shape in COMPARED:
-            for dtype in (torch.float32, torch.bfloat16):
-                name = f"{list(shape)} {str(dtype).removeprefix('torch.')}"
-                results[name] = compare(shape, dtype)
-        results["autocast"] = compare(COMPARED[0], torch.bfloat16, autocast=True)
-    passed = all(results.values())
-    record("gate", passed=passed, results=results)
-    print("GATE PASSED" if passed else "GATE FAILED", flush=True)
-    return 0 if passed else 1
+@contextlib.contextmanager
+def empty_triton_cache():
+    """A new Triton cache on the node's own disk, for the processes started inside."""
+    with tempfile.TemporaryDirectory(prefix="gdn2_probe_triton_") as folder:
+        os.environ["TRITON_CACHE_DIR"] = folder
+        yield
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--timing-only", action="store_true")
     parser.add_argument("--compare-only", action="store_true")
+    # What the processes it starts are called with.
+    parser.add_argument("--compare-one", nargs=2, help=argparse.SUPPRESS)
     parser.add_argument("--time-one", choices=list(TIMED), help=argparse.SUPPRESS)
     args = parser.parse_args()
+    if args.compare_one:
+        position, dtype_name = args.compare_one
+        return 0 if compare_one(int(position), dtype_name) else 1
     if args.time_one:
         time_shape(args.time_one)
         return 0
 
-    with tempfile.TemporaryDirectory(prefix="gdn2_probe_triton_") as cache:
-        # Before anything imports triton; the timing processes inherit it.
-        os.environ["TRITON_CACHE_DIR"] = cache
-        return probe(args)
+    results = {"import": import_without_transformers()}
+    environment()
+    if not args.timing_only:
+        with empty_triton_cache():
+            results.update(comparisons())
+    if not args.compare_only:
+        with empty_triton_cache():
+            results["timing"] = timings()
+    passed = all(results.values())
+    record("gate", passed=passed, results=results)
+    print("GATE PASSED" if passed else "GATE FAILED", flush=True)
+    return 0 if passed else 1
 
 
 if __name__ == "__main__":
