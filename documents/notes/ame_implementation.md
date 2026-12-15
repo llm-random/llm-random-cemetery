@@ -381,10 +381,12 @@ then half of dense's. They differ in the keys:
 - **Configs:** `configs/ame_kv/ame_gqa_h{12,16,20}.yaml` and `ame_gqa_h{16,20}_4gpu.yaml`, each
   its `configs/standard/` twin but for the option, `dff` and the run's names. The `ame_gqka_*`
   ones are the same five with the switch moved.
-- **Checked on CPU only:** the layer and its sharded banks (`tests/test_ame_gqa.py`,
+- **CPU tests:** the layer and its sharded banks (`tests/test_ame_gqa.py`,
   `tests/test_memory_parallel.py`), and the export and a killed-and-continued run on 4
   processes (`tests/test_trainer_export.py`, `tests/test_continuation_e2e.py`; `gqka`'s were
-  run once and are not in the suite).
+  run once and are not in the suite). The whole CPU suite passes at `363ca7d9`: 1089 tests on
+  entropy (jobs 53870 and 53871), and on the laptop the three that compare with hashes
+  recorded there.
 - **GPU tests:** 42 passed on an A100 (entropy job 53872), all the AME ones but the one that
   needs two GPUs. Run the files in the suite's order. With `tests/test_ame_gqa.py` first,
   torch reaches its limit of 8 recompiles of `flex_attention` in one process, and
