@@ -7,11 +7,13 @@ models); their results and decisions are
 [standard_model_improvements.md](standard_model_improvements.md). The attention gates
 followed, from 2026-11-27 to 11-30 ([ame_attention_gate.md](ame_attention_gate.md)): their
 winner, `Aelem_sig`, joined the standard AME model (Maciej, 2026-12-01): recipe v5, on
-`ame_main` since 2026-12-07 (PR #207).
+`ame_main` since 2026-12-07 (PR #207). A variant with dense's number of K and V heads, and so
+half of dense's KV cache, is on branch `ame_kv` and has not run yet
+([below](#grouped-keys-and-values-half-of-denses-kv-cache)).
 Only the synthetic Stage 0 test of the mechanism has never run
 ([open item 1](#open-items-in-the-order-they-matter)).
 The throughput record is [ame_optimization_report.md](ame_optimization_report.md).
-Written 2026-11-03; this status block last updated 2026-12-01.
+Written 2026-11-03; this status block last updated 2026-12-15.
 
 AME — *Attention Memory Embedding* — replaces the Q and K projections of a standard
 attention head with two memory banks indexed by **token id**. The design record lives
@@ -156,7 +158,7 @@ applied to.
 | key normalization | none | ℓ2 on the bank rows, **before** the mix |
 | score scale | fixed `1/√d` | learned `tau` per head |
 | positional signal | RoPE, base 100k | ALiBi, a fixed geometric ladder |
-| coefficients | per KV head (GQA) | per head (AME is MHA-shaped) |
+| coefficients | per KV head (GQA) | per head (AME is MHA-shaped); per KV head with [`gqa`](#grouped-keys-and-values-half-of-denses-kv-cache) |
 
 In a standard transformer the shift is an **upgrade**: two layers can already build
 induction, and the shift does it in one, sooner. In AME it is **load-bearing**: it is the
@@ -317,6 +319,40 @@ says it hurts, so it is not planned.
      trainer run under FSDP2, the planned h16 run included.
    - Splitting the parameter readouts from the attention diagnostics would bring them
      back.
+
+## Grouped keys and values: half of dense's KV cache
+
+**On branch `ame_kv`, not merged and not run yet** (Maciej, 2026-12-15: an AME with the
+dense model's numbers of Q, K and V heads). AME caches no keys, but the standard model has
+twice dense's value heads, so it caches as many bytes per token as our GQA dense model.
+`attention.ame.gqa: true` gives AME's key/value side the config's `kv_heads` = H/2, by the
+dense rule: query heads 2g and 2g+1 read kv head g. The cache is then half of dense's.
+
+| h12 / h16 / h20 | dense (GQA) | AME v5 | AME v5 + `gqa` |
+|---|---|---|---|
+| query heads | 12 / 16 / 20 | 12 / 16 / 20 | 12 / 16 / 20 |
+| key and value heads | 6 / 8 / 10 | 12 / 16 / 20 | **6 / 8 / 10** |
+| cached per token, bf16 | 18 / 32 / 50 KiB (K and V) | 18 / 32 / 50 KiB (V) | **9 / 16 / 25 KiB** (V) |
+| `dff` | 3072 / 4096 / 5120 | 3072 / 4096 / 5120 | **3200 / 4256 / 5344** |
+| active parameters vs dense | | +0.02% each | +0.01 / −0.14 / +0.14% |
+| training FLOPs per token vs dense | | +0.01% each | +0.01 / −0.13 / +0.13% |
+| bank parameters | | 0.93 / 1.65 / 2.58B | 0.70 / 1.24 / 1.93B |
+
+- **What is grouped.** Per kv head: the K bank, `W_V`, alpha, beta and the sink. Per query
+  head, as before: the Q bank, tau, the ALiBi slopes, the read gate and `W_O`. The norm and
+  the shift run on the kv heads, which are then copied to their query heads.
+- **The FF.** `W_V` loses dmodel²/2 weights per layer, and the FF takes them back as
+  dmodel/6 of width: `dff = 32 · round((27 − 2k) · H / 3)` with k elementwise gates (k = 1 in
+  v5). Without it the model would be 1.9 / 2.4 / 2.6% short of dense. The smaller K bank is
+  not compensated: a token reads one row of it, and that row is in the count.
+- **Scores** stay a function of ids and distance. The score tables do not halve: each query
+  head still has its own, `T_h = norm(E_Q^h) · norm(E_K^g)ᵀ`.
+- **Off is the standard model** bit for bit, so no run or checkpoint changes. An MHA-shaped
+  checkpoint does not load into a grouped model (the shapes differ).
+- **Configs:** `configs/ame_kv/ame_gqa_h{12,16,20}.yaml` and `ame_gqa_h{16,20}_4gpu.yaml`,
+  each its `configs/standard/` twin but for `gqa`, `dff` and the run's names.
+- **Checked on CPU only** (`tests/test_ame_gqa.py`, `tests/test_memory_parallel.py`). The
+  GPU test is written and has not run; step time and memory are not measured.
 
 ## Positional encoding, and what a dense comparison must control
 
@@ -734,6 +770,7 @@ common:
     qk_norm: null         # every layer of every type; null keeps each type's default
     shift: null           #   (ame on, mha/mqa/gqa off). Since 2026-11-22
     ame:                  # options, applied wherever ame is built (base or mix)
+      gqa: false          # true: kv_heads key/value heads, as dense (branch ame_kv)
       shift: true         # KV shifting on
       pin_alpha: false    # pin the key-side mix to (1,0)   -- ablation arms
       pin_beta: false     # pin the value-side mix to (1,0)
@@ -770,7 +807,7 @@ commits to; each is one config key away from being revisited.
 | AME everywhere or alternating | **everywhere by default**; `mix` interleaves | the hybrid is a fallback, not the plan |
 | bank tied to the input embedding | **no** | an untested lever (`ame.md` §8.9), not a default |
 | Option A's gate | **not implemented** | B is the method; A is a later ablation (E1.3) |
-| `kv_heads` | **ignored**; AME is MHA-shaped | `mha` sets the precedent. Every head has its own bank slice and value head. |
+| `kv_heads` | **ignored by default**; AME is MHA-shaped | `mha` sets the precedent. Every head has its own bank slice and value head. `gqa: true` uses it as dense does ([above](#grouped-keys-and-values-half-of-denses-kv-cache)). |
 | `cu_seqlens` for the roll | **not needed here** — see below | |
 | weight decay on the scales | **off** for `tau`, `alpha`, `beta`, `slopes`, sinks | see the review, F2 |
 | weight decay on the **banks** | **off**, decided 2026-11-03 | With QK-norm a row's length never reaches the score, so decay changes no output — it only shrinks `‖row‖`, inflating the effective LR on direction and breaking Stage 1's "rare-type rows stay at init" check. Costs matched regularization against the dense baseline's `W_Q`/`W_K`; say so when reporting (`ame_fix_plan.md` 2.6). |
