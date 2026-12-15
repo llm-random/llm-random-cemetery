@@ -8,6 +8,7 @@ files. What needs the real benchmarks or a GPU is recorded in the notes.
 import datetime
 import gzip
 import json
+import logging
 import os
 import shutil
 import stat
@@ -36,6 +37,22 @@ TEXT = (
     "a dog did not see that the cat was there, and the cats did not see the dog. "
     "why did the dog sit there? because the mat was the only thing that it liked. "
 )
+
+
+@pytest.fixture(autouse=True)
+def own_process():
+    """The evaluator's command sets log levels and variables for a process of its own.
+    Here that is the test session's, so they are put back for the tests that follow."""
+    root = logging.getLogger()
+    loggers = [root, *map(logging.getLogger, ("src", downstream.__name__, "lm_eval"))]
+    levels, handlers = [log.level for log in loggers], list(root.handlers)
+    variables = dict(os.environ)
+    yield
+    for log, level in zip(loggers, levels):
+        log.setLevel(level)
+    root.handlers[:] = handlers
+    os.environ.clear()
+    os.environ.update(variables)
 
 
 @pytest.fixture(scope="module")
@@ -386,11 +403,14 @@ def test_each_task_logs_its_own_metric(toy_tasks):
         loglikelihood_rolling = generate_until = None
 
         def loglikelihood(self, requests, disable_tqdm=False):
+            assert torch.backends.cuda.matmul.allow_tf32  # NUMERICS
             return [(-10.0 - len(request.args[1]), False) for request in requests]
 
     manager = lm_eval.tasks.TaskManager()
+    before = torch.backends.cuda.matmul.allow_tf32
     assert downstream.score(Short(), "toy/0", manager)[0] == 0.5  # acc
     assert downstream.score(Short(), "other/0", manager)[0] == 0.25  # acc_norm
+    assert torch.backends.cuda.matmul.allow_tf32 == before
 
 
 def test_a_scored_task_is_not_scored_again(export, toy_tasks, monkeypatch):

@@ -184,6 +184,19 @@ def _sample_lines(samples):
             yield json.dumps(line)
 
 
+@contextlib.contextmanager
+def _tf32_products():
+    """NUMERICS, while a task is scored."""
+    from torch.backends.cuda import matmul
+
+    before = matmul.allow_tf32
+    matmul.allow_tf32 = True
+    try:
+        yield
+    finally:
+        matmul.allow_tf32 = before
+
+
 def score(lm, name, task_manager, limit=None):
     """(the logged number, lm-eval's results) of one `<task>/<n-shot>`."""
     import datasets
@@ -194,14 +207,15 @@ def score(lm, name, task_manager, limit=None):
         datasets.config.HF_DATASETS_TRUST_REMOTE_CODE = True
     # The bootstrap would fork a process per core out of this one, the GPU's.
     os.environ.setdefault("DISABLE_MULTIPROC", "1")
-    results = simple_evaluate(
-        model=lm,
-        tasks=[task],
-        num_fewshot=shots,
-        limit=limit,
-        task_manager=task_manager,
-        bootstrap_iters=1000,  # for LAMBADA's perplexity; the rest are closed forms
-    )
+    with _tf32_products():
+        results = simple_evaluate(
+            model=lm,
+            tasks=[task],
+            num_fewshot=shots,
+            limit=limit,
+            task_manager=task_manager,
+            bootstrap_iters=1000,  # for LAMBADA's perplexity; the rest have formulas
+        )
     # A task can fix its own n-shot, which lm-eval then keeps without a word.
     used = set(results["n-shot"].values())
     if used != {shots}:
@@ -264,7 +278,6 @@ def evaluate_export(export, tasks, device=None, overwrite=False, limit=None, log
         from src.core.lm_eval_model import export_lm
 
         device = device or ("cuda" if torch.cuda.is_available() else "cpu")
-        torch.backends.cuda.matmul.allow_tf32 = True
         lm = export_lm(load_export(export, device=device, numerics="fp32"), device)
         task_manager = TaskManager()
         details = {
