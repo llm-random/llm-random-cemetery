@@ -11,6 +11,7 @@ import re
 import signal
 import subprocess
 import sys
+import threading
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -64,18 +65,26 @@ def main_py(
         *overrides,
     ]
     if stop_after is None:
-        result = subprocess.run(
+        process = subprocess.Popen(
             command,
             cwd=cwd or REPO_ROOT,
             env=environment,
-            capture_output=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
             text=True,
-            timeout=timeout,
         )
-        output = result.stdout + result.stderr
+        try:
+            stdout, stderr = process.communicate(timeout=timeout)
+        except BaseException:
+            # Too slow, or the test session was interrupted. subprocess.run would kill
+            # the launcher alone, and torchrun's workers would train on unseen.
+            kill_tree(process.pid)
+            process.communicate()
+            raise
+        output = stdout + stderr
         if check:
-            assert result.returncode == 0, output[-4000:]
-        return result.returncode, output
+            assert process.returncode == 0, output[-4000:]
+        return process.returncode, output
 
     pattern = re.compile(stop_after)
     process = subprocess.Popen(
@@ -88,18 +97,27 @@ def main_py(
         # Its own process group, so a kill takes torchrun's workers along.
         start_new_session=True,
     )
+    # Reading the output has no timeout of its own: the watchdog ends a run that hangs.
+    watchdog = threading.Timer(timeout, kill_tree, [process.pid])
+    watchdog.start()
     lines, sent = [], False
-    for line in process.stdout:
-        lines.append(line)
-        if not sent and pattern.search(line):
-            if sig == signal.SIGKILL:
-                kill_tree(process.pid)
-            else:
-                process.send_signal(sig)
-            sent = True
-            if sig == signal.SIGKILL:
-                break
-    process.wait(timeout=timeout)
+    try:
+        for line in process.stdout:
+            lines.append(line)
+            if not sent and pattern.search(line):
+                if sig == signal.SIGKILL:
+                    kill_tree(process.pid)
+                else:
+                    process.send_signal(sig)
+                sent = True
+                if sig == signal.SIGKILL:
+                    break
+        process.wait(timeout=timeout)
+    except BaseException:
+        kill_tree(process.pid)
+        raise
+    finally:
+        watchdog.cancel()
     output = "".join(lines)
     assert pattern.search(
         output
