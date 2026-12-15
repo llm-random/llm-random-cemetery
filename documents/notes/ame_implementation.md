@@ -469,7 +469,10 @@ open question 9 in `research/ame/ame.md` §8, unmeasured until now.
   same length.
 - **CPU tests:** `tests/test_ame_bank_width.py` (105), and cases in `test_init_rng.py`,
   `test_export.py` and `test_memory_parallel.py`. Nine deliberate mistakes in the layer were
-  each caught.
+  each caught. The whole CPU suite passes at `6295f17a`: 1160 tests on entropy (job 53902), and
+  on the laptop the three that compare with hashes recorded there. A wide model's export and
+  its killed-and-continued run, on 1 and on 4 processes, were run once (job 53903) and are not
+  in the suite.
 - **On an A100** (entropy job 53898): the 48 GPU tests of the AME and QK-norm files pass. The
   full-size h12 model at width 128 trains on one GPU at micro-batch 16, peaks at 63.9 GiB, and
   writes its checkpoint (24.5 GB) and its export (8.2 GB).
