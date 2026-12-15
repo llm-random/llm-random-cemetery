@@ -351,8 +351,10 @@ dense rule: query heads 2g and 2g+1 read kv head g. The cache is then half of de
   checkpoint does not load into a grouped model (the shapes differ).
 - **Configs:** `configs/ame_kv/ame_gqa_h{12,16,20}.yaml` and `ame_gqa_h{16,20}_4gpu.yaml`,
   each its `configs/standard/` twin but for `gqa`, `dff` and the run's names.
-- **Checked on CPU only** (`tests/test_ame_gqa.py`, `tests/test_memory_parallel.py`). The
-  GPU test is written and has not run; step time and memory are not measured.
+- **Checked on CPU only:** the layer and its sharded banks (`tests/test_ame_gqa.py`,
+  `tests/test_memory_parallel.py`), and the export and a killed-and-continued run on 4
+  processes (`tests/test_trainer_export.py`, `tests/test_continuation_e2e.py`). The GPU
+  test is written and has not run; step time and memory are not measured.
 
 ## Positional encoding, and what a dense comparison must control
 
