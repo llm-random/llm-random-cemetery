@@ -448,8 +448,8 @@ KV shift on.
    decode. Neither is built or measured. **That is the open question to answer before the AME
    cost story is presented externally.** AME's per-token KV state is no smaller either: it drops the
    K-cache but keeps a full-width V-cache, the same `128H²` bytes per token as the GQA model's K and V.
-   Grouping its keys and values as dense does halves that to `64H²`: branch `ame_kv`, not run yet
-   ([ame_implementation.md](ame_implementation.md#grouped-keys-and-values-half-of-denses-kv-cache)).
+   Half the value heads halve that to `64H²`, whether or not the keys are grouped too: branch `ame_kv`,
+   not run yet ([ame_implementation.md](ame_implementation.md#grouped-heads-half-of-denses-kv-cache)).
 
 ## Sources
 
