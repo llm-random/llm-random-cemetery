@@ -52,6 +52,8 @@ CLIP = 1.0
 # so every K bank is half as wide as its Q bank and the fused gather carries a
 # pair of unequal parts.
 GROUPED = dict(kv_heads=HEADS // 2, gqa=True)
+# `gqka` groups the values alone: the banks are as wide as the MHA-shaped layer's.
+GROUPED_VALUES = dict(kv_heads=HEADS // 2, gqka=True)
 
 
 class ToyBlock(nn.Module):
@@ -188,7 +190,9 @@ def named_tensors(model):
 # ---- Tier 2: the hand-managed path is the ordinary path ---------------------
 
 
-@pytest.mark.parametrize("options", [{}, GROUPED], ids=["mha_shaped", "gqa"])
+@pytest.mark.parametrize(
+    "options", [{}, GROUPED, GROUPED_VALUES], ids=["mha_shaped", "gqa", "gqka"]
+)
 def test_toy_model_parameter_equivalence_without_clipping(options):
     """Section 1.4.1, in its strict form: with no clip in the way, the
     hand-managed path must be **bit-identical** to the ordinary one.
@@ -213,7 +217,7 @@ def test_toy_model_parameter_equivalence_without_clipping(options):
     train(managed, batches, banks=banks, clip=None)
 
     assert len(banks.banks) == 2 * BLOCKS, "not every bank was claimed"
-    k_width = DMODEL // 2 if options else DMODEL
+    k_width = DMODEL // 2 if options == GROUPED else DMODEL
     assert [bank.width for bank in banks.banks] == [DMODEL, k_width] * BLOCKS
     # The controller fuses q/k by default, so this gate covers the SHIPPING
     # data path. Asserted rather than assumed: if the default ever flips, the

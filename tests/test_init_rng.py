@@ -175,6 +175,14 @@ SWITCHES = [
         AME + ["++common.attention.ame={gqa: true}"],
         ("attention_layer.layer",),
     ),
+    # Grouping the values alone resizes W_V, which is drawn after the banks: the
+    # banks start as the standard model's, and what is drawn after W_V moves.
+    (
+        "AME gqka",
+        AME,
+        AME + ["++common.attention.ame={gqka: true}"],
+        (".o_proj", ".alpha"),
+    ),
     (
         "mha against gqa",
         DENSE,

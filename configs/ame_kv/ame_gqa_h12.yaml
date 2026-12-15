@@ -1,7 +1,7 @@
 # AME with grouped keys and values at h12: the standard AME model (recipe v5)
 # with common.attention.ame.gqa on. Its key/value side then has common.kv_heads
 # = 6 heads, each read by 2 of the 12 query heads, where the standard model
-# has 12: the dense model's rule (src/core/ame.py, "Grouped keys and values";
+# has 12: the dense model's rule (src/core/ame.py, "Grouped heads";
 # documents/notes/ame_implementation.md). Asked by Maciej on 2026-12-15: an AME
 # with the dense model's numbers of query, key and value heads. One submit = 1
 # run. Not run yet.

@@ -9,12 +9,12 @@ differ only in how many kv heads they keep (mha: q_heads, mqa: 1, gqa: the confi
 kv_heads) and in the k/v projection widths that follow. `ame` is real and lives in
 `src.core.ame`: it takes two extra pieces of context the others do not -- the vocab
 size (its banks are indexed by token id) and the token ids themselves at forward,
-which is why it declares `wants_token_ids`. It keeps q_heads kv heads, as `mha`
-does, unless its `gqa` option is set: then the config's kv_heads, as `gqa`, with
-the K bank and the value projection that follow. `mla`, `mamba2` and
-`gated_deltanet` are registered interfaces: they construct (so a config naming
-them composes and instantiates today) and raise on forward until their real
-implementations land. Adding a type = one builder function + one registry line.
+which is why it declares `wants_token_ids`. It keeps q_heads key and value heads, as
+`mha` does, unless one of two options is set: `gqa` gives the keys and the values the
+config's kv_heads, as the `gqa` type, and `gqka` gives them to the values alone.
+`mla`, `mamba2` and `gated_deltanet` are registered interfaces: they construct (so a
+config naming them composes and instantiates today) and raise on forward until their
+real implementations land. Adding a type = one builder function + one registry line.
 
 The config surface lives in `common.attention` (see configs/_model/h_balanced/
 base.yaml); `build_attention` is the `attention_fn` the transformer block calls
@@ -182,10 +182,11 @@ def _build_ame(
     """AME: id-indexed Q/K banks (src.core.ame).
 
     MHA-shaped by default: the config's `kv_heads` is ignored, the same way
-    `mha` ignores it. With the option `gqa: true` --
-    `attention: {type: ame, ame: {gqa: true}}` -- the key/value side takes the
-    config's `kv_heads` as the `gqa` type does (a K bank and a value projection
-    of kv_heads heads; AMEAttention checks that kv_heads divides q_heads).
+    `mha` ignores it. Two options use it, one at a time: `gqa: true` --
+    `attention: {type: ame, ame: {gqa: true}}` -- for a K bank and a value
+    projection of kv_heads heads, as the `gqa` type has, and `gqka: true` for
+    the value projection alone, with a key slice per query head (AMEAttention
+    checks that kv_heads divides q_heads).
     `vocab_size` is required -- the banks have one row per token type -- and
     `options` is the config's `attention.ame` block. `qk_norm` and `shift` are
     the layer's merged settings (see build_attention); None leaves
@@ -287,8 +288,9 @@ ATTENTION_TYPES = {
 # fails at build time with the valid set printed, instead of reaching the model.
 _AME_OPTIONS = (
     "dhead",
-    # Grouped keys and values: the config's kv_heads, as the `gqa` type.
-    "gqa",
+    # Grouped heads, the config's kv_heads of them; at most one of the two.
+    "gqa",  # keys and values, as the `gqa` type
+    "gqka",  # values alone: a value head serves a group of query-key pairs
     "qk_norm",
     "bank_init_std",
     "bank_gate",
