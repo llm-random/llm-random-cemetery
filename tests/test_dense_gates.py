@@ -817,11 +817,12 @@ def _differences(a, b, path=""):
     return [] if a == b else [path]
 
 
-# What P0 of documents/notes/ame_inference_plan.md added to configs/standard: the
-# export, periodic checkpoints and continuation after a failure, and the per-token
-# update counts. They decide when and where a run saves and what it keeps beside its
-# checkpoint, never what it trains, and this study's configs predate them.
-CONTINUATION_KEYS = (
+# What configs/standard got after this study's configs were written, and never changes
+# what a run trains. From P0 of documents/notes/ame_inference_plan.md: the export,
+# periodic checkpoints and continuation after a failure, and the per-token update
+# counts. From documents/notes/downstream_tasks.md: what the trained model is scored on.
+NOT_TRAINING_KEYS = (
+    "downstream.tasks",
     "trainer.count_token_updates",
     "trainer.checkpoint.resume",
     "trainer.checkpoint.requeue",
@@ -832,8 +833,8 @@ CONTINUATION_KEYS = (
 
 
 def _training_differences(a, b):
-    """`_differences` as a set, without the P0 keys above."""
-    return set(_differences(a, b)) - set(CONTINUATION_KEYS)
+    """`_differences` as a set, without the keys above."""
+    return set(_differences(a, b)) - set(NOT_TRAINING_KEYS)
 
 
 @pytest.mark.parametrize("gated, standard", GATED_CONFIGS.items())
@@ -1125,7 +1126,7 @@ def test_an_ungated_lr_config_is_the_standard_dense_one_but_for_the_lr(variant, 
     a = OmegaConf.to_container(cfg, resolve=False)
     b = OmegaConf.to_container(base_cfg, resolve=False)
     # The same model, data and training but for the LR and where the final checkpoint
-    # goes; the standard configs' P0 keys (CONTINUATION_KEYS) aside.
+    # goes; NOT_TRAINING_KEYS aside.
     assert a["common"] == b["common"]
     assert a["model"] == b["model"]
     but = {"learning_rate": None, "checkpoint": None, "count_token_updates": None}

@@ -23,31 +23,12 @@ sys.path.insert(0, REPO_ROOT)
 
 from omegaconf import OmegaConf  # noqa: E402
 
-from src.core.export import config_container, convert_checkpoint  # noqa: E402
-
-
-def wandb_ids(path):
-    entity, project, run_id = path.split("/")
-    return {"entity": entity, "project": project, "run_id": run_id}
-
-
-def logged_final_ce(summary):
-    """WandbLogger files every metric under `steps/` and `tokens/`, so a run's
-    final_ce sits in its summary as `steps/final_ce`."""
-    for key in ("final_ce", "steps/final_ce"):
-        value = summary.get(key)
-        if value is not None:
-            return float(value)
-    return None
-
-
-def from_wandb(path):
-    """(config, final_ce, wandb ids) of a W&B run `entity/project/run_id`."""
-    import wandb
-
-    run = wandb.Api().run(path)
-    config = {key: value for key, value in run.config.items() if key != "_wandb"}
-    return config, logged_final_ce(run.summary), wandb_ids(path)
+from src.core.export import (  # noqa: E402
+    config_container,
+    convert_checkpoint,
+    from_wandb,
+    wandb_ids,
+)
 
 
 def main(argv=None):
