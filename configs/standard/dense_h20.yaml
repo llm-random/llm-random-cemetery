@@ -72,11 +72,24 @@ trainer:
   #   - final_ce on the fixed held-out set: 8192 samples x 2048 tokens.
   n_steps: 15259 # D = 16B tokens / 1,048,576 tokens per step, rounded up
   learning_rate: 9 # LR = 2^-9, dense h20's best n
+  count_token_updates: true # how often each token id was trained on; kept beside the checkpoint and the export
   checkpoint:
+    # Continuing after a failure (documents/notes/ame_inference_plan.md): a job
+    # started on this run again -- scripts/resume_run.py, or a requeue --
+    # continues from its newest complete checkpoint.
+    resume: auto
+    # 10 min before the time limit (or on USR1) the run saves and requeues its
+    # own job, which continues it. Shown to work on LEM and entropy (P0 step 17).
+    requeue: true
     save:
-      # Only the final checkpoint is written (interval -1). It lands in the
-      # job's cemetery clone, under checkpoint/<job id>/, at about 7 GB.
+      # In the job's cemetery clone, under checkpoint/<job id>/<task id>/:
+      # about 7 GB each, optimizer state included. The periodic ones are
+      # removed once the final checkpoint and the export exist.
       path: checkpoint
+      interval: 330 # about 1 h of training at ~11 s/step
+      keep_last: 2
+      # The analysis export, the fp32 plain model, at export/<job id>/<task id>/.
+      export_path: export
 
 infrastructure:
   slurm:

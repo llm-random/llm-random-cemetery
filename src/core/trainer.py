@@ -1,5 +1,8 @@
 import itertools
 import os
+import signal
+import shutil
+import warnings
 import time
 from contextlib import contextmanager, nullcontext
 from attr import define
@@ -29,11 +32,31 @@ import torch.distributed.checkpoint as dcp
 import logging
 
 from src.core.checkpointing import (
+    RESUME_STATE,
+    TMP_SUFFIX,
+    TRAINER_STATE,
     TrainingState,
+    remove_stale_temporaries,
+    REQUEUE_FILE,
+    STOP_FILE,
+    STOP_JOB_FILE,
+    claim_run,
+    job_end_time,
+    read_checkpoint_meta,
+    release_run,
+    rng_state,
+    rotate_checkpoints,
+    set_rng_state,
     save_training_state,
     step_checkpoint_path,
+    write_checkpoint_meta,
 )
-from src.core.metric_loggers import AveDiffMetric, AveMetric, MetricLogger
+from src.core.metric_loggers import (
+    AveDiffMetric,
+    AveMetric,
+    MetricLogger,
+    WandbLogger,
+)
 from src.core.memory_parallel import get_controller
 from src.core.mfu import model_flops_per_token, peak_flops_bf16
 from src.core.utils import create_batch_fingerprint
@@ -265,6 +288,12 @@ class Trainer:
     # only matters for a memory-parallel controller, which this class steps
     # with the backbone's lr every step -- see _bank_lr.
     bank_lr_ratio: float = 4.0
+    # Passed by main.py, not read from the trainer config: the run's resolved config
+    # and the commit of the code running it. Written beside every checkpoint
+    # (config.yaml, meta.json) so a checkpoint says what produced it
+    # (documents/notes/ame_inference_plan.md, T1).
+    run_config: Optional[dict] = None
+    code_commit: Optional[str] = None
 
     # Checkpoint save types this trainer can actually write. Subclasses widen this;
     # anything outside it is rejected before training starts.
@@ -341,6 +370,30 @@ class Trainer:
         self._token_occurrences = None
         self._token_steps_seen = None
         self._token_count_steps = 0
+        self._token_count_first_step = None
+        self._restored_token_counts = None
+
+        # Continuing from a resume checkpoint (documents/notes/ame_inference_plan.md,
+        # R2): main.py has made it this run's load. What the model, the optimizers
+        # and the scheduler do not carry comes back here; the random state comes
+        # back when train() starts.
+        self._resume_folder = None
+        self._last_saved_step = None
+        self._stopped = False
+        load = self.checkpoint.get("load") if self.checkpoint is not None else None
+        folder = load.get("path") if load is not None else None
+        if (
+            folder
+            and not load.get("only_weights", False)
+            and os.path.exists(os.path.join(folder, TRAINER_STATE))
+        ):
+            self._resume_folder = folder
+            state = torch.load(os.path.join(folder, TRAINER_STATE), weights_only=False)
+            self.loss_averaged_100.metric_stack = list(state["loss_window"])
+            self.time_diff_averaged_100.metric_stack = list(state["time_window"])
+            counts = os.path.join(folder, "token_counts.pt")
+            if os.path.exists(counts):
+                self._restored_token_counts = torch.load(counts, weights_only=False)
 
         # Tiers 2+3. None unless main.py built a MemoryParallelController, in
         # which case the Q/K banks are outside FSDP2 and outside self.optimizer
@@ -400,14 +453,23 @@ class Trainer:
         not higher, because the model is being shown examples it already learned.
 
         Skipping start_step batches reproduces the sequence an uninterrupted run would
-        have seen. It costs one pass over the skipped batches, which is the price of a
-        dataset that cannot seek.
+        have seen. The dataset cannot seek, but it can pass over its own share of the
+        skipped batches by token lengths alone (AbstractDataset._fast_forward,
+        documents/notes/ame_inference_plan.md R4): exact, and several times faster
+        than packing them; each skipped batch then arrives as a placeholder that this
+        islice drops. A dataset without that path packs the skipped batches in full.
         """
         if not self.start_step:
             return self.train_dataloader
+        dataset = getattr(self.train_dataloader, "dataset", None)
+        if hasattr(dataset, "skip_batches"):
+            dataset.skip_batches = self.start_step
+            how = "passing over them by token lengths"
+        else:
+            how = "packing them in full"
         logger.info(
-            f"Resuming at step {self.start_step}: skipping that many batches so the run "
-            "does not repeat data it has already trained on."
+            f"Resuming at step {self.start_step}: skipping that many batches, {how}, "
+            "so the run does not repeat data it has already trained on."
         )
         return itertools.islice(self.train_dataloader, self.start_step, None)
 
@@ -486,6 +548,12 @@ class Trainer:
 
     def train(self):
         self._timers = LoopTimers(self.profile_timers)
+        self._restore_random_state()
+        self._begin_run()
+        if self._already_finished():
+            self._complete_finished_run()
+            self._end_run()
+            return
         batches = iter(self._batches_from_start_step())
         for step in range(self.start_step, self.n_steps):
             self._kernel_profile_tick(step)
@@ -569,13 +637,24 @@ class Trainer:
                     f"step={step} {parts} step_total={step_total:.1f}"
                 )
 
-            if self._should_save_checkpoint:
-                self.save_checkpoint()
-
             if self._should_evaluate:
                 self.eval()
 
             self.metric_logger.flush()
+
+            # After the step's metrics are out, so a checkpoint sits after
+            # everything its step logged and a continuation logs from the next
+            # step on (documents/notes/ame_inference_plan.md, R1).
+            if self._should_save_checkpoint:
+                self.save_checkpoint()
+
+            if self._stop_requested():
+                self._stop_cleanly()
+                break
+
+        if self._stopped:
+            self._end_run()
+            return
 
         if torch.cuda.is_available():
             peak_gib = torch.cuda.max_memory_allocated(self.device) / 2**30
@@ -586,6 +665,116 @@ class Trainer:
 
         if self._should_save_final_checkpoint:
             self.save_final_checkpoint()
+        self._end_run()
+
+    # ---- stopping cleanly and continuing (R5) --------------------------------
+
+    def _begin_run(self):
+        """Claim the run, and arrange to stop cleanly before the job's time limit
+        or on SIGTERM / SIGUSR1 / a stop file (documents/notes/ame_inference_plan.md,
+        R5). Only when checkpoints are written: a stop is a save and an exit."""
+        self._stopped = False
+        self._stop_reason = None
+        self._signal_received = None
+        self._running_marker = None
+        self._deadline = None
+        self._previous_handlers = {}
+        save = self.checkpoint.get("save") if self.checkpoint is not None else None
+        self._stop_enabled = save is not None and save.get("path") is not None
+        if not self._stop_enabled:
+            return
+        if int(os.environ.get("RANK", 0)) == 0:
+            self._running_marker = claim_run(save.path)
+            end = job_end_time()
+            if end is not None:
+                margin = 60 * self.checkpoint.get("stop_margin_min", 10)
+                self._deadline = end - margin
+                logger.info(
+                    f"Will stop cleanly {margin // 60} min before the time limit"
+                )
+        for sig in (signal.SIGTERM, signal.SIGUSR1):
+            try:
+                self._previous_handlers[sig] = signal.signal(sig, self._on_signal)
+            except ValueError:
+                pass  # not the main thread
+
+    def _already_finished(self) -> bool:
+        """A continuation of a run that had finished: its final checkpoint is
+        complete, so nothing is trained, evaluated or written again (R2)."""
+        if self._resume_folder is None or self.start_step < self.n_steps:
+            return False
+        meta = read_checkpoint_meta(self._resume_folder) or {}
+        if not meta.get("final"):
+            return False
+        logger.info(
+            f"This run had already finished ({self._resume_folder}); nothing to train"
+        )
+        return True
+
+    def _complete_finished_run(self):
+        """What a finished run can still lack when its job died after the final
+        checkpoint: the export, written from the state just loaded, and the
+        removal of the periodic checkpoints. Neither touches the final
+        checkpoint."""
+        rank = int(os.environ.get("RANK", 0))
+        manifest = read_checkpoint_meta(self._resume_folder) if rank == 0 else None
+        self._write_final_export(self._resume_folder, manifest)
+        if rank == 0:
+            rotate_checkpoints(
+                self.checkpoint.save.path,
+                0,
+                (manifest.get("wandb") or {}).get("run_id"),
+                manifest["config_fingerprint"],
+            )
+
+    def _on_signal(self, signum, _frame):
+        self._signal_received = signal.Signals(signum).name
+
+    def _stop_requested(self) -> bool:
+        """Whether to stop after this step. Any rank may have the reason (a
+        signal reaches every rank, files and the deadline are rank 0's), so it is
+        agreed on with one small all-reduce. Never at the last step: the run
+        finishes instead."""
+        if not self._stop_enabled or self.step >= self.n_steps - 1:
+            return False
+        reason = self._signal_received
+        if reason is None and int(os.environ.get("RANK", 0)) == 0:
+            job = os.environ.get("SLURM_JOB_ID")
+            if os.path.exists(STOP_FILE):
+                reason = "STOP file"
+            elif job and os.path.exists(STOP_JOB_FILE.format(job=job)):
+                reason = STOP_JOB_FILE.format(job=job)
+            elif self._deadline is not None and time.time() >= self._deadline:
+                reason = "time limit"
+        self._stop_reason = reason
+        flag = 1 if reason else 0
+        if dist.is_initialized():
+            agreed = torch.tensor([flag], device=self.device)
+            dist.all_reduce(agreed, op=dist.ReduceOp.MAX)
+            flag = int(agreed.item())
+        return bool(flag)
+
+    def _stop_cleanly(self):
+        """Save a resume checkpoint unless this step's is already written, and
+        leave word for exp.job to requeue the job (trainer.checkpoint.requeue)."""
+        if self._last_saved_step != self.step:
+            self.save_checkpoint()
+        if int(os.environ.get("RANK", 0)) == 0:
+            reason = self._stop_reason or "a signal on another rank"
+            job = os.environ.get("SLURM_JOB_ID")
+            if job:
+                stop_job = STOP_JOB_FILE.format(job=job)
+                if os.path.exists(stop_job):
+                    os.remove(stop_job)  # or the requeued job would stop at once
+                if self.checkpoint.get("requeue", False) and reason != "STOP file":
+                    open(REQUEUE_FILE.format(job=job), "w").close()
+            logger.info(f"Stopped for continuation after step {self.step} ({reason})")
+        self._stopped = True
+
+    def _end_run(self):
+        for sig, handler in self._previous_handlers.items():
+            signal.signal(sig, handler)
+        release_run(self._running_marker)
 
     def final_eval(self):
         """Score the held-out set once, after training, and log it as `final_ce`.
@@ -664,6 +853,8 @@ class Trainer:
         logger.info(f"final_ce over {int(n_samples.item())} samples: {final_ce}")
         self.metric_logger.log("final_ce", final_ce)
         self.metric_logger.flush()
+        # Kept for the final checkpoint's manifest, which is written after this.
+        self.final_ce = final_ce
 
     def save_final_checkpoint(self):
         """Write the checkpoint that is produced once, when training ends.
@@ -1096,18 +1287,26 @@ class Trainer:
         """
         ids = input_ids.reshape(-1)
         if self._step_token_counts is None:
-            if self.start_step > 0:
-                logger.warning(
-                    "count_token_updates on a resumed run: the counts start at zero "
-                    f"at step {self.start_step}, so token_counts.pt covers only "
-                    "this segment."
-                )
             size = self._vocab_size()
             self._step_token_counts = torch.zeros(
                 size, dtype=torch.int64, device=ids.device
             )
-            self._token_occurrences = torch.zeros_like(self._step_token_counts)
-            self._token_steps_seen = torch.zeros_like(self._step_token_counts)
+            restored = self._restored_token_counts
+            if restored is not None:
+                # A continuation picks the counts up where the checkpoint left them.
+                self._token_occurrences = restored["occurrences"].to(ids.device)
+                self._token_steps_seen = restored["steps_seen"].to(ids.device)
+                self._token_count_steps = restored["steps"]
+                self._token_count_first_step = restored["first_step"]
+            else:
+                if self.start_step > 0:
+                    logger.warning(
+                        "count_token_updates on a resumed run without saved counts: "
+                        f"they start at zero at step {self.start_step}, so "
+                        "token_counts.pt covers only this segment."
+                    )
+                self._token_occurrences = torch.zeros_like(self._step_token_counts)
+                self._token_steps_seen = torch.zeros_like(self._step_token_counts)
         self._step_token_counts.index_add_(0, ids, torch.ones_like(ids))
 
     def _fold_token_counts(self):
@@ -1137,7 +1336,11 @@ class Trainer:
                 "occurrences": self._token_occurrences.cpu(),
                 "steps_seen": self._token_steps_seen.cpu(),
                 "steps": self._token_count_steps,
-                "first_step": self.start_step,
+                "first_step": (
+                    self._token_count_first_step
+                    if self._token_count_first_step is not None
+                    else self.start_step
+                ),
                 "last_step": self.step,
             },
             path,
@@ -1290,7 +1493,13 @@ class Trainer:
 
     def save_checkpoint(self):
         save_type = self.checkpoint.save.type  # see SUPPORTED_SAVE_TYPES
-        checkpoint_folder = step_checkpoint_path(self.checkpoint.save.path, self.step)
+        # Format 2 (documents/notes/ame_inference_plan.md, R1): every rank writes
+        # into step_<s>.tmp/, and rank 0 writes the manifest last and renames the
+        # folder, so a half-written checkpoint never exists under its final name.
+        final_folder = step_checkpoint_path(self.checkpoint.save.path, self.step)
+        checkpoint_folder = final_folder + TMP_SUFFIX
+        rank = int(os.environ["RANK"])
+        started = time.perf_counter()
 
         # Fail before writing anything rather than part-writing a checkpoint.
         self._validate_save_type()
@@ -1307,32 +1516,38 @@ class Trainer:
                 "intermediate checkpoints."
             )
 
+        # Everything this step logged reaches W&B before the checkpoint exists, so
+        # the checkpoint's row is never one W&B lacks (R3).
+        commit = getattr(self.metric_logger, "commit", None)
+        if commit is not None:
+            commit()
+
+        if rank == 0:
+            # A .tmp folder is a save that never finished -- this run's, from a job
+            # that died mid-write, or this very step's. Not a checkpoint; cleared
+            # before anyone writes.
+            remove_stale_temporaries(self.checkpoint.save.path)
+        if dist.is_initialized():
+            dist.barrier()
+
         if save_type == "nano":
-            if (
-                isinstance(self.model, FSDP)
-                or self.model.__module__
-                == "torch.distributed.fsdp._fully_shard._fully_shard"
-            ):
-                # Sharded save
-                state_dict = {
-                    "app": TrainingState(self.model, self.optimizer, self.scheduler)
-                }
+            # DCP for every model -- FSDP2, FSDP, DDP and plain alike (T3,
+            # documents/notes/ame_inference_plan.md). Each rank writes its own
+            # shard in parallel, get_state_dict gives canonical names (no DDP
+            # `module.`, no FSDP prefixes), replicated tensors are written once,
+            # and a load reshards to whatever layout reads it. Without a process
+            # group (one GPU, distributed: null) DCP runs as a single process.
+            # The torch.save file older checkpoints hold is still read
+            # (load_checkpoint_from_file), no longer written.
+            state_dict = {
+                "app": TrainingState(self.model, self.optimizer, self.scheduler)
+            }
+            with warnings.catch_warnings():
+                warnings.filterwarnings(
+                    "ignore", message="torch.distributed is disabled"
+                )
                 dcp.save(state_dict, checkpoint_id=checkpoint_folder)
-                logger.info(f"Saved sharded model checkpoint in {checkpoint_folder}")
-            else:
-                # Non-sharded save
-                if os.environ["RANK"] == "0":
-                    os.makedirs(checkpoint_folder, exist_ok=True)
-                    checkpoint_path = f"{checkpoint_folder}/{self.checkpoint.save.model_checkpoint_filename}"
-                    state_to_save = {
-                        "model": self.model.state_dict(),
-                        "optim": self.optimizer.state_dict(),
-                        "scheduler": self.scheduler.state_dict(),
-                    }
-                    torch.save(state_to_save, checkpoint_path)
-                    logger.info(
-                        f"Saved non-sharded model checkpoint in '{checkpoint_path}'"
-                    )
+            logger.info(f"Saved model checkpoint (DCP) in {checkpoint_folder}")
 
         if self._banks is not None:
             # Every rank, not just rank 0: the banks are sharded by column and
@@ -1341,7 +1556,19 @@ class Trainer:
             # was never finished.
             self._banks.save(checkpoint_folder)
 
-        if os.environ["RANK"] == "0":
+        # Every rank's random state, so a continuation draws what this run would
+        # have drawn next.
+        os.makedirs(checkpoint_folder, exist_ok=True)
+        torch.save(
+            {
+                "rank": rank,
+                "world_size": int(os.environ.get("WORLD_SIZE", 1)),
+                "rng": rng_state(),
+            },
+            os.path.join(checkpoint_folder, RESUME_STATE.format(rank=rank)),
+        )
+
+        if rank == 0:
             # Already summed over ranks every step, so rank 0's copy is global.
             self._save_token_counts(checkpoint_folder)
             save_training_state(
@@ -1349,4 +1576,180 @@ class Trainer:
                 step=self.step,
                 processed_tokens=self.processed_tokens,
                 metric_logger=self.metric_logger,
+                folder=checkpoint_folder,
             )
+            torch.save(
+                self._trainer_state(),
+                os.path.join(checkpoint_folder, TRAINER_STATE),
+            )
+
+        # The manifest lists every rank's files, so it waits for all of them.
+        if dist.is_initialized():
+            dist.barrier()
+        meta = None
+        if rank == 0:
+            meta = write_checkpoint_meta(
+                checkpoint_folder, self.run_config, self._checkpoint_meta()
+            )
+            if os.path.exists(final_folder):
+                # A newer state of the same step (a run continued after its final
+                # checkpoint was written): the old one gives way.
+                shutil.rmtree(final_folder)
+            os.rename(checkpoint_folder, final_folder)
+            # The write time, every rank's included: what a save costs the run.
+            logger.info(
+                f"Checkpoint complete: {final_folder} "
+                f"({time.perf_counter() - started:.1f} s)"
+            )
+        self._last_saved_step = self.step
+        if dist.is_initialized():
+            dist.barrier()
+
+        final = self.step >= self.n_steps - 1
+        if final:
+            # The export comes from the state just saved (T4); until it exists,
+            # the periodic checkpoints stay, and a continuation that finds the
+            # final checkpoint writes only the export.
+            self._write_final_export(final_folder, meta)
+
+        if rank == 0:
+            # After the final checkpoint (and its export) the periodic ones are
+            # spent; before it, the newest keep_last stay for a continuation to
+            # start from.
+            keep_last = 0 if final else self.checkpoint.save.get("keep_last", 2)
+            rotate_checkpoints(
+                self.checkpoint.save.path,
+                keep_last,
+                (meta.get("wandb") or {}).get("run_id"),
+                meta["config_fingerprint"],
+            )
+
+    def _write_final_export(self, checkpoint_folder, manifest):
+        """The final export (T4, documents/notes/ame_inference_plan.md), when
+        `trainer.checkpoint.save.export_path` is set: the plain model's fp32
+        tensors, gathered to rank 0 and written beside the run as
+        `<export_path>/<job>/<task>/step_<s>`. A collective; `manifest` is the
+        checkpoint's, on rank 0 (None elsewhere). Skipped when this run already
+        holds an export of that checkpoint."""
+        export_path = self.checkpoint.save.get("export_path")
+        if not export_path:
+            return None
+        from src.core.export import find_export, gather_export_state
+        from src.core.export import write_trainer_export
+
+        rank = int(os.environ.get("RANK", 0))
+        found = [find_export(export_path, checkpoint_folder) if rank == 0 else None]
+        if dist.is_initialized():
+            dist.broadcast_object_list(found, src=0)
+        if found[0] is not None:
+            if rank == 0:
+                logger.info(f"The export of {checkpoint_folder} exists: {found[0]}")
+            return found[0]
+
+        started = time.perf_counter()
+        state = gather_export_state(self.model, self._banks)
+        folder = None
+        if rank == 0:
+            folder = write_trainer_export(
+                step_checkpoint_path(export_path, manifest["step"]),
+                state,
+                self.run_config,
+                manifest,
+                checkpoint_folder,
+            )
+            logger.info(
+                f"Export complete: {folder} ({time.perf_counter() - started:.1f} s)"
+            )
+        del state
+        if dist.is_initialized():
+            dist.barrier()
+        return folder
+
+    def _restore_random_state(self):
+        """Each rank's random state as the checkpoint left it (R2), so a
+        continuation draws what the uninterrupted run would have drawn next.
+        Only at the layout that wrote it: elsewhere a rank's stream has no
+        counterpart, and the continuation proceeds without it, not bitwise."""
+        if self._resume_folder is None:
+            return
+        rank = int(os.environ.get("RANK", 0))
+        path = os.path.join(self._resume_folder, RESUME_STATE.format(rank=rank))
+        state = torch.load(path, weights_only=False) if os.path.exists(path) else None
+        if state is None or state.get("world_size") != int(
+            os.environ.get("WORLD_SIZE", 1)
+        ):
+            logger.warning(
+                f"No random state for rank {rank} at this world size in "
+                f"{self._resume_folder}; continuing with this process's own."
+            )
+            return
+        set_rng_state(state["rng"])
+
+    def _trainer_state(self) -> dict:
+        """What a continuation needs that no other file of the checkpoint holds:
+        the 100-step averages' partial windows (logged every 100 steps, so a
+        continuation that restarted them would log a different number)."""
+        return {
+            "step": self.step,
+            "processed_tokens": self.processed_tokens,
+            "loss_window": list(self.loss_averaged_100.metric_stack),
+            "time_window": list(self.time_diff_averaged_100.metric_stack),
+        }
+
+    def _checkpoint_meta(self) -> dict:
+        """The manifest's fields beside the config and the file list."""
+        world_size = int(os.environ.get("WORLD_SIZE", 1))
+        local_world = int(os.environ.get("LOCAL_WORLD_SIZE", world_size) or 1)
+        wandb = None
+        run = getattr(self.metric_logger, "run", None)
+        if isinstance(self.metric_logger, WandbLogger) and run is not None:
+            wandb = {
+                "entity": run.entity,
+                "project": run.project,
+                "run_id": run.id,
+                # The last W&B row this checkpoint covers: W&B's step is the
+                # training step, and save_checkpoint commits it first (R3).
+                "step": self.step,
+            }
+        final = self.step >= self.n_steps - 1
+        return {
+            "step": self.step,
+            "n_steps": self.n_steps,
+            "processed_tokens": self.processed_tokens,
+            "final": final,
+            "final_ce": getattr(self, "final_ce", None) if final else None,
+            "wandb": wandb,
+            "code_commit": self.code_commit,
+            "layout": {
+                "world_size": world_size,
+                "nnodes": max(1, world_size // max(1, local_world)),
+                "distributed": self._distributed_kind(),
+                "mem_parallel_size": (
+                    self._banks.mp_size if self._banks is not None else None
+                ),
+            },
+            "training_numerics": {
+                "device": self.device.type,
+                "autocast_bf16": bool(self.autocast_bf16)
+                and self.device.type == "cuda",
+                "bank_compute_dtype": (
+                    str(self._banks.compute_dtype).replace("torch.", "")
+                    if self._banks is not None
+                    else None
+                ),
+            },
+            "job": {
+                "id": os.environ.get("SLURM_JOB_ID"),
+                "task": os.environ.get("SLURM_ARRAY_TASK_ID"),
+            },
+        }
+
+    def _distributed_kind(self) -> Optional[str]:
+        """How the backbone is actually wrapped: fsdp2, fsdp, ddp, or None."""
+        if self.model.__module__ == "torch.distributed.fsdp._fully_shard._fully_shard":
+            return "fsdp2"
+        if isinstance(self.model, FSDP):
+            return "fsdp"
+        if isinstance(self.model, _DDP):
+            return "ddp"
+        return None

@@ -92,15 +92,30 @@ trainer:
   n_tokens_b: null
   learning_rate: 8 # LR = 2^-8
   bank_lr_ratio: 4.0 # banks at 4 x 2^-8 for the whole schedule (also the default)
+  count_token_updates: true # how often each token id was trained on; kept beside the checkpoint and the export
   checkpoint:
+    # Continuing after a failure (documents/notes/ame_inference_plan.md): a job
+    # started on this run again -- scripts/resume_run.py, or a requeue --
+    # continues from its newest complete checkpoint.
+    resume: auto
+    # 10 min before the time limit (or on USR1) the run saves and requeues its
+    # own job, which continues it. Shown to work on LEM and entropy (P0 step 17).
+    requeue: true
     save:
-      path: checkpoint # final checkpoint only
+      # In the job's cemetery clone, under checkpoint/<job id>/<task id>/:
+      # about 13 GB each, optimizer state included. The periodic ones are
+      # removed once the final checkpoint and the export exist.
+      path: checkpoint
+      interval: 900 # about 1 h of training: the v4 baseline ran 4.1 s/step (3815 steps in 4.34 h), v5's gate adds ~2%
+      keep_last: 2
+      # The analysis export, the fp32 plain model, at export/<job id>/<task id>/.
+      export_path: export
 
 infrastructure:
   slurm:
     gres: gpu:hopper:1
     job-name: std_ame_h12
-    time: "0-07:00:00" # v4 took about 4.5 h on LEM, the gate adds ~2% per step; no mid-run checkpoints
+    time: "0-07:00:00" # v4 took about 4.5 h on LEM, the gate adds ~2% per step
     exclude: r16-11 # bad GPU (2026-11-06)
   metric_logger:
     project_name: nano-ame

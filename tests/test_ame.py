@@ -1892,6 +1892,9 @@ def _counting_stub(vocab=50, world_start_step=0):
     stub._token_occurrences = None
     stub._token_steps_seen = None
     stub._token_count_steps = 0
+    # What __attrs_post_init__ sets for a run that does not continue (R2).
+    stub._restored_token_counts = None
+    stub._token_count_first_step = None
     return stub
 
 

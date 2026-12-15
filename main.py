@@ -1,20 +1,23 @@
 import os
 import hydra
 import yaml
-from src.core.utils import solve_config_lr
-from src.core.distributed_training import setup_distributed_training
+from src.core.utils import git_commit, solve_config_lr
+from src.core.distributed_training import cpu_gloo, setup_distributed_training
 import resolver as _  # noqa: F401  side-effect import: registers OmegaConf resolvers
 import logging
-from typing import cast
-from omegaconf import DictConfig
+from typing import Optional, cast
+from omegaconf import DictConfig, OmegaConf
 
 import torch
 import torch.distributed as dist
 from hydra.utils import instantiate
 from src.core.checkpointing import (
+    find_resume_checkpoint,
     load_checkpoint_from_file,
     load_training_state,
     get_full_checkpoint_path,
+    read_checkpoint_meta,
+    resume_problems,
 )
 from src.core.memory_parallel import (
     MemoryParallelController,
@@ -170,6 +173,14 @@ def setup_enviroment():
 
 def distributed_setup():
     if not torch.cuda.is_available():
+        if cpu_gloo():
+            # NANO_CPU_GLOO=1: several CPU ranks over gloo, for tests.
+            dist.init_process_group(
+                backend="gloo",
+                rank=int(os.environ["RANK"]),
+                world_size=int(os.environ.get("WORLD_SIZE", 1)),
+            )
+            return
         logger.warning(
             "CUDA is not available. Skipping distributed setup - running single-process training on CPU."
         )
@@ -352,8 +363,52 @@ def get_model_optimizer_scheduler(cfg, model, learning_rate):
     return model, optimizer, scheduler
 
 
+def prepare_resume(cfg) -> Optional[str]:
+    """trainer.checkpoint.resume (documents/notes/ame_inference_plan.md, R2).
+
+    `auto` continues from the newest complete checkpoint of this run, if there is
+    one, and starts fresh otherwise; a path continues from that checkpoint. The
+    checkpoint is checked first -- the GPU layout, the commit and the config must
+    match unless trainer.checkpoint.resume_allow names them -- and then becomes the
+    load this run starts from: full state, training state included.
+    """
+    checkpoint = cfg.trainer.checkpoint
+    resume = checkpoint.get("resume")
+    if not resume:
+        return None
+    if checkpoint.save.path is None:
+        raise ValueError("trainer.checkpoint.resume needs trainer.checkpoint.save.path")
+    folder = find_resume_checkpoint(checkpoint.save.path, resume)
+    if folder is None:
+        logger.info("trainer.checkpoint.resume=auto: no checkpoint yet, starting fresh")
+        return None
+    problems = resume_problems(
+        folder,
+        OmegaConf.to_container(cfg, resolve=True),
+        git_commit(os.getcwd()),
+        checkpoint.get("resume_allow") or [],
+    )
+    if problems:
+        raise ValueError(f"cannot continue from {folder}:\n  " + "\n  ".join(problems))
+    checkpoint.load.type = "nano"
+    checkpoint.load.path = folder
+    checkpoint.load.only_weights = False
+    checkpoint.load.training_state_filename = checkpoint.save.training_state_filename
+    checkpoint.load.model_checkpoint_filename = (
+        checkpoint.save.model_checkpoint_filename
+    )
+    logger.info(f"Continuing from {folder}")
+    return folder
+
+
 def initialize_training_components(cfg: RootSchema, metric_logger=None):
+    resume_folder = prepare_resume(cfg)
     training_state = load_training_state(cfg.trainer.checkpoint.load)
+    # The step the continued checkpoint was taken at, for the W&B continuation
+    # (documents/notes/ame_inference_plan.md, R3).
+    continue_from_step = None
+    if resume_folder is not None:
+        continue_from_step = (read_checkpoint_meta(resume_folder) or {}).get("step")
 
     if metric_logger is None:
         metric_logger = get_metric_logger(
@@ -361,14 +416,20 @@ def initialize_training_components(cfg: RootSchema, metric_logger=None):
             tracker_run_id=training_state["run_id"],
             # cast: the runtime object is a DictConfig; RootSchema is Pylance sugar.
             full_config=cast(DictConfig, cfg),
+            continue_from_step=continue_from_step,
+            continuation=cfg.trainer.checkpoint.get("wandb_continuation", "keep"),
         )
 
     # cast: validate() has already rejected a null/negative learning_rate.
     learning_rate, exp_lr = solve_config_lr(cast(float, cfg.trainer.learning_rate))
 
-    if isinstance(metric_logger, WandbLogger) and (
-        training_state["run_id"] is None
-        or cfg.infrastructure.metric_logger.new_wandb_job
+    if (
+        isinstance(metric_logger, WandbLogger)
+        and resume_folder is None
+        and (
+            training_state["run_id"] is None
+            or cfg.infrastructure.metric_logger.new_wandb_job
+        )
     ):
         # config, not log: every one of these is a run *input*, fixed before step 0
         # and never updated again. run.log() files a value in the history, where
@@ -489,6 +550,9 @@ def run(cfg: RootSchema, metric_logger=None):
             scheduler=scheduler,
             training_state=training_state,
             metric_logger=metric_logger,
+            # Written beside every checkpoint, so it says what produced it.
+            run_config=OmegaConf.to_container(cfg, resolve=True),
+            code_commit=git_commit(os.getcwd()),
         ).train()
 
         # TODO
