@@ -7,9 +7,9 @@ models); their results and decisions are
 [standard_model_improvements.md](standard_model_improvements.md). The attention gates
 followed, from 2026-11-27 to 11-30 ([ame_attention_gate.md](ame_attention_gate.md)): their
 winner, `Aelem_sig`, joined the standard AME model (Maciej, 2026-12-01): recipe v5, on
-`ame_main` since 2026-12-07 (PR #207). A variant with dense's number of K and V heads, and so
-half of dense's KV cache, is on branch `ame_kv` and has not run yet
-([below](#grouped-keys-and-values-half-of-denses-kv-cache)).
+`ame_main` since 2026-12-07 (PR #207). Two variants with half of dense's KV cache, `gqa` and
+`gqka`, are on branch `ame_kv` and have not run yet
+([below](#grouped-heads-half-of-denses-kv-cache)).
 Only the synthetic Stage 0 test of the mechanism has never run
 ([open item 1](#open-items-in-the-order-they-matter)).
 The throughput record is [ame_optimization_report.md](ame_optimization_report.md).
@@ -158,7 +158,7 @@ applied to.
 | key normalization | none | ℓ2 on the bank rows, **before** the mix |
 | score scale | fixed `1/√d` | learned `tau` per head |
 | positional signal | RoPE, base 100k | ALiBi, a fixed geometric ladder |
-| coefficients | per KV head (GQA) | per head (AME is MHA-shaped); per KV head with [`gqa`](#grouped-keys-and-values-half-of-denses-kv-cache) |
+| coefficients | per KV head (GQA) | per head (AME is MHA-shaped); with [`gqa`](#grouped-heads-half-of-denses-kv-cache) per KV head, with `gqka` β alone |
 
 In a standard transformer the shift is an **upgrade**: two layers can already build
 induction, and the shift does it in one, sooner. In AME it is **load-bearing**: it is the
@@ -320,41 +320,71 @@ says it hurts, so it is not planned.
    - Splitting the parameter readouts from the attention diagnostics would bring them
      back.
 
-## Grouped keys and values: half of dense's KV cache
+## Grouped heads: half of dense's KV cache
 
-**On branch `ame_kv`, not merged and not run yet** (Maciej, 2026-12-15: an AME with the
-dense model's numbers of Q, K and V heads). AME caches no keys, but the standard model has
-twice dense's value heads, so it caches as many bytes per token as our GQA dense model.
-`attention.ame.gqa: true` gives AME's key/value side the config's `kv_heads` = H/2, by the
-dense rule: query heads 2g and 2g+1 read kv head g. The cache is then half of dense's.
+**Two variants on branch `ame_kv`, not merged and not run yet** (Maciej, 2026-12-15). AME
+caches no keys, but the standard model has twice dense's value heads, so it caches as many
+bytes per token as our GQA dense model. Both variants give the values the config's
+`kv_heads` = H/2, by the dense rule: query heads 2g and 2g+1 read value head g. The cache is
+then half of dense's. They differ in the keys:
 
-| h12 / h16 / h20 | dense (GQA) | AME v5 | AME v5 + `gqa` |
-|---|---|---|---|
-| query heads | 12 / 16 / 20 | 12 / 16 / 20 | 12 / 16 / 20 |
-| key and value heads | 6 / 8 / 10 | 12 / 16 / 20 | **6 / 8 / 10** |
-| cached per token, bf16 | 18 / 32 / 50 KiB (K and V) | 18 / 32 / 50 KiB (V) | **9 / 16 / 25 KiB** (V) |
-| `dff` | 3072 / 4096 / 5120 | 3072 / 4096 / 5120 | **3200 / 4256 / 5344** |
-| active parameters vs dense | | +0.02% each | +0.01 / −0.14 / +0.14% |
-| training FLOPs per token vs dense | | +0.01% each | +0.01 / −0.13 / +0.13% |
-| bank parameters | | 0.93 / 1.65 / 2.58B | 0.70 / 1.24 / 1.93B |
+- **`attention.ame.gqa: true`** groups the keys with the values. AME then has the dense
+  model's numbers of query, key and value heads.
+- **`attention.ame.gqka: true`** (GQKA, grouped query-key attention) groups the values alone:
+  every query head keeps its own keys, and a pair of query-key heads shares a value head.
+  Dense groups its keys because it caches them and pays for `W_K`. AME does neither, and has
+  one score table per query head either way, so grouping its keys only makes the K bank
+  smaller.
 
-- **What is grouped.** Per kv head: the K bank, `W_V`, alpha, beta and the sink. Per query
-  head, as before: the Q bank, tau, the ALiBi slopes, the read gate and `W_O`. The norm and
-  the shift run on the kv heads, which are then copied to their query heads.
-- **The FF.** `W_V` loses dmodel²/2 weights per layer, and the FF takes them back as
+| h12 / h16 / h20 | dense (GQA) | AME v5 | `gqa` | `gqka` |
+|---|---|---|---|---|
+| query heads | 12 / 16 / 20 | 12 / 16 / 20 | 12 / 16 / 20 | 12 / 16 / 20 |
+| key heads | 6 / 8 / 10 | 12 / 16 / 20 | 6 / 8 / 10 | **12 / 16 / 20** |
+| value heads | 6 / 8 / 10 | 12 / 16 / 20 | 6 / 8 / 10 | 6 / 8 / 10 |
+| cached per token, bf16 | 18 / 32 / 50 KiB (K and V) | 18 / 32 / 50 KiB (V) | **9 / 16 / 25 KiB** (V) | **9 / 16 / 25 KiB** (V) |
+| score tables per layer | | 12 / 16 / 20 | 12 / 16 / 20 | 12 / 16 / 20 |
+| `dff` | 3072 / 4096 / 5120 | 3072 / 4096 / 5120 | 3200 / 4256 / 5344 | 3200 / 4256 / 5344 |
+| active parameters vs dense | | +0.02% each | +0.01 / −0.14 / +0.14% | +0.02 / −0.13 / +0.15% |
+| training FLOPs per token vs dense | | +0.01% each | +0.01 / −0.13 / +0.13% | +0.01 / −0.13 / +0.13% |
+| bank parameters | | 0.93 / 1.65 / 2.58B | 0.70 / 1.24 / 1.93B | 0.93 / 1.65 / 2.58B |
+
+- **What belongs to which head.** Per value head: `W_V`, beta and the sink's value. Per key
+  head: the K bank, alpha and the sink's key. Per query head: the Q bank, tau, the ALiBi
+  slopes, the read gate and `W_O`. The norm and the shift run on each side's own heads, which
+  are then copied to the query heads that read them.
+- **The FF.** `W_V` loses dmodel²/2 weights per layer in both, and the FF takes them back as
   dmodel/6 of width: `dff = 32 · round((27 − 2k) · H / 3)` with k elementwise gates (k = 1 in
-  v5). Without it the model would be 1.9 / 2.4 / 2.6% short of dense. The smaller K bank is
-  not compensated: a token reads one row of it, and that row is in the count.
-- **Scores** stay a function of ids and distance. The score tables do not halve: each query
-  head still has its own, `T_h = norm(E_Q^h) · norm(E_K^g)ᵀ`.
-- **Off is the standard model** bit for bit, so no run or checkpoint changes. An MHA-shaped
-  checkpoint does not load into a grouped model (the shapes differ).
-- **Configs:** `configs/ame_kv/ame_gqa_h{12,16,20}.yaml` and `ame_gqa_h{16,20}_4gpu.yaml`,
-  each its `configs/standard/` twin but for `gqa`, `dff` and the run's names.
+  v5). Without it the models would be 1.9 / 2.4 / 2.6% short of dense. `gqa`'s smaller K bank
+  is not compensated: a token reads one row of it, and that row is in the count.
+- **Scores** stay a function of ids and distance: `T_h = norm(E_Q^h) · norm(E_K^k)ᵀ`, with k
+  the key head that query head h reads. Under `gqka`, k = h, and the scores are the standard
+  model's own.
+- **`gqka`'s keys are free at decode only with precomputed score tables**, which take 5.06 GB
+  per head and layer in bf16 (729 GB at h12). Where score rows are computed from the banks
+  instead, its K bank is twice `gqa`'s to hold and to read: 0.93 against 0.46 GB at h12.
+- **What the runs compare.** `gqka` against v5 is the price of half the value heads. `gqka`
+  against `gqa` is what separate keys are worth.
+- **Prior work, dense models only.** Value heads matter there more than key heads, so
+  `gqka`'s extra keys may buy little. None of these papers has keys looked up by token id.
+  - [Grouped Value Attention](https://arxiv.org/abs/2609.13285) (September 2026) has `gqka`'s
+    layout, a key per query head over grouped, cached values. It computes the keys from the
+    cached values by a linear map and caches a small positional key beside them. At 350M
+    parameters it scores as GQA does (44.35 against 44.36, the mean of five tasks).
+  - [Sigma](https://arxiv.org/abs/2501.13629) (DiffQKV) trained the layout with ordinary keys,
+    about 1B parameters and 32 query heads. The mean of nine benchmarks was 51.74 with 32 key
+    and 16 value heads, 52.14 with 16 and 16, 52.83 with 16 and 32, and 52.40 with 32 and 32.
+  - [SAGA](https://arxiv.org/abs/2610.04753) (October 2026) goes the other way: 1 key head with
+    8 value heads stays close to 8 and 8, at 360M parameters.
+- **Both off is the standard model** bit for bit, so no run or checkpoint changes. Both on is
+  a build error. A checkpoint of one layout does not load into another (the shapes differ).
+- **Configs:** `configs/ame_kv/ame_gqa_h{12,16,20}.yaml` and `ame_gqa_h{16,20}_4gpu.yaml`, each
+  its `configs/standard/` twin but for the option, `dff` and the run's names. The `ame_gqka_*`
+  ones are the same five with the switch moved.
 - **Checked on CPU only:** the layer and its sharded banks (`tests/test_ame_gqa.py`,
   `tests/test_memory_parallel.py`), and the export and a killed-and-continued run on 4
-  processes (`tests/test_trainer_export.py`, `tests/test_continuation_e2e.py`). The GPU
-  test is written and has not run; step time and memory are not measured.
+  processes (`tests/test_trainer_export.py`, `tests/test_continuation_e2e.py`; `gqka`'s were
+  run once and are not in the suite). The GPU test is written and has not run; step time and
+  memory are not measured.
 
 ## Positional encoding, and what a dense comparison must control
 
@@ -772,7 +802,8 @@ common:
     qk_norm: null         # every layer of every type; null keeps each type's default
     shift: null           #   (ame on, mha/mqa/gqa off). Since 2026-11-22
     ame:                  # options, applied wherever ame is built (base or mix)
-      gqa: false          # true: kv_heads key/value heads, as dense (branch ame_kv)
+      gqa: false          # true: kv_heads key and value heads, as dense (branch ame_kv)
+      gqka: false         # true: kv_heads value heads, a key slice per query head (ame_kv)
       shift: true         # KV shifting on
       pin_alpha: false    # pin the key-side mix to (1,0)   -- ablation arms
       pin_beta: false     # pin the value-side mix to (1,0)
@@ -809,7 +840,7 @@ commits to; each is one config key away from being revisited.
 | AME everywhere or alternating | **everywhere by default**; `mix` interleaves | the hybrid is a fallback, not the plan |
 | bank tied to the input embedding | **no** | an untested lever (`ame.md` §8.9), not a default |
 | Option A's gate | **not implemented** | B is the method; A is a later ablation (E1.3) |
-| `kv_heads` | **ignored by default**; AME is MHA-shaped | `mha` sets the precedent. Every head has its own bank slice and value head. `gqa: true` uses it as dense does ([above](#grouped-keys-and-values-half-of-denses-kv-cache)). |
+| `kv_heads` | **ignored by default**; AME is MHA-shaped | `mha` sets the precedent. Every head has its own bank slice and value head. `gqa: true` uses it as dense does, `gqka: true` for the values alone ([above](#grouped-heads-half-of-denses-kv-cache)). |
 | `cu_seqlens` for the roll | **not needed here** — see below | |
 | weight decay on the scales | **off** for `tau`, `alpha`, `beta`, `slopes`, sinks | see the review, F2 |
 | weight decay on the **banks** | **off**, decided 2026-11-03 | With QK-norm a row's length never reaches the score, so decay changes no output — it only shrinks `‖row‖`, inflating the effective LR on direction and breaking Stage 1's "rare-type rows stay at init" check. Costs matched regularization against the dense baseline's `W_Q`/`W_K`; say so when reporting (`ame_fix_plan.md` 2.6). |
