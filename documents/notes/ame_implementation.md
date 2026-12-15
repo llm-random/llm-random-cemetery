@@ -9,7 +9,9 @@ followed, from 2026-11-27 to 11-30 ([ame_attention_gate.md](ame_attention_gate.m
 winner, `Aelem_sig`, joined the standard AME model (Maciej, 2026-12-01): recipe v5, on
 `ame_main` since 2026-12-07 (PR #207). Two variants with half of dense's KV cache, `gqa` and
 `gqka`, are on branch `ame_kv`; their first runs are queued
-([below](#grouped-heads-half-of-denses-kv-cache)).
+([below](#grouped-heads-half-of-denses-kv-cache)). So are the runs that measure what the size
+of the memory banks is worth, `bank_dhead` on branch `ame_bank_width`
+([below](#bank-width-query-and-key-vectors-of-another-length)).
 Only the synthetic Stage 0 test of the mechanism has never run
 ([open item 1](#open-items-in-the-order-they-matter)).
 The throughput record is [ame_optimization_report.md](ame_optimization_report.md).
@@ -427,6 +429,75 @@ seed, data order and steps); within ±0.022 is a tie:
   secrets unset, the clones checked, the W&B key over stdin. LEM lost GitHub halfway, so two
   clones were made on the laptop and copied over. At 20:50 all four waited on the partition's
   GPU cap (`QOSGrpGRES`, 128 of 128).
+
+## Bank width: query and key vectors of another length
+
+**An option on branch `ame_bank_width` (cut from `ame_kv`), not merged; its
+[first runs](#first-runs-half-and-twice-the-width) were submitted on 2026-12-15** (Maciej).
+`attention.ame.bank_dhead` is the length of a query and a key vector; unset, it is `dhead`, 64.
+The values keep their 64 channels. The question: how much does the size of the memory banks
+move the loss, when a decoder that reads precomputed score tables pays nothing for it? It is
+open question 9 in `research/ame/ame.md` §8, unmeasured until now.
+
+| h12 / h16 | width 32 | 64, AME v5 | 128 |
+|---|---|---|---|
+| bank parameters | 0.46 / 0.82B | 0.93 / 1.65B | 1.85 / 3.30B |
+| highest rank of a head's score table | 32 | 64 | 128 |
+| score tables, value cache, decode from the tables | same | | same |
+| active parameters vs v5 | −0.008 / −0.007% | | +0.015 / +0.014% |
+| training FLOPs per token vs v5 | −5.2 / −4.5% | | +10.3 / +9.1% |
+| banks with gradient and optimizer state | 7.8 / 13.8 GiB | 15.5 / 27.6 GiB | 31.1 / 55.3 GiB |
+| `tau` starts at | 5.66 | 8 | 11.31 |
+
+- **What is free.** A score table holds one number per pair of token ids, however long the two
+  vectors behind it are. Where scores are computed instead, the width is paid for in
+  proportion: in training, in a prefill that multiplies Q by Kᵀ, and at decode where score rows
+  come from the banks.
+- **`tau` starts at √width,** so the scores start with the same spread at every width. It is
+  learned, but in the two v5 runs it stayed near its start (per-layer means 7.9–8.2 at h12,
+  7.8–8.4 at h16), so the start matters. `tau/mean` in W&B shows whether it moves here.
+- **The ALiBi slopes are the standard model's at every width.** A wider model then contains the
+  narrower one exactly: zeros in the added channels, the same `tau`, the same scores. The
+  horizons `tau/m` start 1.41× longer at 128 and 1.41× shorter at 32.
+- **`dff` does not change.** A token reads one row of each bank, so the active parameters move
+  by 0.015% at most.
+- **It combines** with `gqa`, `gqka`, the sink, the gates and the sharded banks. The sink's key
+  has the banks' width. A checkpoint of one width does not load into another.
+- **Unset is the standard model** bit for bit: weights, output, gradients and readouts are the
+  old layer's in 11 option sets on both backends. One bug went with it: the diagnostics added
+  the sink with the keys passed in place of the values, which only worked while both had the
+  same length.
+- **CPU tests:** `tests/test_ame_bank_width.py` (105), and cases in `test_init_rng.py`,
+  `test_export.py` and `test_memory_parallel.py`. Nine deliberate mistakes in the layer were
+  each caught.
+- **On an A100** (entropy job 53898): the 48 GPU tests of the AME and QK-norm files pass. The
+  full-size h12 model at width 128 trains on one GPU at micro-batch 16, peaks at 63.9 GiB, and
+  writes its checkpoint (24.5 GB) and its export (8.2 GB).
+
+### First runs: half and twice the width
+
+Asked by Maciej on 2026-12-15, with the standard head layout. The runs at width 64 exist:
+`f61hxi18` at h12 (`final_ce` 3.1211) and `apwaw6a9` at h16 (2.8516), both on entropy. The LR
+is the standard model's, 2⁻⁸ with the banks at 2⁻⁶, not re-tuned for the width.
+
+| Config, `configs/ame_bank_width/` | Width | GPUs | Steps (tokens) | Micro-batch per GPU | Limit | Job | W&B | State | `final_ce` |
+|---|---:|---|---|---:|---|---|---|---|---:|
+| `ame_qk128_h12` | 128 | 1 | 3815 (4B) | 16 | 7 h | 6610856 | | queued | |
+| `ame_qk32_h12` | 32 | 1 | 3815 (4B) | 32 | 7 h | 6610857 | | queued | |
+| `ame_qk128_h16_4gpu` | 128 | 4 | 7630 (8B) | 16 | 8 h | 6610858 | | queued | |
+| `ame_qk32_h16_4gpu` | 32 | 4 | 7630 (8B) | 16 | 8 h | 6610859 | | queued | |
+
+- **Judged** as the [runs above](#first-runs-h12-and-h16-on-lem): by `final_ce` and by the train
+  loss paired over the last 500 steps; within ±0.022 is a tie.
+- **What differs from the runs at width 64,** config against logged config: `bank_dhead`, the
+  checkpoint and continuation settings, the token-update counts and the data path. The wide h12
+  run also splits its 512 sequences into micro-batches of 16 in place of 32, for memory.
+- **Code:** `6295f17a`. The cemetery branches are that commit plus the generated files:
+  `bw_ame_qk128_h12_lr8_v5_2026-12-15_22-42-33`, `bw_ame_qk32_h12_lr8_v5_2026-12-15_22-43-28`,
+  `bw_ame_qk128_h16_lr8_v5_4gpu_2026-12-15_22-44-08` and
+  `bw_ame_qk32_h16_lr8_v5_4gpu_2026-12-15_22-44-39`.
+- **Submitted 2026-12-15 22:47** to LEM, in the way of the four runs above, behind which they
+  wait for the partition's GPU cap.
 
 ## Positional encoding, and what a dense comparison must control
 
@@ -846,6 +917,8 @@ common:
     ame:                  # options, applied wherever ame is built (base or mix)
       gqa: false          # true: kv_heads key and value heads, as dense (branch ame_kv)
       gqka: false         # true: kv_heads value heads, a key slice per query head (ame_kv)
+      bank_dhead: null    # length of a query and a key vector; null: dhead, 64
+                          #   (branch ame_bank_width)
       shift: true         # KV shifting on
       pin_alpha: false    # pin the key-side mix to (1,0)   -- ablation arms
       pin_beta: false     # pin the value-side mix to (1,0)
@@ -1189,7 +1262,9 @@ likely way to waste a month, and nothing in Stages 0–1 needs it. Also absent: 
    `trainer.profile_timers=true` separates the last two; the first needs either more
    memory headroom or an explicit decision to compare at equal micro-batch.
 4. **Bank-size levers**, before any run above H4 (see the table above).
-5. **`d_bank < d_head`** is accepted as a constructor argument (`dhead=`) but untested.
+5. **`d_bank ≠ d_head`** is an option since 2026-12-15, `bank_dhead`
+   ([above](#bank-width-query-and-key-vectors-of-another-length)). Its four runs, at half and
+   at twice the width, are queued.
 
 ## The h20 dense baseline next to AME: architecture and active parameters
 
