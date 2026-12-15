@@ -17,7 +17,15 @@ import torch.nn.functional as F
 
 from src.core.memory_parallel import MemoryParallelController
 from src.core.model import parameter_groups
-from test_memory_parallel import GA, LR, VOCAB, build_model, micro_batches
+from test_memory_parallel import (
+    DMODEL,
+    GA,
+    GROUPED,
+    LR,
+    VOCAB,
+    build_model,
+    micro_batches,
+)
 
 SAVED_STEPS = 3
 
@@ -72,7 +80,8 @@ def bank_state(banks):
     )
 
 
-def worker(rank, world_size, port, phase, mp_size, folder):
+def worker(rank, world_size, port, phase, mp_size, folder, options=None):
+    """`options`: build_model's, e.g. GROUPED."""
     out = os.path.join(folder, f"{phase}_mp{mp_size}_w{world_size}.pt")
     try:
         os.environ.update(
@@ -84,7 +93,7 @@ def worker(rank, world_size, port, phase, mp_size, folder):
         )
         if world_size > 1:
             dist.init_process_group("gloo", rank=rank, world_size=world_size)
-        model = build_model()
+        model = build_model(**(options or {}))
         banks = MemoryParallelController(model, mp_size, compute_dtype=torch.float64)
         optimizer = make_optimizers(model, banks)
         batches = micro_batches(rank, n=GA * (SAVED_STEPS + 1))
@@ -125,15 +134,15 @@ def worker(rank, world_size, port, phase, mp_size, folder):
             dist.destroy_process_group()
 
 
-def run(phase, mp_size, folder, world_size=4):
+def run(phase, mp_size, folder, world_size=4, options=None):
     from conftest import spawn_on_free_port
 
     if world_size == 1:
-        worker(0, 1, 0, phase, mp_size, folder)
+        worker(0, 1, 0, phase, mp_size, folder, options)
     else:
         spawn_on_free_port(
             worker,
-            lambda port: (world_size, port, phase, mp_size, folder),
+            lambda port: (world_size, port, phase, mp_size, folder, options),
             world_size,
         )
     result = torch.load(
@@ -183,6 +192,23 @@ def test_a_single_process_reads_the_four_rank_banks(saved):
     loaded = run("load", 1, folder, world_size=1)
     for ref, got in zip(reference["saved"], loaded["loaded"]):
         assert all(torch.equal(a, b) for a, b in zip(ref, got))
+
+
+def test_grouped_banks_reload_at_another_layout(tmp_path):
+    """Grouped keys and values (common.attention.ame.gqa): a K bank is half as wide as
+    a Q bank, so each bank's columns are cut by its own width."""
+    folder = str(tmp_path)
+    reference = run("save", 4, folder, options=GROUPED)
+    widths = [master.shape[1] for master in reference["saved"][0]]
+    assert widths == [DMODEL, DMODEL // 2] * (len(widths) // 2)
+
+    resharded = run("load", 2, folder, options=GROUPED)
+    single = run("load", 1, folder, world_size=1, options=GROUPED)
+    for loaded in (resharded, single):
+        for ref, got in zip(reference["saved"], loaded["loaded"]):
+            assert all(torch.equal(a, b) for a, b in zip(ref, got))
+    for a, b in zip(reference["next"], resharded["next"]):
+        assert torch.allclose(a, b, rtol=0, atol=1e-12)
 
 
 def test_v1_sidecars_still_load_at_their_own_layout(tmp_path):

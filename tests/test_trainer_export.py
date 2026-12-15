@@ -27,7 +27,15 @@ needs_data = pytest.mark.skipif(not HAS_DATA, reason="local dummy dataset not pr
 AME = ["common.attention.type=ame", "trainer.count_token_updates=true"]
 # AME recipe v5's read gate (src/core/attention_gates.py), as configs/standard has it.
 V5_GATE = "++common.attention.ame={read_gate: elementwise, gate_activation: sigmoid}"
-GATES = pytest.mark.parametrize("gates", [[], [V5_GATE]], ids=["ungated", "v5_gate"])
+# Recipe v5 with grouped keys and values, as configs/ame_kv has it: the K banks are
+# half as wide as the Q banks.
+V5_GQA = (
+    "++common.attention.ame={gqa: true, read_gate: elementwise, "
+    "gate_activation: sigmoid}"
+)
+GATES = pytest.mark.parametrize(
+    "gates", [[], [V5_GATE], [V5_GQA]], ids=["ungated", "v5_gate", "v5_gqa"]
+)
 EXPORT_FILES = {"model.safetensors", "config.yaml", "meta.json", "token_counts.pt"}
 
 
@@ -41,6 +49,20 @@ def tensors(folder):
     from safetensors.torch import load_file
 
     return load_file(os.path.join(folder, ex.MODEL_FILE))
+
+
+def assert_bank_widths(folder, grouped):
+    """Every K bank is as wide as its layer's Q bank, or half of it when grouped."""
+    widths = {
+        key: tensor.shape[1]
+        for key, tensor in tensors(folder).items()
+        if key.endswith("_bank.weight")
+    }
+    assert len(widths) == 2 * 4
+    for key, width in widths.items():
+        if key.endswith("k_bank.weight"):
+            q_width = widths[key.replace("k_bank", "q_bank")]
+            assert width == (q_width // 2 if grouped else q_width), key
 
 
 def assert_bitwise(a, b):
@@ -122,6 +144,7 @@ def test_a_run_writes_one_export_equal_to_its_final_checkpoint_s(tmp_path, gates
     assert torch.equal(logits(folder), logits(converted))
     # One read gate per layer of the 4-layer stack, when on.
     assert len([k for k in tensors(folder) if "read_gate_proj" in k]) == 4 * len(gates)
+    assert_bank_widths(folder, grouped=gates == [V5_GQA])
 
 
 @pytest.mark.slow
@@ -162,6 +185,7 @@ def test_four_ranks_fsdp2_and_sliced_banks_export_what_the_converter_does(
     assert_bitwise(folder, converted)
     assert_counts_equal(folder, final)
     assert len([k for k in tensors(folder) if "read_gate_proj" in k]) == 4 * len(gates)
+    assert_bank_widths(folder, grouped=gates == [V5_GQA])
 
 
 @pytest.mark.slow

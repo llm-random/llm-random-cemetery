@@ -21,6 +21,12 @@ trainer:
         - ${model.head._target_}
       reshard_after_forward: false # O33, ame_optimization_report.md §1.10
   autocast_bf16: false # bf16 comes from FSDP2's mixed precision
+  checkpoint:
+    save:
+      # v5's interval, kept: about 1 h of training. The v4 baseline ran 3.2 s/step
+      # (15259 steps in 13.71 h) and the gate adds ~2%; this model has v5's training
+      # FLOPs per token to 0.15%.
+      interval: 1150
 
 infrastructure:
   slurm:
