@@ -169,6 +169,7 @@ venv2
 .vscode
 .neptune
 wandb
+!tests/fake_wandb/wandb/
 
 # test folder from submitit
 log_test 
