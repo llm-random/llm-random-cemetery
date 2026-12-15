@@ -8,7 +8,7 @@ models); their results and decisions are
 followed, from 2026-11-27 to 11-30 ([ame_attention_gate.md](ame_attention_gate.md)): their
 winner, `Aelem_sig`, joined the standard AME model (Maciej, 2026-12-01): recipe v5, on
 `ame_main` since 2026-12-07 (PR #207). Two variants with half of dense's KV cache, `gqa` and
-`gqka`, are on branch `ame_kv` and have not run yet
+`gqka`, are on branch `ame_kv`; their first runs are queued
 ([below](#grouped-heads-half-of-denses-kv-cache)).
 Only the synthetic Stage 0 test of the mechanism has never run
 ([open item 1](#open-items-in-the-order-they-matter)).
@@ -322,7 +322,8 @@ says it hurts, so it is not planned.
 
 ## Grouped heads: half of dense's KV cache
 
-**Two variants on branch `ame_kv`, not merged and not run yet** (Maciej, 2026-12-15). AME
+**Two variants on branch `ame_kv`, not merged; their
+[first runs](#first-runs-h12-and-h16-on-lem) were submitted on 2026-12-15** (Maciej). AME
 caches no keys, but the standard model has twice dense's value heads, so it caches as many
 bytes per token as our GQA dense model. Both variants give the values the config's
 `kv_heads` = H/2, by the dense rule: query heads 2g and 2g+1 read value head g. The cache is
@@ -383,8 +384,47 @@ then half of dense's. They differ in the keys:
 - **Checked on CPU only:** the layer and its sharded banks (`tests/test_ame_gqa.py`,
   `tests/test_memory_parallel.py`), and the export and a killed-and-continued run on 4
   processes (`tests/test_trainer_export.py`, `tests/test_continuation_e2e.py`; `gqka`'s were
-  run once and are not in the suite). The GPU test is written and has not run; step time and
-  memory are not measured.
+  run once and are not in the suite).
+- **GPU tests:** 42 passed on an A100 (entropy job 53872), all the AME ones but the one that
+  needs two GPUs. Run the files in the suite's order. With `tests/test_ame_gqa.py` first,
+  torch reaches its limit of 8 recompiles of `flex_attention` in one process, and
+  `test_the_default_path_does_not_materialize_the_score_matrix` then measures the uncompiled
+  fallback (job 53863).
+
+### First runs: h12 and h16 on LEM
+
+Asked by Maciej on 2026-12-15: each variant at h12 on 1 GPU and at h16 on 4 GPUs, to compare
+with the standard AME model and with dense. The LR is the standard model's best at both sizes,
+2⁻⁸ with the banks at 2⁻⁶; it is not re-tuned for the variants.
+
+| Config, `configs/ame_kv/` | GPUs | Steps (tokens) | Limit | Job | W&B | State | `final_ce` |
+|---|---|---|---|---|---|---|---:|
+| `ame_gqa_h12` | 1 | 3815 (4B) | 7 h | 6609552 | | queued | |
+| `ame_gqka_h12` | 1 | 3815 (4B) | 7 h | 6609553 | | queued | |
+| `ame_gqa_h16_4gpu` | 4 | 7630 (8B) | 8 h | 6609554 | | queued | |
+| `ame_gqka_h16_4gpu` | 4 | 7630 (8B) | 8 h | 6609555 | | queued | |
+
+**Compared with,** by `final_ce` and by the train loss paired over the last 500 steps (the same
+seed, data order and steps); within ±0.022 is a tie:
+
+| Size | AME v5's model | dense at the standard LR | dense at its best LR |
+|---|---|---|---|
+| h12, 1 GPU | `f61hxi18`, 3.1211, entropy | `m8iemgcw`, 2⁻⁸, 3.0664, LEM | `pc13v40d`, 2⁻⁷, 3.0430, LEM |
+| h16, 4 GPUs | `apwaw6a9`, 2.8516, entropy | `euohd18e`, 2⁻⁹, 2.8428, LEM | `ykvdysy0`, 2⁻⁷, 2.7959, entropy |
+
+- **Where:** LEM. Entropy's H100s were held by jobs ours cannot preempt, with 4-GPU jobs queued
+  ahead. The cluster moves the result little: AME v4 ended at 3.1445 on LEM and 3.1465 on
+  entropy at h12, 2.8848 and 2.8857 at h16.
+- **What differs from the AME runs above,** config against logged config: the switch, `dff`,
+  the checkpoint and continuation settings, the token-update counts and the data path.
+- **Code:** `363ca7d9`. The cemetery branches are that commit plus the generated files:
+  `kv_ame_gqa_h12_lr8_v5_2026-12-15_20-31-11`, `kv_ame_gqka_h12_lr8_v5_2026-12-15_20-32-10`,
+  `kv_ame_gqa_h16_lr8_v5_4gpu_2026-12-15_20-31-34` and
+  `kv_ame_gqka_h16_lr8_v5_4gpu_2026-12-15_20-32-45`.
+- **Submitted 2026-12-15 20:50,** after LEM's Slurm came back up: the local half with the
+  secrets unset, the clones checked, the W&B key over stdin. LEM lost GitHub halfway, so two
+  clones were made on the laptop and copied over. At 20:50 all four waited on the partition's
+  GPU cap (`QOSGrpGRES`, 128 of 128).
 
 ## Positional encoding, and what a dense comparison must control
 
