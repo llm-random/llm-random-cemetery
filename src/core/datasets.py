@@ -20,6 +20,31 @@ def take_circular(iterable, start, stop):
     return itertools.islice(cycle, start, stop)
 
 
+def _lengths_of(tokenizer):
+    """The token count of each text, as `tokenize_function` would tokenize it.
+
+    For the exact data skip (AbstractDataset._fast_forward), which needs only
+    lengths: the Rust tokenizer encodes the batch on all cores and the counts are
+    read off its encodings, with no Python list of ids built. Measured on a LEM CPU
+    node (16 cores, FineWeb): encode_batch_fast in calls of 8,000 documents counts
+    6.6M tokens/s; encode_batch in calls of 1,000, as the ordinary path tokenizes,
+    3.3M. Long documents take one thread each, so small calls leave cores idle.
+    """
+
+    rust = tokenizer._tokenizer
+    # encode_batch_fast (tokenizers >= 0.20) skips the character offsets, which
+    # no length depends on.
+    encode = getattr(rust, "encode_batch_fast", rust.encode_batch)
+
+    def lengths(texts):
+        encodings = encode(
+            [text + tokenizer.eos_token for text in texts], add_special_tokens=True
+        )
+        return [len(encoding) for encoding in encodings]
+
+    return lengths
+
+
 def gpt2_tokenize_fn():
     tokenizer = GPT2TokenizerFast.from_pretrained("gpt2")
 
@@ -32,6 +57,7 @@ def gpt2_tokenize_fn():
         )
         return batch_encodings
 
+    tokenize_function.lengths = _lengths_of(tokenizer)
     return tokenize_function
 
 
@@ -52,6 +78,7 @@ def gpt_neox_tokenize_fn():
         )
         return batch_encodings
 
+    tokenize_function.lengths = _lengths_of(tokenizer)
     return tokenize_function
 
 
@@ -87,9 +114,102 @@ class AbstractDataset(IterableDataset):
         self.world_size_independent = world_size_independent
         self._cached_samples = None
 
-    def sample_packer(self):
+    # Documents tokenized together: HF IterableDataset.map(batched=True)'s default
+    # batch, which this replaces. Tokenization is per document, so the grouping
+    # changes nothing but speed.
+    TOKENIZE_BATCH = 1000
+    # Documents per tokenizer call in the skip, which keeps no ids: larger calls
+    # keep every core busy past the long documents, which one thread each takes.
+    LENGTHS_BATCH = 8000
+    # Set by the trainer when a run continues: how many global batches of this
+    # stream the run has already trained on (Trainer._batches_from_start_step).
+    skip_batches = 0
+    # Set by get_dataloader: the samples one batch takes from a worker.
+    items_per_batch = None
+
+    def raw_documents(self):
+        """The shuffled stream of raw documents, epoch after epoch."""
+        epoch = 0
+        while True:
+            self.raw_stream.set_epoch(epoch)
+            yield from self.raw_stream
+            epoch += 1
+
+    def get_infinite_sampler(self, documents=None):
+        """Tokenized documents, in stream order.
+
+        Tokenizing here rather than in an HF `map` keeps one iterator of raw
+        documents under both the packer and the fast skip, so a skip can hand the
+        packer the stream exactly where it stopped.
+        """
+        documents = self.raw_documents() if documents is None else documents
+        while True:
+            batch = list(itertools.islice(documents, self.TOKENIZE_BATCH))
+            if not batch:
+                return
+            encodings = self.tokenize_fn({"text": [doc["text"] for doc in batch]})
+            for ids in encodings["input_ids"]:
+                yield {"input_ids": ids}
+
+    def _fast_forward(self, documents, n_samples):
+        """Pass over the documents the next `n_samples` packer samples would use.
+
+        Exactly what `sample_packer` consumes -- the same documents, the same draws
+        from `self.rng` -- found from token lengths alone, which the Rust tokenizer
+        counts on all cores without building lists of ids. At a sample boundary the
+        packer's buffer is empty, so nothing else carries over. Returns the documents
+        from the first one the next sample takes.
+        """
+        lengths_of = getattr(self.tokenize_fn, "lengths", None) or (
+            lambda texts: [
+                len(ids) for ids in self.tokenize_fn({"text": texts})["input_ids"]
+            ]
+        )
+        produced = filled = 0
+        while True:
+            batch = list(itertools.islice(documents, self.LENGTHS_BATCH))
+            if not batch:
+                return iter(())
+            texts = [doc["text"] for doc in batch]
+            for index, length in enumerate(lengths_of(texts)):
+                if filled == 0:
+                    length -= self.rng.randint(0, length - 1)
+                filled += length
+                if filled >= self.sequence_length:
+                    produced += 1
+                    filled = 0
+                    if produced == n_samples:
+                        return itertools.chain(batch[index + 1 :], documents)
+
+    def _skipped_items(self):
+        """How many samples this worker's share of the skipped batches holds.
+
+        The DataLoader hands batch b to worker b % num_workers, so a worker's share
+        of the first `skip_batches` is every num_workers-th batch from its id.
+        """
+        if not self.skip_batches:
+            return 0
+        if self.items_per_batch is None:
+            raise ValueError(
+                "skip_batches needs items_per_batch (get_dataloader sets it)"
+            )
+        worker = torch.utils.data.get_worker_info()
+        worker_id, workers = (worker.id, worker.num_workers) if worker else (0, 1)
+        return len(range(worker_id, self.skip_batches, workers)) * self.items_per_batch
+
+    def sample_packer(self, documents=None, skip=0):
+        """Training samples packed from the documents; the first `skip` are passed
+        over -- by token lengths alone with the new sampling method, by packing
+        them with the old one."""
         buffer: List[int] = []
-        sampler = iter(self.get_infinite_sampler())
+        documents = self.raw_documents() if documents is None else documents
+        if skip and self.use_new_sampling_method:
+            documents = self._fast_forward(documents, skip)
+            skip = 0
+        sampler = iter(self.get_infinite_sampler(documents))
+        if skip:
+            yield from itertools.islice(self._old_packer(buffer, sampler), skip, None)
+            return
         if self.use_new_sampling_method:
 
             while True:
@@ -105,20 +225,22 @@ class AbstractDataset(IterableDataset):
                     yield buffer[: self.sequence_length]
                     buffer = []
         else:
-            document_lengths: List[int] = []
-            while True:
-                tokens = next(sampler)["input_ids"]
-                buffer.extend(tokens)
+            yield from self._old_packer(buffer, sampler)
 
-                document_lengths.append(len(tokens))
-                if (
-                    sum(document_lengths) - max(document_lengths)
-                ) > self.sequence_length:
-                    sample_start = self.rng.randint(0, len(buffer) - 1)
-                    sample_end = sample_start + self.sequence_length
-                    input_ids = list(take_circular(buffer, sample_start, sample_end))
-                    yield input_ids
-                    buffer, document_lengths = [], []
+    def _old_packer(self, buffer, sampler):
+        """use_new_sampling_method=False: a random window over several documents."""
+        document_lengths: List[int] = []
+        while True:
+            tokens = next(sampler)["input_ids"]
+            buffer.extend(tokens)
+
+            document_lengths.append(len(tokens))
+            if (sum(document_lengths) - max(document_lengths)) > self.sequence_length:
+                sample_start = self.rng.randint(0, len(buffer) - 1)
+                sample_end = sample_start + self.sequence_length
+                input_ids = list(take_circular(buffer, sample_start, sample_end))
+                yield input_ids
+                buffer, document_lengths = [], []
 
     def __iter__(self):
         """Restart the stream.
@@ -143,12 +265,21 @@ class AbstractDataset(IterableDataset):
         if self._cached_samples is not None:
             return (sample.tolist() for sample in self._cached_samples)
         self.rng.seed(self.seed)
-        stream = self.sample_packer()
+        # A continuing run (documents/notes/ame_inference_plan.md, R4): this worker
+        # passes over its share of the batches already trained on -- exactly, by
+        # token lengths -- and yields a placeholder per skipped sample, so the
+        # DataLoader's batches keep their order across workers and the trainer
+        # drops the skipped ones at no cost.
+        skipped = 0 if self.max_samples is not None else self._skipped_items()
+        stride = self.world_size if self.world_size_independent else 1
+        stream = self.sample_packer(skip=skipped * stride)
         if self.max_samples is not None:
             stream = itertools.islice(stream, self.max_samples)
         if self.world_size_independent:
             stream = itertools.islice(stream, self.rank, None, self.world_size)
         if self.max_samples is None:
+            if skipped:
+                stream = itertools.chain(itertools.repeat(None, skipped), stream)
             return stream
         # int32 is 4 bytes per token: 8192 x 1024 split over 4 ranks is 8 MiB per rank.
         samples = [np.asarray(sample, dtype=np.int32) for sample in stream]
@@ -296,6 +427,10 @@ class FineWebEduDataset(AbstractDataset):
             logger.debug(f"Loading dataset from path '{path}'")
             hf_dataset = load_from_disk(path)
             hf_dataset = self._holdout_split(hf_dataset)
+            # Only the text is read. Dropping the other columns keeps every row
+            # and its place, and spares the stream converting nine more per
+            # document: on LEM 0.15 ms a document with all ten, 0.04 with the text.
+            hf_dataset = hf_dataset.select_columns(["text"])
             hf_dataset = hf_dataset.to_iterable_dataset(
                 num_shards=min(self.NUM_SHARDS, len(hf_dataset))
             )
@@ -308,15 +443,8 @@ class FineWebEduDataset(AbstractDataset):
         if shuffle:
             hf_dataset = hf_dataset.shuffle(buffer_size=self.BUFFER_SIZE, seed=seed)
 
-        self.data_generator = hf_dataset.map(tokenize_fn, batched=True)
-
-    def get_infinite_sampler(self):
-        epoch = 0
-        while True:
-            self.data_generator.set_epoch(epoch)
-            for next_sample in self.data_generator:
-                yield next_sample
-            epoch += 1
+        # Tokenized by AbstractDataset.get_infinite_sampler, not an HF map.
+        self.raw_stream = hf_dataset
 
 
 class C4Dataset(AbstractDataset):
@@ -374,6 +502,8 @@ class C4Dataset(AbstractDataset):
             logger.debug(f"Loading dataset from path '{path}'")
             hf_dataset = load_from_disk(path)
             hf_dataset = hf_dataset.to_iterable_dataset(num_shards=self.NUM_SHARDS)
+        # Only the text is read (see FineWebEduDataset._load_dataset).
+        hf_dataset = hf_dataset.select_columns(["text"])
 
         if not self.world_size_independent:
             hf_dataset = split_dataset_by_node(
@@ -383,18 +513,14 @@ class C4Dataset(AbstractDataset):
         if shuffle:
             hf_dataset = hf_dataset.shuffle(buffer_size=self.BUFFER_SIZE, seed=seed)
 
-        self.data_generator = hf_dataset.map(tokenize_fn, batched=True)
-
-    def get_infinite_sampler(self):
-        epoch = 0
-        while True:
-            self.data_generator.set_epoch(epoch)
-            for next_sample in self.data_generator:
-                yield next_sample
-            epoch += 1
+        # Tokenized by AbstractDataset.get_infinite_sampler, not an HF map.
+        self.raw_stream = hf_dataset
 
 
 def collate_wrapper(examples):
+    if examples[0] is None:
+        # A batch a continuing run already trained on (AbstractDataset.__iter__).
+        return None
     return torch.from_numpy(np.array(examples))
 
 
@@ -424,6 +550,9 @@ def get_dataloader(
     batch_size_per_device = total_batch_size // world_size
     logger.debug(f"Batch size per device: {batch_size_per_device}")
     logger.debug(f"Total: {total_batch_size}")
+
+    if isinstance(dataset, AbstractDataset):
+        dataset.items_per_batch = batch_size_per_device
 
     dataloader = DataLoader(
         dataset,

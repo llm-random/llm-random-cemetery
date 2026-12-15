@@ -371,12 +371,19 @@ def submit_experiment(
 
     script = cfg.infrastructure.get("script", None)
     max_concurrent_jobs = cfg.infrastructure.get("max_concurrent_jobs", None)
+    # Any grid point that requeues itself after a clean stop needs exp.job's
+    # requeue wrapper (documents/notes/ame_inference_plan.md, R5).
+    requeue = any(
+        ((point.get("trainer") or {}).get("checkpoint") or {}).get("requeue", False)
+        for point, _ in configs_grid
+    )
     generate_sbatch_script(
         cfg.infrastructure.slurm,
         cfg.infrastructure.generated_configs_path,
         len(configs_grid),
         max_concurrent_jobs,
         script,
+        requeue=requeue,
     )
     if cfg.infrastructure.server == "local":
         config, _overrides = configs_grid[0]

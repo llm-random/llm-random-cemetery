@@ -60,6 +60,7 @@ useful settings are `mp == world_size`.
 
 import logging
 import os
+import re
 
 import torch
 import torch.distributed as dist
@@ -424,6 +425,22 @@ def _find_banks(model):
     return found
 
 
+def _bank_names(model):
+    """The state-dict key of each bank's weight, in `_find_banks` order.
+
+    `named_modules()` walks the same modules as `modules()`, in the same order,
+    so entry i names `_find_banks(model)[i]`: `<module path>.q_bank.weight`, the
+    key the bank has in the plain model's state dict (src/core/export.py).
+    """
+    names = []
+    for module_name, module in model.named_modules():
+        for name in ("q_bank", "k_bank"):
+            if isinstance(getattr(module, name, None), nn.Embedding):
+                prefix = f"{module_name}." if module_name else ""
+                names.append(f"{prefix}{name}.weight")
+    return names
+
+
 class MemoryParallelController:
     """Owns every Q/K bank: its sharding, its gradient, and its optimizer.
 
@@ -453,10 +470,14 @@ class MemoryParallelController:
         self.mp_group, self.dp_group = self._build_groups()
 
         self.banks = []
-        for module, name, embedding in _find_banks(model):
+        names = _bank_names(model)
+        for (module, name, embedding), fqn in zip(_find_banks(model), names):
             bank = ShardedBank(embedding.num_embeddings, embedding.embedding_dim, self)
             bank.to(embedding.weight.device)
             bank.load_from(embedding)
+            # The bank's key in the plain model: what a v2 sidecar and an export
+            # file it under, so its state is found by name at any layout.
+            bank.fqn = fqn
             setattr(module, name, bank)
             self.banks.append(bank)
         if not self.banks:
@@ -620,9 +641,18 @@ class MemoryParallelController:
         copied each step), so it is logged as its own series rather than assumed."""
         metric_logger.log("train/bank_lr", lr)
 
+    # v1: one file per rank, the masters as a positional list. Still read, at the
+    # layout that wrote it; no longer written.
     SIDECAR = "memory_parallel_rank{rank}.pt"
+    # v2 (documents/notes/ame_inference_plan.md, T2): one file per column slice,
+    # written by the first replica of that slice, every bank's state under its
+    # name with its column offset -- readable at any world size and
+    # mem_parallel_size.
+    SIDECAR_V2 = "memory_parallel_slice{slice}of{mp}.pt"
+    SIDECAR_V2_PATTERN = re.compile(r"memory_parallel_slice(\d+)of(\d+)\.pt")
 
     def state_dict(self):
+        """The v1 layout: what checkpoints written before T2 hold."""
         return {
             "masters": [bank.master for bank in self.banks],
             "optimizer": self.optimizer.state_dict() if self.optimizer else None,
@@ -631,22 +661,67 @@ class MemoryParallelController:
             "world_size": self.world_size,
         }
 
+    def state_dict_v2(self):
+        """This rank's column slice of every bank, by name, with its AdamW state."""
+        optimizer = self.optimizer.state_dict() if self.optimizer else None
+        banks = {}
+        for index, bank in enumerate(self.banks):
+            entry = {
+                "width": bank.width,
+                "column_offset": bank.column_offset,
+                "slice_width": bank.slice_width,
+                "master": bank.master,
+            }
+            state = (optimizer or {}).get("state", {}).get(index)
+            if state:
+                entry.update(
+                    exp_avg=state["exp_avg"],
+                    exp_avg_sq=state["exp_avg_sq"],
+                    step=state["step"],
+                )
+            banks[bank.fqn] = entry
+        return {
+            "format_version": 2,
+            "mp_size": self.mp_size,
+            "world_size": self.world_size,
+            "slice": self.mp_rank,
+            "param_groups": optimizer["param_groups"] if optimizer else None,
+            "banks": banks,
+        }
+
     def save(self, folder):
-        """One file per rank beside the model checkpoint.
+        """One file per column slice beside the model checkpoint (v2).
 
         Rank-local rather than gathered, for the reason pkmf reached the same
         way round (O30): gathering 2.576B parameters to rank 0 is minutes of
-        wall time and a 10 GB write, and the only thing it buys is a layout that
-        this loader would have to re-split anyway.
+        wall time and a 10 GB write. Only the first replica of each slice
+        writes -- the ranks of the first memory-parallel group, since the
+        groups are contiguous -- because the dp replicas hold identical state.
         """
         os.makedirs(folder, exist_ok=True)
-        path = os.path.join(folder, self.SIDECAR.format(rank=self.rank))
-        torch.save(self.state_dict(), path)
-        logger.info(f"[memory-parallel] wrote bank state to {path}")
+        if self.rank // self.mp_size != 0:
+            return
+        path = os.path.join(
+            folder, self.SIDECAR_V2.format(slice=self.mp_rank, mp=self.mp_size)
+        )
+        torch.save(self.state_dict_v2(), path)
+        logger.info(f"[memory-parallel] wrote bank slice to {path}")
 
     def load(self, folder, with_optimizer=True):
         """The banks' masters and compute copy, and -- unless `with_optimizer`
-        is False, as for a weights-only load -- their optimizer state."""
+        is False, as for a weights-only load -- their optimizer state.
+
+        v2 sidecars are read at any layout; v1 ones only at the layout that wrote
+        them."""
+        v2 = sorted(
+            name
+            for name in os.listdir(folder)
+            if self.SIDECAR_V2_PATTERN.fullmatch(name)
+        )
+        if v2:
+            self._load_v2(folder, v2, with_optimizer)
+            logger.info(f"[memory-parallel] loaded bank state from {folder} (v2)")
+            return
         path = os.path.join(folder, self.SIDECAR.format(rank=self.rank))
         if not os.path.exists(path):
             raise FileNotFoundError(
@@ -685,6 +760,75 @@ class MemoryParallelController:
             and self.optimizer is not None
         ):
             self.optimizer.load_state_dict(state["optimizer"])
+
+    @torch.no_grad()
+    def _load_v2(self, folder, files, with_optimizer=True):
+        """Each bank's columns for this rank, cut out of whichever saved slices
+        cover them -- so the saved mem_parallel_size and world size do not matter.
+
+        Read memory-mapped: a rank touches only the slices its columns come from.
+        """
+        slices = {}
+        for name in files:
+            state = torch.load(
+                os.path.join(folder, name),
+                map_location="cpu",
+                mmap=True,
+                weights_only=False,
+            )
+            if state.get("format_version") != 2:
+                raise ValueError(f"{name}: not a v2 bank sidecar")
+            slices[state["slice"]] = state
+        saved_mp = {state["mp_size"] for state in slices.values()}
+        if len(saved_mp) != 1 or sorted(slices) != list(range(saved_mp.pop())):
+            raise ValueError(
+                f"{folder}: the v2 sidecars do not form one complete set of slices "
+                f"({sorted(files)})"
+            )
+        ordered = [slices[index] for index in sorted(slices)]
+
+        def columns(entries, key, low, high):
+            parts = []
+            for entry in entries:
+                start = entry["column_offset"]
+                end = start + entry["slice_width"]
+                a, b = max(low, start), min(high, end)
+                if a < b:
+                    if entry.get(key) is None:
+                        return None
+                    parts.append(entry[key][:, a - start : b - start])
+            return torch.cat(parts, dim=1)
+
+        optimizer_state = {}
+        for index, bank in enumerate(self.banks):
+            entries = [state["banks"].get(bank.fqn) for state in ordered]
+            if any(entry is None for entry in entries):
+                raise ValueError(f"{folder}: no saved state for bank {bank.fqn}")
+            if {entry["width"] for entry in entries} != {bank.width}:
+                raise ValueError(
+                    f"{bank.fqn}: saved width {entries[0]['width']}, the model's "
+                    f"{bank.width}"
+                )
+            low, high = bank.column_offset, bank.column_offset + bank.slice_width
+            bank.materialize(bank.weight.device)
+            master = columns(entries, "master", low, high)
+            bank.master.copy_(master.to(bank.master.device))
+            bank.weight.copy_(bank.master.to(bank.weight.dtype))
+            if with_optimizer:
+                exp_avg = columns(entries, "exp_avg", low, high)
+                if exp_avg is not None:
+                    optimizer_state[index] = {
+                        "step": entries[0]["step"].clone(),
+                        "exp_avg": exp_avg.to(bank.master.device),
+                        "exp_avg_sq": columns(entries, "exp_avg_sq", low, high).to(
+                            bank.master.device
+                        ),
+                    }
+        groups = ordered[0]["param_groups"]
+        if with_optimizer and self.optimizer is not None and groups is not None:
+            self.optimizer.load_state_dict(
+                {"state": optimizer_state, "param_groups": groups}
+            )
 
 
 def get_controller(model):

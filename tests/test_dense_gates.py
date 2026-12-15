@@ -817,6 +817,25 @@ def _differences(a, b, path=""):
     return [] if a == b else [path]
 
 
+# What P0 of documents/notes/ame_inference_plan.md added to configs/standard: the
+# export, periodic checkpoints and continuation after a failure, and the per-token
+# update counts. They decide when and where a run saves and what it keeps beside its
+# checkpoint, never what it trains, and this study's configs predate them.
+CONTINUATION_KEYS = (
+    "trainer.count_token_updates",
+    "trainer.checkpoint.resume",
+    "trainer.checkpoint.requeue",
+    "trainer.checkpoint.save.interval",
+    "trainer.checkpoint.save.keep_last",
+    "trainer.checkpoint.save.export_path",
+)
+
+
+def _training_differences(a, b):
+    """`_differences` as a set, without the P0 keys above."""
+    return set(_differences(a, b)) - set(CONTINUATION_KEYS)
+
+
 @pytest.mark.parametrize("gated, standard", GATED_CONFIGS.items())
 def test_a_gated_dense_config_is_its_standard_config_but_for_the_gate_and_dff(
     gated, standard
@@ -825,7 +844,7 @@ def test_a_gated_dense_config_is_its_standard_config_but_for_the_gate_and_dff(
     the standard's. Only the FF width, the gate and the run's names differ."""
     a = OmegaConf.to_container(_compose("ame_gate", gated), resolve=False)
     b = OmegaConf.to_container(_compose("standard", standard), resolve=False)
-    assert set(_differences(a, b)) == {
+    assert _training_differences(a, b) == {
         "common.dff",
         "common.attention.gqa",
         "infrastructure.slurm.job-name",
@@ -979,7 +998,7 @@ def test_the_gated_ame_h12_config_on_lem_is_the_standard_v5_one_but_for_its_name
     (2026-12-07) made that model the standard one, so only the names differ."""
     a = OmegaConf.to_container(_compose("ame_gate", "ame_h12_Aelem_sig"), resolve=False)
     b = OmegaConf.to_container(_compose("standard", "ame_h12"), resolve=False)
-    assert set(_differences(a, b)) == {
+    assert _training_differences(a, b) == {
         "infrastructure.slurm.job-name",
         "infrastructure.metric_logger.name",
         "infrastructure.metric_logger.tags",
@@ -1105,14 +1124,12 @@ def test_an_ungated_lr_config_is_the_standard_dense_one_but_for_the_lr(variant, 
     cfg, base_cfg = _compose("ame_gate", variant), _compose("standard", base)
     a = OmegaConf.to_container(cfg, resolve=False)
     b = OmegaConf.to_container(base_cfg, resolve=False)
-    # The same model, data and training but for the LR and where the final checkpoint goes.
+    # The same model, data and training but for the LR and where the final checkpoint
+    # goes; the standard configs' P0 keys (CONTINUATION_KEYS) aside.
     assert a["common"] == b["common"]
     assert a["model"] == b["model"]
-    assert {**a["trainer"], "learning_rate": None, "checkpoint": None} == {
-        **b["trainer"],
-        "learning_rate": None,
-        "checkpoint": None,
-    }
+    but = {"learning_rate": None, "checkpoint": None, "count_token_updates": None}
+    assert {**a["trainer"], **but} == {**b["trainer"], **but}
     assert (b["trainer"]["learning_rate"], a["trainer"]["learning_rate"]) == (base_n, n)
     logger, base_logger = (c["infrastructure"]["metric_logger"] for c in (a, b))
     assert logger["tags"][: len(base_logger["tags"])] == base_logger["tags"]
@@ -1120,7 +1137,7 @@ def test_an_ungated_lr_config_is_the_standard_dense_one_but_for_the_lr(variant, 
     named = base_logger["name"].replace(f"_lr{base_n}_", f"_lr{n}_")
     if "_h12_" in variant:
         # On LEM as the standard run, with a 10 h limit for its Lustre stalls (12-03).
-        assert set(_differences(a, b)) == {
+        assert _training_differences(a, b) == {
             "trainer.learning_rate",
             "infrastructure.slurm.job-name",
             "infrastructure.slurm.time",

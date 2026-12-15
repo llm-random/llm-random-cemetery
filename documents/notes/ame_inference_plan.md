@@ -1,6 +1,6 @@
 # AME inference analysis: plan
 
-**Status (2026-11-28): P0 is built, on branch `ame_export` (worktree `~/code/nano-ame-export`), code at `29cb3060`, not merged and not pushed.** It holds:
+**Status (2026-12-15): P0 is built and merged into `ame_main` (`7a1f1547`, on Maciej's OK), not pushed.** It was built on branch `ame_export`, and covers the attention gates and AME recipe v5. It holds:
 - the export format, its loader and the converter;
 - the holdout replay;
 - format 2, the resume checkpoints (DCP for every save, v2 bank sidecars, the manifest);
@@ -8,7 +8,7 @@
 - the W&B continuation (`keep`) and the fast exact data skip;
 - the trainer's final export, and the standard configs that use all of it.
 
-All 18 steps are done. The CPU gate, the slow tests and black are green, and the validation tables A, B and C are filled; see [Records](#records). The merge into `ame_main` waits for Maciej's OK. Decisions settled 2026-11-27 (Maciej): the second format, W&B `keep` and the fast exact skip. P0 covers the two checkpoint formats,
+All 18 steps are done, and after them the update for the gates and recipe v5. The CPU gate, the slow tests and black are green (three hash pins depend on the CPU type), and the validation tables A, B and C are filled; see [Records](#records). Decisions settled 2026-11-27 (Maciej): the second format, W&B `keep` and the fast exact skip. P0 covers the two checkpoint formats,
 the converter, continuation after a failure, and the training-side changes, and has a step-by-step
 [implementation plan](#implementation-plan-p0). The evaluation phases P1–P3 are
 [scoped](#later-the-evaluation-phases); each gets its own detailed plan next.
@@ -39,7 +39,7 @@ the converter, continuation after a failure, and the training-side changes, and 
 | Checkpoint storage | DCP on 1 GPU too, replacing `torch.save`. The final checkpoint and the resume checkpoints use one save path |
 | Where exports live | In the run's experiment dir (its cemetery clone): `<exp dir>/export/<job id>/<task id>/step_<s>/` |
 | Other training-side changes | Config and meta beside every checkpoint; named bank sidecars; `count_token_updates` on in `configs/standard` |
-| Where it is built | Branch `ame_export`, in the worktree `~/code/nano-ame-export`, cut from `ame_main`. Merged into `ame_main` on Maciej's OK |
+| Where it is built | Branch `ame_export`, in the worktree `~/code/nano-ame-export`, cut from `ame_main`. Merged into `ame_main` on Maciej's OK (2026-12-15) |
 | Data position on a continuation (after step 15's measurement) | The exact skip, made fast: the skipped samples are found from token lengths alone, not packed. No seekable stream position ([data position](#data-position)) |
 
 ## What exists (2026-11-27)
@@ -311,7 +311,7 @@ This is the inventory that "everything else works" is checked against. Each row 
 **Rules:**
 - Never change the session's working directory. Reach the worktree by absolute path and `git -C`. Run pytest and black in a subshell: `(cd ~/code/nano-ame-export && ~/code/nano/.pixi/envs/default/bin/python -m pytest …)`.
 - This file is edited in `~/code/nano` and committed on `ame_main`, staging only your own hunks, because other sessions commit there too. Then cherry-pick it onto `ame_export`.
-- Do not merge `ame_export` into `ame_main`; Maciej OKs the merge. Push nothing.
+- Do not merge `ame_export` into `ame_main`; Maciej OKs the merge (he did, 2026-12-15). Push nothing.
 - The 10 baseline jobs and their experiment dirs are read-only: never cancel, resubmit, continue or edit them. The only write is a converted export into a finished run's `export/` folder.
 - W&B: rewinds and resumes only on scratch runs in a test project, never on a real run. The key comes from the environment (stdin), never from argv or files.
 - GPU work: small jobs on LEM (exclude `r16-11`) or entropy, about 6 GPU-hours in all.
@@ -594,6 +594,27 @@ The converter is built first, for two reasons: the baselines need it as soon as 
 - **Nothing pushed:** `ame_export` has no upstream, and origin has no such branch.
 - **`ame_main`:** the commits since `e5ab45cb`, this file's and other sessions', touch only `documents/`.
 
+**After P0: the attention gates and recipe v5 (2026-12-11, merged 2026-12-15).** `ame_main` gained the attention gates (PR #207) and AME recipe v5 after P0 was built. `ame_export` took them in (`7b03ff48`, one conflict: a comment in `ame_h12.yaml`), and was then merged back (`7a1f1547`).
+- **No P0 code had to change.** The gates are ordinary backbone weights (`read_gate_proj`, `output_gate_proj`), so checkpoints, exports, the converter and a continuation carry them like any other, and an export's config rebuilds the gated model.
+- **Tests:** v5's gate and the dense gate now go through the export, the converter (1 GPU and 4 ranks), the replay, the trainer's final export and the continuation (`62847c55`). The gate study's config pins leave out P0's checkpoint keys (`e1445892`).
+- **Standard AME configs:** the checkpoint intervals stay; their comments give v5's step time (`15dcac04`).
+- **Configs of finished runs:** all 57 finished `nano-ame` runs since 2026-11-27 build from their W&B config with today's code, every gate arm included.
+- **A real gated checkpoint** replays its `final_ce` bitwise: the last row of [table A](#a-the-converter-on-real-checkpoints-step-5). No recipe v5 baseline has been trained yet.
+- **Found by the gate and fixed:**
+  - The fake wandb module of eight W&B tests was never in git (`.gitignore` drops every `wandb` path), so they passed only in the worktree (`6d146663`). The gate now runs in a fresh clone.
+  - A test run that hit its time limit left torchrun's workers training (`e7e8292b`).
+- **For every run with a checkpoint path, not only `configs/standard`:**
+  - A 1-GPU `nano` checkpoint is a DCP shard, no longer one `torch.save` file. Older checkpoints still load.
+  - A run still training 10 minutes before its Slurm limit saves, stops and exits 0, so Slurm shows `COMPLETED` (`trainer.checkpoint.stop_margin_min`).
+
+| Check | Step 18 (`29cb3060`) | Merged code (`6d146663`, entropy's CPUs, jobs 53639 / 53640) |
+|---|---|---|
+| CPU gate | 687 passed, 0 skipped, 0 failed | 926 passed, 0 skipped, 0 errors; 3 failed on this CPU type* |
+| Slow CPU tests | 27 passed, 0 failed | **36 passed, 0 failed** |
+| black | clean (89 files) | clean (93 files) |
+
+\* **Three hash pins:** the gate study's `*_pre_gate_model_bit_for_bit` tests compare the initial weights with hashes recorded on the laptop. They pass there, and fail on entropy's CPU with or without this merge.
+
 ### Validation
 
 #### A. The converter on real checkpoints (step 5)
@@ -608,10 +629,12 @@ LEM jobs 6454529 (1 H100, 2026-11-27 22:00–22:14) and, for the 4-GPU baseline,
 | AME h12 v4 baseline (`b4jgmwco`) | 1 GPU, `torch.save` + v1 sidecar | 3.14453125 | 3.14453125 (3.1459) | **0, bitwise** |
 | dense h12 v3 baseline (`m8iemgcw`) | 1 GPU, `torch.save` | 3.06640625 | 3.06640625 (3.0668) | **0, bitwise** |
 | AME h16 v4 4-GPU baseline (`8etlkkts`) | 4 GPUs, FSDP2, DCP + 4 v1 sidecars | 2.884765625 | 2.8837890625 (2.8832) | **−0.00098**, within the FSDP2 bound of 0.01 |
+| gate study AME h12, v5's gate (`f61hxi18`, 2026-12-15) | 1 GPU, `torch.save` + v1 sidecar, with a read gate | 3.12109375 | 3.12109375 (3.1192) | **0, bitwise** |
 
 \* **Another eval set:** the three older runs logged `final_ce` on the holdout before PR #200, the last 262,144 rows of the dataset (one tail). PR #200 (`c8338622`, 2026-11-27) spread the holdout over the ends of 64 segments, and today's code reads only that one. So their gaps measure the holdout shift, not the conversion. The shift is positive and of one size for AME and dense h12 (+0.119 / +0.133), so the AME banks are mapped right: a wrong mapping would land far above dense.
 
 - **What the rows prove:** the two baselines trained on today's holdout reproduce their logged numbers bitwise. That covers the 1-GPU `torch.save` + v1-sidecar layout, bank naming included.
+- **The gated row:** all 171 backbone tensors in the export, the 12 gate matrices included, are bit-identical to the source's. Entropy jobs 53633 (convert, CPU only, 22 s) and 53634 (replay, 2 min 50 s on 1 H100). The export is in `/storage_nvme_3/mstefaniak/ame_export_tools/f61hxi18/`, not in the run's folder.
 - **The 4-GPU layout:** `s2c_ps_h20` cannot be checked against its log, so the finished 4-GPU h16 baseline (the same layout, on today's holdout) was added to the table. It is the FSDP2 check the plan asked for, and it is within 0.01, within 1e-3 too. Its replay ran on one GPU, with the 4 ranks' arithmetic replayed but not FSDP2's bf16 compute and reductions, which accounts for the small gap.
 
 #### B. The new save path on GPUs (step 17)

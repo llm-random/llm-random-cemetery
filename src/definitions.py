@@ -97,6 +97,14 @@ class CheckpointSaveSchema:
     path: Optional[str] = MISSING
     model_checkpoint_filename: str = MISSING
     training_state_filename: str = MISSING
+    # How many periodic (resume) checkpoints of a run stay on disk; older ones are
+    # deleted once a newer one is complete, and all of them once the final one is
+    # (documents/notes/ame_inference_plan.md, R1).
+    keep_last: int = 2
+    # Where the final export goes, for analysis and eval code
+    # (documents/notes/ame_inference_plan.md, T4): written once, after the final
+    # checkpoint, at <export_path>/<job id>/<task id>/step_<s>. Null writes none.
+    export_path: Optional[str] = None
 
 
 @dataclass
@@ -112,6 +120,25 @@ class CheckpointLoadSchema:
 class CheckpointSchema:
     save: CheckpointSaveSchema = field(default_factory=CheckpointSaveSchema)
     load: CheckpointLoadSchema = field(default_factory=CheckpointLoadSchema)
+    # Continuing a run (documents/notes/ame_inference_plan.md, R2): `auto` picks up
+    # the newest complete checkpoint of this run and starts fresh when there is
+    # none; a path continues from that checkpoint; null never continues.
+    resume: Optional[str] = None
+    # What a continuation may change: `layout` (another GPU layout -- continues,
+    # but not bitwise), `code` (another commit), or dotted config keys.
+    resume_allow: List[str] = field(default_factory=list)
+    # How a continuation treats the run's W&B history (R3): `keep` reopens the run
+    # and leaves the rows it holds -- the redone steps keep the failed job's
+    # values; `rewind` replaces everything after the checkpoint's step, once W&B
+    # enables rewind (private preview) for the entity.
+    wandb_continuation: str = "keep"
+    # Stop cleanly -- save a resume checkpoint and exit 0 -- this many minutes
+    # before the Slurm job's time limit (R5). A STOP file in the run's working
+    # directory, STOP_<job id>, SIGTERM or SIGUSR1 stop the same way.
+    stop_margin_min: int = 10
+    # After a clean stop, exp.job requeues its own job, which continues the run
+    # (with resume: auto) under the same job id.
+    requeue: bool = False
 
 
 @dataclass
@@ -471,6 +498,50 @@ def validate(cfg) -> None:
     check(
         save_interval >= -1,
         f"trainer.checkpoint.save.interval must be >= -1 (-1 means final-only), got {save_interval!r}",
+    )
+    # getattr, not .get: validate also runs on plain namespaces (the schema tests),
+    # and a DictConfig's missing key raises an AttributeError getattr catches.
+    save = t.checkpoint.save
+    keep_last = getattr(save, "keep_last", 2)
+    check(
+        isinstance(keep_last, int) and keep_last >= 1,
+        f"trainer.checkpoint.save.keep_last must be >= 1 (the newest periodic "
+        f"checkpoint is what a continuation starts from), got {keep_last!r}",
+    )
+    export_path = getattr(save, "export_path", None)
+    check(
+        not export_path
+        or (save.path is not None and getattr(save, "type", None) == "nano"),
+        "trainer.checkpoint.save.export_path needs a nano checkpoint "
+        "(trainer.checkpoint.save.path, save.type: nano): the export is written "
+        "from the final checkpoint",
+    )
+    resume = getattr(t.checkpoint, "resume", None)
+    check(
+        not resume or save.path is not None,
+        "trainer.checkpoint.resume needs trainer.checkpoint.save.path: a run "
+        "continues from its own checkpoints",
+    )
+    margin = getattr(t.checkpoint, "stop_margin_min", 10)
+    check(
+        isinstance(margin, int) and margin >= 0,
+        f"trainer.checkpoint.stop_margin_min must be >= 0, got {margin!r}",
+    )
+    check(
+        not getattr(t.checkpoint, "requeue", False) or bool(resume),
+        "trainer.checkpoint.requeue needs trainer.checkpoint.resume (auto): a "
+        "requeued job must pick the run up, not start it over",
+    )
+    continuation = getattr(t.checkpoint, "wandb_continuation", "keep")
+    check(
+        continuation in ("keep", "rewind"),
+        "trainer.checkpoint.wandb_continuation must be 'keep' or 'rewind', got "
+        f"{continuation!r}",
+    )
+    allow = list(getattr(t.checkpoint, "resume_allow", None) or [])
+    check(
+        all(isinstance(entry, str) and entry for entry in allow),
+        f"trainer.checkpoint.resume_allow takes non-empty names, got {allow!r}",
     )
 
     if problems:
