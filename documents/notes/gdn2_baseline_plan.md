@@ -1,6 +1,6 @@
 # GDN-2 baseline for AME: plan
 
-**Status (2026-12-15):** plan only. Nothing is built, no branch exists, no job has run. The [implementation plan](#implementation-plan) is what the `/goal` at the end executes.
+**Status (2026-12-15):** running, at step 1 of the [implementation plan](#implementation-plan). The kernel passed every check on an A100; the gate itself needs an H100 and is queued (entropy job 53808). Nothing of step 2 or later is built before it passes. See the [records](#records).
 
 AME needs a baseline from the sub-quadratic family it competes with. This plan builds Gated DeltaNet-2 (GDN-2; Hatamizadeh, Choi, Kautz, arXiv 2605.22791) as an attention type of the H-balanced model, alone and mixed with dense or AME layers, and tests it on the CPU and on GPUs. The training runs and the comparison come after it ([after this plan](#after-this-plan)).
 
@@ -241,7 +241,29 @@ Why a folder and not the lock: `pixi.lock` is pinned at format v6 (`tests/test_r
 
 ### Records
 
-*Empty until the plan runs. One entry per step: date, commit, what was measured, what departed from the plan.*
+One entry per step: date, commit, what was measured, what departed from the plan.
+
+**Step 1, 2026-12-15.** Set-up and baseline are done. The gate waits for an H100 (entropy job 53808).
+
+- Branch `gdn2_baseline` and its worktree start at `c6b8fd10`. The baseline on the untouched tree is in table B.
+- `scripts/gdn2_pylib.sh` builds the kernel folder from the two pinned wheels; it refuses a wrong hash and an existing folder. `~/gdn2_tools/pylib` is on the laptop and on entropy.
+- **The import needs a GPU driver, not `transformers`.** On the CPU-only laptop `import fla.ops.gdn2` fails with `RuntimeError: 0 active drivers ([]). There should only be one.`, because Triton 3.3.1's `autotune` asks for the driver while it decorates a kernel (`triton/runtime/autotuner.py:130`). On a GPU node it works with `transformers` blocked. So fla is imported at the first CUDA forward, as planned, and the error for `backend: kernel` on the CPU must come before any fla import.
+- **Trial on an A100** (job 53809, 0.63 GPU-hours), because every H100 was taken. It is not the gate. Every check passed, two identical calls were bitwise equal in every case, and autocast gave the same bf16 ratios:
+
+  | Shape | fp32: output / largest gradient ratio | bf16: output / largest gradient ratio |
+  |---|---|---|
+  | `[2, 2048, 6, 128]` | 0.0011 / 0.0023 | 0.0034 / 0.0045 |
+  | `[1, 200, 2, 128]` | 0.0012 / 0.0023 | 0.0034 / 0.0044 |
+  | `[2, 64, 2, 32]` | 0.0011 / 0.0022 | 0.0033 / 0.0043 |
+
+  | Training shape | First call (s) | Forward + backward (ms) | Peak memory (GB) |
+  |---|---|---|---|
+  | `[32, 2048, 6, 128]` (h12) | 203, empty Triton cache | 21.9 | 4.43 |
+  | `[32, 2048, 8, 128]` (h16) | 193, compiled kernels on disk | 28.6 | 5.91 |
+  | `[16, 2048, 10, 128]` (h20) | 191, compiled kernels on disk | 18.5 | 3.69 |
+
+- **The start-up cost is tuning, not compiling.** With the compiled kernels already on disk the first call still took 191 to 193 s, about 10 s less than h12's from an empty cache. Triton 3.3.1 benchmarks its variants again in every process, so every job pays it.
+- Fixed after the trial: the probe's comparison half compiled into `$HOME/.triton/cache`, which is NFS on entropy, and that was most of the trial's 38 minutes. It now uses one temporary folder on the node's own disk, as `main.py` does for training jobs.
 
 ### Validation
 
@@ -264,9 +286,9 @@ Why a folder and not the lock: `pixi.lock` is pinned at format v6 (`tests/test_r
 
 | Suite | Baseline (step 1) | Final (step 10) |
 |---|---|---|
-| CPU gate: passed / skipped / failed | | |
-| Slow CPU tests | | |
-| `black --check` | | |
+| CPU gate: passed / skipped / failed | 929 / 0 / 0 | |
+| Slow CPU tests | running | |
+| `black --check` | clean, 93 files | |
 | `pytest -m gpu tests/test_gdn2.py` | — | |
 | `pytest -m gpu`, whole suite | — | |
 
