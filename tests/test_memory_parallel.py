@@ -54,6 +54,8 @@ CLIP = 1.0
 GROUPED = dict(kv_heads=HEADS // 2, gqa=True)
 # `gqka` groups the values alone: the banks are as wide as the MHA-shaped layer's.
 GROUPED_VALUES = dict(kv_heads=HEADS // 2, gqka=True)
+# `bank_dhead` (tests/test_ame_bank_width.py): both banks twice as wide as the model.
+WIDE = dict(bank_dhead=2 * DMODEL // HEADS)
 
 
 class ToyBlock(nn.Module):
@@ -100,8 +102,8 @@ class ToyAME(nn.Module):
 
 def build_model(dtype=torch.float64, seed=0, **gates):
     """`gates`: AME's attention-gate options (read_gate, output_gate,
-    gate_activation), none by default, or GROUPED for grouped keys and
-    values."""
+    gate_activation), none by default, GROUPED for grouped keys and values, or
+    WIDE for banks of another width than the model's."""
     torch.manual_seed(seed)
     model = ToyAME(**gates)
     return model.to(dtype)
@@ -191,7 +193,9 @@ def named_tensors(model):
 
 
 @pytest.mark.parametrize(
-    "options", [{}, GROUPED, GROUPED_VALUES], ids=["mha_shaped", "gqa", "gqka"]
+    "options",
+    [{}, GROUPED, GROUPED_VALUES, WIDE],
+    ids=["mha_shaped", "gqa", "gqka", "bank_dhead"],
 )
 def test_toy_model_parameter_equivalence_without_clipping(options):
     """Section 1.4.1, in its strict form: with no clip in the way, the
@@ -217,8 +221,9 @@ def test_toy_model_parameter_equivalence_without_clipping(options):
     train(managed, batches, banks=banks, clip=None)
 
     assert len(banks.banks) == 2 * BLOCKS, "not every bank was claimed"
-    k_width = DMODEL // 2 if options == GROUPED else DMODEL
-    assert [bank.width for bank in banks.banks] == [DMODEL, k_width] * BLOCKS
+    q_width = 2 * DMODEL if options == WIDE else DMODEL
+    k_width = DMODEL // 2 if options == GROUPED else q_width
+    assert [bank.width for bank in banks.banks] == [q_width, k_width] * BLOCKS
     # The controller fuses q/k by default, so this gate covers the SHIPPING
     # data path. Asserted rather than assumed: if the default ever flips, the
     # section 1.4.1 equivalence would quietly be testing code nobody runs.
@@ -749,10 +754,18 @@ def test_loss_trajectory_coincides_across_mem_parallel_size(
 
 
 @pytest.mark.parametrize("mem_parallel_size", [2, 4])
-def test_grouped_banks_shard_like_unsharded_ones(mem_parallel_size, tmp_path):
+@pytest.mark.parametrize(
+    "options, widths",
+    [(GROUPED, (DMODEL, DMODEL // 2)), (WIDE, (2 * DMODEL, 2 * DMODEL))],
+    ids=["gqa", "bank_dhead"],
+)
+def test_banks_of_other_widths_shard_like_unsharded_ones(
+    options, widths, mem_parallel_size, tmp_path
+):
     """The two Tier 3 gates above on a grouped model, whose K banks are half as
-    wide as their Q banks: the gradient at full width, the losses and the
-    masters at mem_parallel_size 2 and 4 are those of unsharded banks. At 4 a K
+    wide as their Q banks, and on one whose banks are both twice as wide as the
+    model: the gradient at full width, the losses and the masters at
+    mem_parallel_size 2 and 4 are those of unsharded banks. At 4 a grouped K
     slice is half a head, so nothing may rely on a slice holding whole heads.
 
     No clip in the trajectory, unlike the gate above. The joint norm is summed
@@ -761,17 +774,17 @@ def test_grouped_banks_shard_like_unsharded_ones(mem_parallel_size, tmp_path):
     three steps. That happens for banks of either shape, at seeds where the sum
     rounds the other way (six seeds tried, 2026-12-15), and would hide what this
     test is about. The gradient is compared before the clip."""
-    reference = run_tier3(4, 1, tmp_path, options=GROUPED, clip=None)
-    sharded = run_tier3(4, mem_parallel_size, tmp_path, options=GROUPED, clip=None)
+    reference = run_tier3(4, 1, tmp_path, options=options, clip=None)
+    sharded = run_tier3(4, mem_parallel_size, tmp_path, options=options, clip=None)
 
     assert reference["pair_widths"] == sharded["pair_widths"]
     assert (
-        sharded["pair_widths"] == [(DMODEL, DMODEL // 2)] * BLOCKS
-    ), "the gate is not exercising fused pairs of unequal widths"
+        sharded["pair_widths"] == [widths] * BLOCKS
+    ), "the gate is not exercising fused pairs of these widths"
     assert reference["n_banks"] == sharded["n_banks"] == 2 * BLOCKS
 
     for i, (want, got) in enumerate(zip(reference["grads"], sharded["grads"])):
-        assert want.shape == got.shape == (VOCAB, DMODEL // (1 + i % 2))
+        assert want.shape == got.shape == (VOCAB, widths[i % 2])
         assert want.abs().max() > 0, f"bank {i} gradient was all zero"
         worst = (want - got).abs().max().item()
         assert worst <= 1e-14, (
@@ -783,7 +796,7 @@ def test_grouped_banks_shard_like_unsharded_ones(mem_parallel_size, tmp_path):
             f"loss diverged at step {step}: mp=1 {a!r} vs "
             f"mp={mem_parallel_size} {b!r}"
         )
-    start = named_tensors(build_model(**GROUPED))
+    start = named_tensors(build_model(**options))
     names = [
         f"blocks.{b}.attention.{w}_bank.weight" for b in range(BLOCKS) for w in "qk"
     ]

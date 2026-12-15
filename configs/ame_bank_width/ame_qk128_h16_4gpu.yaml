@@ -1,0 +1,92 @@
+# AME at h16 on one LEM node (4 H100) with query and key vectors twice as long: the
+# standard AME model (recipe v5) with common.attention.ame.bank_dhead = 128 in place of
+# 64, so both memory banks have twice the parameters, 3.30B in place of 1.65B. See
+# ame_qk128_h12.yaml. Asked by Maciej on 2026-12-15. One submit = 1 run. Not run yet.
+#
+# A copy of configs/standard/ame_h16_4gpu.yaml merged with the ame_h16.yaml it builds
+# on (AME v5, LEM); those two explain the recipe and the parallel settings. Only these
+# differ (tests/test_ame_bank_width.py):
+#   - common.attention.ame.bank_dhead: 128. tau starts at sqrt(128) = 11.3 in place of
+#     8; the ALiBi slopes are the standard model's. QK^T doubles, +9.1% training FLOPs
+#     per token;
+#   - the run name, job name and tags.
+# The banks are column-sharded over the 4 GPUs, so each GPU holds 7 GiB more of them,
+# over the standard model's peak of 47 GiB: the micro-batch stays 16.
+#
+# Pairs with v5's runs (W&B apwaw6a9, entropy) in data order, steps and schedule.
+defaults:
+  - /base_schema
+  - ../_misc@_here_: default
+  - ../_cluster@_here_: lem
+  - ../_model/h_balanced@_here_: h16
+  - ../_trainer@_here_: llama
+  - ../_dataset@_here_: fineweb
+  - ../_checkpoints@_here_: none # save.path below switches on the final checkpoint
+  - _self_
+
+common:
+  sequence_length: 2049 # the model sees 2048 = 16 x 128, so flex blocks align
+  batch_size: 512 # sequences per optimizer step = 1,048,576 tokens
+  dff: 4096 # v5's: 256H with the elementwise read gate
+  attention:
+    type: ame
+    ame:
+      bank_dhead: 128 # channels of a query and a key vector; the values keep 64
+      shift: true
+      bank_init_std: 1.0e-4 # N(0, sigma^2) bank rows; also the code default under the QK-norm since 2026-11-25
+      read_gate: elementwise # A: phi(W_A x) on the heads' read, per channel, before W_O
+      gate_activation: sigmoid # phi; also the default once a gate is on
+
+compile_blocks_full: true
+
+trainer:
+  gradient_accumulation_steps: 8 # micro-batch 16 = 512 / (4 GPUs x 8)
+  mem_parallel_size: 4 # banks column-sharded over the 4 GPUs (Tier 3)
+  distributed:
+    fsdp2:
+      modules_to_shard:
+        - ${model.embedding._target_}
+        - ${model.encoder.block_fn._target_}
+        - ${model.head._target_}
+      reshard_after_forward: false # O33, ame_optimization_report.md §1.10
+  autocast_bf16: false # bf16 comes from FSDP2's mixed precision
+
+  # Everything not set here is a llama-trainer default, as in ame_h16.yaml.
+  n_steps: 7630 # D = 8B tokens / 1,048,576 tokens per step, rounded up
+  learning_rate: 8 # LR = 2^-8, v5's best; not re-tuned for the width
+  bank_lr_ratio: 4.0 # banks at 4 x 2^-8 for the whole schedule (also the default)
+  count_token_updates: true # how often each token id was trained on; kept beside the checkpoint and the export
+  checkpoint:
+    # Continuing after a failure: see ame_qk128_h12.yaml.
+    resume: auto
+    requeue: true
+    save:
+      # In the job's cemetery clone, under checkpoint/<job id>/<task id>/: about
+      # 44 GB each, optimizer state included (12 bytes per parameter). The periodic
+      # ones are removed once the final checkpoint and the export exist.
+      path: checkpoint
+      interval: 1800 # v5's: a bit more than 1 h of training
+      keep_last: 2
+      # The analysis export, the fp32 plain model, at export/<job id>/<task id>/.
+      export_path: export
+
+infrastructure:
+  slurm:
+    gres: gpu:hopper:4 # one whole LEM node; LEM's gres syntax
+    job-name: bw_ame_qk128_h16_4g
+    time: "0-08:00:00" # v5's limit, kept: v4 took 4.2 h on LEM
+    exclude: r16-11 # bad GPU (2026-11-06)
+  metric_logger:
+    project_name: nano-ame
+    name: bw_ame_qk128_h16_lr8_v5_4gpu
+    tags:
+      - ame
+      - h16
+      - ame_bank_width
+      - qk128
+      - standard_v5
+      - bank_lr4
+      - bank_std1e4
+      - dff_matched
+      - gate_Aelem_sig
+      - 4gpu

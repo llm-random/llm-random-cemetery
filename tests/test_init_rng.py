@@ -183,6 +183,14 @@ SWITCHES = [
         AME + ["++common.attention.ame={gqka: true}"],
         (".o_proj", ".alpha"),
     ),
+    # The banks are the first thing the layer draws, so another width moves the rest
+    # of the layer's stream too, and nothing outside the attention layers.
+    (
+        "AME bank width",
+        AME,
+        AME + ["++common.attention.ame={bank_dhead: 128}"],
+        ("attention_layer.layer",),
+    ),
     (
         "mha against gqa",
         DENSE,

@@ -288,6 +288,9 @@ ATTENTION_TYPES = {
 # fails at build time with the valid set printed, instead of reaching the model.
 _AME_OPTIONS = (
     "dhead",
+    # The length of a query and a key vector, the values keeping dhead: it sizes the
+    # banks and leaves the score tables, the values and their cache as they are.
+    "bank_dhead",
     # Grouped heads, the config's kv_heads of them; at most one of the two.
     "gqa",  # keys and values, as the `gqa` type
     "gqka",  # values alone: a value head serves a group of query-key pairs
