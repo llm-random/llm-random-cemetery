@@ -4,6 +4,9 @@ A trained model's scores on standard benchmarks, through EleutherAI's lm-eval. C
 `src/core/downstream.py` (tasks, files, W&B, the command) and `src/core/lm_eval_model.py` (the model
 as lm-eval sees it). Asked for by Maciej on 2026-12-15.
 
+Status (2026-12-16): built and tested on branch `downstream_eval`, not merged into `ame_main` yet. The
+baselines' scores are coming in: [first results](#first-results-ame-is-far-behind-dense-on-lambada).
+
 There is one evaluator, started in two ways:
 
 | | After training | On demand |
@@ -36,6 +39,7 @@ python run_exp.py --config-path configs/downstream --config-name evaluate \
 - A model is a W&B run (`entity/project/run_id`, or its URL), or the full path of an export or a
   checkpoint on the cluster. A run that has no export yet gets one first.
 - The job has to run where the checkpoints are: `evaluate` is for LEM, `evaluate_entropy` for entropy.
+  It writes beside the checkpoint, so the run's folder has to be yours or writable for you.
 - `downstream.tasks=fast`, or a list: `'downstream.tasks=[hellaswag/0,piqa/5]'`.
 - A task that already has a result is not scored again (`downstream.overwrite=true` does). So `full`
   after `fast` adds only the missing tasks, and a job that died goes on where it stopped when
@@ -122,6 +126,44 @@ during training. Within each run the score was regressed on the held-out loss, b
 
   WinoGrande stays at chance for models of this size.
 
+## First results: AME is far behind dense on LAMBADA
+
+The standard baselines (AME v4, dense v3; one run each). At h12, where all of `fast` is scored, AME keeps
+up with dense on everything but LAMBADA and, by 2 points, BLiMP:
+
+| h12 | loss | `hellaswag/0` | `arc_easy/0` | `lambada_openai/0` | `piqa/0` | `sciq/0` | `blimp/0` |
+|---|---|---|---|---|---|---|---|
+| AME `b4jgmwco` | 3.145 | 31.5% | 53.5% | **12.0%** | 63.5% | 75.7% | 76.4% |
+| dense `m8iemgcw` | 3.066 | 31.4% | 54.0% | **22.6%** | 62.2% | 76.0% | 78.4% |
+
+LAMBADA at every size. The last column is AME's distance from the line through the seven dense runs,
+which gain 3.35 points per −0.1 nat of loss and scatter around it by 0.8:
+
+| | Loss, AME / dense | AME | dense | Gap | What the loss gap explains | AME off the dense line |
+|---|---|---|---|---|---|---|
+| h12 | 3.145 / 3.066 | 12.0% | 22.6% | **−10.6** | −2.6 | −8.0 |
+| h16 | 2.886 / 2.847 | 16.8% | 29.1% | **−12.3** | −1.3 | −11.8 |
+| h16, 4 GPUs | 2.885 / 2.843 | 17.2% | 29.4% | **−12.2** | −1.4 | −11.5 |
+| h20 | 2.691 / 2.655 | 23.5% | 36.3% | **−12.7** | −1.2 | −11.7 |
+| h20, 4 GPUs | 2.693 / 2.641 | 23.4% | 38.0% | **−14.6** | −1.8 | −11.8 |
+
+- AME h20 scores what dense h12 does, although its loss is 0.37 nats lower.
+- Split by where the answer, the passage's last word, was seen before (h20, 1 GPU; the other pairs have
+  the same pattern):
+
+  | The answer | Questions | AME | dense | AME / dense |
+  |---|---|---|---|---|
+  | came earlier, after the same word as at the end | 1,127 | 53.9% | 68.7% | 0.78 |
+  | came earlier, but after other words | 2,980 | 17.4% | 32.2% | 0.54 |
+  | did not come earlier | 1,046 | 8.3% | 13.0% | 0.64 |
+
+- **It does not come from how lm-eval asks.** lm-eval puts no end-of-text token before a passage, while in
+  training one separates the documents. With it in front (h12, the first 1,000 questions) AME goes from
+  9.3% to 8.6% and dense from 22.0% to 23.4%.
+- **A likely reason, not proven:** an AME attention score depends only on the two token ids, the tokens
+  right before them (the shift) and the distance. A head can look up what followed this word before. It
+  cannot look for a word by what the passage is about, which is what most of LAMBADA asks for.
+
 ## How a model is scored
 
 - **Only through its export**, the plain model with fp32 weights. The evaluator reads no training
@@ -148,10 +190,10 @@ Weights and sums are fp32, matrix products on the GPU are TF32. Measured on the 
 
 ### Cost
 
-- `fast` takes about 5 minutes at h12 on an A100 (TF32), and 3.5 of them are BLiMP: not the GPU but
-  lm-eval's own work on 67,000 sentence pairs, and 67 look-ups on the Hugging Face hub.
+- `fast` takes about 6 minutes at h12 on an A100, and 4 of them are BLiMP: not the GPU but lm-eval's
+  own work on 67,000 sentence pairs, and 67 look-ups on the Hugging Face hub.
 - `full` adds 6–7 minutes at h12, over half of them 5-shot HellaSwag.
-- The first evaluation on a cluster also downloads the data; LEM had all of it but BLiMP.
+- The first evaluation on a cluster also downloads the data.
 - Memory is no concern: 12 GB at the most at h12.
 
 ## After training
@@ -182,7 +224,9 @@ The numbers go into the finished run's summary through the public API. Reopening
 |---|---|
 | `ScoringLM` against lm-eval's own Hugging Face wrapper, on Pythia-70m: all 18 entries of `full`, 40 questions per task (BLiMP: per phenomenon), 7,560 requests | the same scores, and the same greedy answer to every request. Log-likelihoods differ by at most 0.023, the rounding of that model's fp32 logits (up to 1,086 in size): both wrappers are equally far from a float64 reference |
 | AME h12 (`b4jgmwco`) on 1,000 LAMBADA passages: the evaluator (reference kernel, padded batches) against plain forwards of one passage at a time with flex | no answer differs; the largest change of a log-likelihood is 1.6e-5. Dense h12 the same, 2.6e-5 |
+| A real Slurm job in small (entropy, A100; a 200-step h4 AME, otherwise as `configs/standard`) | trained, exported, then scored itself on `fast` in 7 minutes: six columns in the run's own W&B record beside `final_ce`, its history intact, job status the training's |
 | W&B: 12 finished scratch runs of 400–900 metrics, written to 7–330 s after their end | every write kept, no metric lost, visible after at most 63 s |
+| The whole CPU test suite, with the new code (4297a6ce, 2026-12-15) | 982 tests pass |
 | `tests/test_downstream.py` | the arithmetic against unbatched forwards and against lm-eval's wrapper on a random model; the suites against lm-eval's task files; files, reuse, failures, W&B, finding a model; `exp.job` run under bash with stand-ins for Slurm; a tiny run trained, exported and scored |
 
 ## Adding a task
