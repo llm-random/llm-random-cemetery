@@ -2,8 +2,8 @@
 
 **Status:** decided by Maciej on 2026-11-21, and merged into `ame_main` on 2026-11-22. The
 [implementation plan](#implementation-plan) at the end gathered the approved features on
-branch `standard_models`. **One change is decided and not yet implemented:** the read gate
-`Aelem_sig` joins the standard AME model (Maciej, 2026-12-01; the [AME table](#ame) below).
+branch `standard_models`. One change came later: the read gate `Aelem_sig` joined the standard
+AME model (Maciej, 2026-12-01; on `ame_main` since 2026-12-07, PR #207; the [AME table](#ame) below).
 
 **Implementation (2026-11-22): merged** as `7597f382`. Steps 7–9 pass: the CPU and GPU
 tests, 60-step smokes of all six configs, and both h12 reproductions. The first AME
