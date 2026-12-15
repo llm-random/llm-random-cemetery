@@ -46,7 +46,10 @@ This module takes the banks off FSDP2 entirely and runs them by hand:
 
 A column slice is a HEAD subset (`width = q_heads * d_head`, and heads are
 independent until `o_proj`), so this split is natural for attention even though
-the all-to-all restores full width before the layer does anything with it.
+the all-to-all restores full width before the layer does anything with it. A K
+bank under AME's `gqa` has `kv_heads * d_head` columns, and its slice can cut a
+head (h20 over 4 ranks: 10 kv heads, 2.5 each). Nothing depends on where the cut
+falls, because of that same full width.
 
 `mem_parallel_size=1` is Tier 2 on its own: no collectives in the bank forward,
 every rank holding a whole bank. It is mathematically identical to `mp>1` and
@@ -283,12 +286,19 @@ class FusedBankPair(nn.Module):
     It owns no parameters. The two `ShardedBank` modules remain the owners of
     the weights, masters, gradients and optimizer state; this only batches the
     data path, so nothing about sharding, reduction or checkpointing changes.
+
+    The two banks share their rows (one vocabulary) and their sharding; their
+    widths may differ. Under AME's `gqa` the K bank has kv_heads heads against
+    the Q bank's q_heads, and the pair is still one gather and one all-to-all.
     """
 
     def __init__(self, q_bank, k_bank):
         super().__init__()
-        if q_bank.mp_size != k_bank.mp_size or q_bank.width != k_bank.width:
-            raise ValueError("a fused pair needs two identically shaped banks")
+        if q_bank.mp_size != k_bank.mp_size or q_bank.vocab_size != k_bank.vocab_size:
+            raise ValueError(
+                "a fused pair needs two banks over one vocabulary and one "
+                "mem_parallel_size (their widths may differ)"
+            )
         # Plain attributes, not submodules: the banks are already registered on
         # the attention layer under their own names, and registering them twice
         # would duplicate them in `model.parameters()`.
@@ -301,7 +311,12 @@ class FusedBankPair(nn.Module):
 
 class _FusedBankGather(torch.autograd.Function):
     """`_BankGather` for two banks at once. The two weights are concatenated
-    along the column axis, so one collective carries both."""
+    along the column axis, so one collective carries both.
+
+    `width` and `k_width` are this rank's slice widths of the q and the k bank.
+    They are equal for an MHA-shaped layer, and that path is the measured one,
+    kept as it was. Under AME's `gqa` the k slice is the narrower one: the same
+    buffer, cut at `width` instead of in half."""
 
     @staticmethod
     def forward(ctx, q_weight, k_weight, ids, pair):
@@ -309,7 +324,7 @@ class _FusedBankGather(torch.autograd.Function):
         mp_size = bank.mp_size
         ids_flat = ids.reshape(-1).contiguous()
         n = ids_flat.numel()
-        width = q_weight.shape[1]
+        width, k_width = q_weight.shape[1], k_weight.shape[1]
 
         if mp_size == 1:
             gathered_ids = ids_flat
@@ -331,24 +346,36 @@ class _FusedBankGather(torch.autograd.Function):
             )
             shuffled = torch.empty_like(local)
             dist.all_to_all_single(shuffled, local.contiguous(), group=bank.mp_group)
-            # One permute restores full width for both halves at once.
-            full = shuffled.view(mp_size, n, 2, width).permute(1, 2, 0, 3)
-            full = full.reshape(n, 2, mp_size * width)
-            out_q, out_k = full[:, 0], full[:, 1]
+            if k_width == width:
+                # One permute restores full width for both halves at once.
+                full = shuffled.view(mp_size, n, 2, width).permute(1, 2, 0, 3)
+                full = full.reshape(n, 2, mp_size * width)
+                out_q, out_k = full[:, 0], full[:, 1]
+            else:
+                # Unequal parts cannot share one [.., 2, width] view. Chunk j
+                # is rank j's q columns, then its k columns: each part is cut
+                # out and concatenated in rank order, which is that bank's
+                # original column order.
+                chunks = shuffled.view(mp_size, n, width + k_width).permute(1, 0, 2)
+                out_q = chunks[:, :, :width].reshape(n, mp_size * width)
+                out_k = chunks[:, :, width:].reshape(n, mp_size * k_width)
 
         ctx.pair = pair
         ctx.n = n
         ctx.width = width
+        ctx.k_width = k_width
         ctx.save_for_backward(gathered_ids)
-        tail = out_q.shape[-1]
-        return out_q.reshape(*ids.shape, tail), out_k.reshape(*ids.shape, tail)
+        return (
+            out_q.reshape(*ids.shape, out_q.shape[-1]),
+            out_k.reshape(*ids.shape, out_k.shape[-1]),
+        )
 
     @staticmethod
     @torch.autograd.function.once_differentiable
     def backward(ctx, grad_q, grad_k):
         pair = ctx.pair
         (gathered_ids,) = ctx.saved_tensors
-        mp_size, n, width = pair.q.mp_size, ctx.n, ctx.width
+        mp_size, n, width, k_width = pair.q.mp_size, ctx.n, ctx.width, ctx.k_width
 
         if mp_size == 1:
             pair.q.accumulate(gathered_ids, grad_q.reshape(n, -1))
@@ -356,11 +383,24 @@ class _FusedBankGather(torch.autograd.Function):
             return None, None, None, None
 
         # Mirror of the forward: stack the pair, one all-to-all, then split.
-        stacked = torch.stack(
-            (grad_q.reshape(n, mp_size, width), grad_k.reshape(n, mp_size, width)),
-            dim=1,
-        )  # [n, 2, mp, width]
-        send = stacked.permute(2, 0, 1, 3).reshape(mp_size * n, 2 * width).contiguous()
+        if k_width == width:
+            stacked = torch.stack(
+                (grad_q.reshape(n, mp_size, width), grad_k.reshape(n, mp_size, width)),
+                dim=1,
+            )  # [n, 2, mp, width]
+            send = stacked.permute(2, 0, 1, 3).reshape(mp_size * n, 2 * width)
+        else:
+            # The same buffer with unequal parts: for each rank and token,
+            # that rank's slice of the q gradient, then of the k gradient.
+            joined = torch.cat(
+                (
+                    grad_q.reshape(n, mp_size, width),
+                    grad_k.reshape(n, mp_size, k_width),
+                ),
+                dim=2,
+            )  # [n, mp, width + k_width]
+            send = joined.permute(1, 0, 2).reshape(mp_size * n, width + k_width)
+        send = send.contiguous()
         local = torch.empty_like(send)
         dist.all_to_all_single(local, send, group=pair.q.mp_group)
         pair.q.accumulate(gathered_ids, local[:, :width])

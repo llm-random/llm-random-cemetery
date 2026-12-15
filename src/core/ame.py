@@ -46,6 +46,24 @@ KV shifting (`alpha`, `beta`) is prior art -- Xu, Cheng, Wang & Chen, arXiv
 2411.19574 -- not this project's contribution. Any dense baseline AME is compared
 against must have it too, or AME collects someone else's gain.
 
+**Grouped keys and values** (`gqa`; documents/notes/ame_implementation.md). The
+layer above is MHA-shaped: one K-bank slice and one value head per query head.
+With `gqa` it follows the dense GQA's rule (src.core.model.RoPEAttention): the
+key/value side has the config's `kv_heads` heads, and kv head `g` is read by the
+`q_heads / kv_heads` query heads `h` with `h // (q_heads / kv_heads) == g`:
+
+    E_K is [vocab, kv_heads * d_head]      W_V is dmodel -> kv_heads * d_head
+    alpha, beta, the sink: one per kv head (as is the K side of B1 and B3)
+    E_Q, tau, the slopes, the query-side gates, W_A, W_O: per query head, as before
+
+Every step up to the kernel runs on the kv heads -- the norm on the K rows, the
+shift mix -- and each kv head is then copied to its query heads, so both kernels
+see `[B, H, n, D]` either way. A score is still a function of ids and distance,
+`T_h[a, b] = norm(E_Q^h[a]) . norm(E_K^g[b])`: one table per query head, read
+from `kv_heads` key slices. What decoding caches per token is the mixed values,
+`kv_heads * d_head` numbers: at `kv_heads = q_heads / 2`, half of the MHA
+shape's. Off (the default) is the model above, bit for bit.
+
 **Bank gates** (`bank_gate`, documents/notes/archive/ame_bank_gates_plan.md). A bank row
 gets a gradient only in steps where its token occurs (AdamW's momentum carries
 it further for a few dozen steps after), yet under the hard QK-norm a rarely
@@ -104,6 +122,7 @@ from src.core.attention_gates import (  # noqa: F401
 )
 from src.core.attention_gates import rng_neutral_linear as _rng_neutral_linear
 from src.core.init_rng import private_rand
+from src.core.llama import repeat_kv
 from src.core.model import Linear, llm_random_weight_init
 
 # The values `bank_gate` takes. One enum rather than a boolean per mechanism, so
@@ -267,10 +286,12 @@ class AMEAttention(nn.Module, AttentionGates):
     Declares `wants_token_ids`, which is how `src.core.model.Residual` knows to
     hand it the batch's token ids alongside the normalized residual stream.
 
-    Shape contract is the registry's: `(B, n, dmodel) -> (B, n, dmodel)`. AME is
-    MHA-shaped -- every query head has its own bank slice and its own value head
-    -- so the config's `kv_heads` does not apply and the builder ignores it, the
-    same way `mha` does.
+    Shape contract is the registry's: `(B, n, dmodel) -> (B, n, dmodel)`. By
+    default AME is MHA-shaped -- every query head has its own bank slice and its
+    own value head -- and `kv_heads` is ignored, the same way `mha` ignores it.
+    With `gqa=True` the key/value side has `kv_heads` heads, each read by
+    `q_heads / kv_heads` query heads, as in the dense `gqa` type (see "Grouped
+    keys and values" in the module docstring).
 
     `rope_base` / `rope_scale_freqs` are accepted to satisfy the shared
     constructor contract and are **ignored on purpose**: the distance bias is the
@@ -353,6 +374,7 @@ class AMEAttention(nn.Module, AttentionGates):
         *,
         vocab_size,
         dhead=None,
+        gqa=False,
         qk_norm=True,
         bank_init_std=None,
         bank_gate="none",
@@ -405,9 +427,18 @@ class AMEAttention(nn.Module, AttentionGates):
         self.gate_activation = gate_activation
         self.dmodel = dmodel
         self.q_heads = q_heads
-        # Kept so the registry's introspection (and get_model_dimensions) finds
-        # the same attribute names it finds on RoPEAttention.
-        self.kv_heads = q_heads
+        # The key/value side's head count, under the attribute name the
+        # registry's introspection finds on RoPEAttention. Without `gqa` the
+        # layer is MHA-shaped and the constructor's `kv_heads` (the config's,
+        # H/2 in the H family) is ignored. With it the K bank, the values, the
+        # shift coefficients and the sink have `kv_heads` heads, each read by
+        # q_heads / kv_heads query heads: the dense GQA's rule.
+        if gqa and (kv_heads is None or kv_heads < 1 or q_heads % kv_heads):
+            raise ValueError(
+                f"ame gqa needs q_heads % kv_heads == 0, got {q_heads}/{kv_heads}"
+            )
+        self.gqa = bool(gqa)
+        self.kv_heads = kv_heads if gqa else q_heads
         self.dhead = dhead if dhead is not None else dmodel // q_heads
         self.vocab_size = vocab_size
         self.seq_len = seq_len
@@ -416,12 +447,14 @@ class AMEAttention(nn.Module, AttentionGates):
         self.backend = backend
 
         datt = self.q_heads * self.dhead
+        # The key/value side's width: datt itself unless `gqa`.
+        kv_datt = self.kv_heads * self.dhead
 
         # The banks. nn.Embedding because that is exactly what they are -- a
         # gather by id -- and because FSDP and the MFU accounting then treat them
         # as the vocab-sized lookups they are rather than as matmul weights.
         self.q_bank = nn.Embedding(vocab_size, datt)
-        self.k_bank = nn.Embedding(vocab_size, datt)
+        self.k_bank = nn.Embedding(vocab_size, kv_datt)
         # Set by src.core.memory_parallel to a module returning BOTH banks'
         # rows from one gather. None in every ordinary run, including every
         # measurement in ame_implementation.md, so the default path is the one
@@ -435,18 +468,22 @@ class AMEAttention(nn.Module, AttentionGates):
                 if not bank.weight.is_meta:
                     bank.weight.normal_(mean=0.0, std=bank_init_std)
         if bank_gate == "confidence":
-            # B1: H trust logits appended to every row (width H*d + H), all at
+            # B1: one trust logit per head appended to every row (width
+            # H*d + H; kv_heads of each for a key row), all at
             # logit(confidence_init). Widened after the draw above, so the row
             # part is the ungated draw.
             self.q_bank = _with_trust_columns(self.q_bank, q_heads, confidence_init)
-            self.k_bank = _with_trust_columns(self.k_bank, q_heads, confidence_init)
+            self.k_bank = _with_trust_columns(
+                self.k_bank, self.kv_heads, confidence_init
+            )
 
-        # Values and output stay exactly as in MHA.
+        # Values and output stay exactly as in MHA -- as in GQA under `gqa`,
+        # where W_V writes the kv heads only.
         linear = partial(
             Linear,
             partial_init_fn=partial(llm_random_weight_init, scale=init_scale),
         )
-        self.v_proj = linear(dmodel, datt)
+        self.v_proj = linear(dmodel, kv_datt)
         self.o_proj = linear(datt, dmodel)
 
         # Learned per-head temperature. Replaces 1/sqrt(dhead): two random unit
@@ -459,9 +496,10 @@ class AMEAttention(nn.Module, AttentionGates):
             requires_grad=qk_norm,
         )
 
-        # KV shifting: per-head (c1, c2) mixing a position with its predecessor.
-        # Pinned coefficients become buffers, not parameters, so an ablation arm
-        # cannot drift off its pin and the parameter count reports the truth.
+        # KV shifting: (c1, c2) per key/value head, mixing a position with its
+        # predecessor. Pinned coefficients become buffers, not parameters, so an
+        # ablation arm cannot drift off its pin and the parameter count reports
+        # the truth.
         self._init_mix("alpha", pinned=pin_alpha or not shift)
         self._init_mix("beta", pinned=pin_beta or not shift)
 
@@ -494,10 +532,12 @@ class AMEAttention(nn.Module, AttentionGates):
         # alpha_1 -> 0 (a fully shifted head, logit 0 at position 0) has
         # somewhere to put its mass, and so the distance bias cannot evict the
         # sink the model would otherwise learn on BOS. Zero-init is neutral: the
-        # logit is 0, in the middle of a score distribution of std ~1.
+        # logit is 0, in the middle of a score distribution of std ~1. One key
+        # and one value per kv head: the sink is one more column of the
+        # key/value side, so under `gqa` a group's query heads share it.
         if sink:
-            self.k_sink = nn.Parameter(torch.zeros(q_heads, self.dhead))
-            self.v_sink = nn.Parameter(torch.zeros(q_heads, self.dhead))
+            self.k_sink = nn.Parameter(torch.zeros(self.kv_heads, self.dhead))
+            self.v_sink = nn.Parameter(torch.zeros(self.kv_heads, self.dhead))
         self._block_mask_cache = {}
         # Last, so every parameter above keeps its place in the state dict, and
         # none of them draws from the global RNG (see the helpers' docstrings).
@@ -520,10 +560,11 @@ class AMEAttention(nn.Module, AttentionGates):
                     self.gate.weight.zero_()
                     self.gate.bias.fill_(CONTEXT_GATE_INIT_BIAS)
         elif bank_gate == "backoff":
-            # B3: one shared vector per head, mixed into every row before the
-            # norm. Zero at init: the same forward as an ungated run.
+            # B3: one shared vector per head (per kv head on the key side),
+            # mixed into every row before the norm. Zero at init: the same
+            # forward as an ungated run.
             self.q_base = nn.Parameter(torch.zeros(self.q_heads, self.dhead))
-            self.k_base = nn.Parameter(torch.zeros(self.q_heads, self.dhead))
+            self.k_base = nn.Parameter(torch.zeros(self.kv_heads, self.dhead))
         elif bank_gate == "stem":
             # ST: a dmodel -> H*d gate under silu, initialized by the rule the
             # SwiGLU gate uses, drawn from a private generator.
@@ -536,7 +577,8 @@ class AMEAttention(nn.Module, AttentionGates):
         return self.bank_gate in ("context", "stem")
 
     def _init_mix(self, name, pinned):
-        """alpha/beta as `[H, 2]`: `(c1, c2)` per head, kept in fp32.
+        """alpha/beta as `[kv_heads, 2]`: `(c1, c2)` per key/value head -- per
+        head, unless `gqa` -- kept in fp32.
 
         Unpinned: `c1 ~ U(0, 1)`, `c2 = 1 - c1`, which makes both degenerate
         settings reachable -- `(1, 0)` is the unshifted head and `(0, 1)` the
@@ -547,11 +589,11 @@ class AMEAttention(nn.Module, AttentionGates):
         switch and the pins move no other weight's init.
         """
         if pinned:
-            pin = torch.zeros(self.q_heads, 2, dtype=torch.float32)
+            pin = torch.zeros(self.kv_heads, 2, dtype=torch.float32)
             pin[:, 0] = 1.0
             self.register_buffer(name, pin, persistent=True)
             return
-        c1 = private_rand(self.q_heads, 1, tag=f"mix.{name}")
+        c1 = private_rand(self.kv_heads, 1, tag=f"mix.{name}")
         setattr(self, name, nn.Parameter(torch.cat([c1, 1.0 - c1], dim=-1)))
 
     @property
@@ -629,8 +671,9 @@ class AMEAttention(nn.Module, AttentionGates):
         return readout
 
     def _trust_logits(self, which):
-        """B1's `[vocab, H]` trust logits of the q or k bank, or None when this
-        rank holds only a column shard of it (mem_parallel_size > 1).
+        """B1's `[vocab, heads]` trust logits of the q or k bank (`heads` is
+        H for q, kv_heads for k), or None when this rank holds only a column
+        shard of it (mem_parallel_size > 1).
 
         Read from the fp32 master when the memory-parallel controller owns the
         bank -- the forward's copy is bf16 -- and from the weight otherwise.
@@ -639,8 +682,9 @@ class AMEAttention(nn.Module, AttentionGates):
         weight = getattr(bank, "master", None)
         if weight is None:
             weight = bank.weight
-        datt = self.q_heads * self.dhead
-        if weight.shape[-1] != datt + self.q_heads:
+        heads = self.q_heads if which == "q" else self.kv_heads
+        datt = heads * self.dhead
+        if weight.shape[-1] != datt + heads:
             return None
         return _full(weight).detach()[:, datt:].float()
 
@@ -699,10 +743,12 @@ class AMEAttention(nn.Module, AttentionGates):
         """Everything up to the kernel: gather, normalize, mix, scale.
 
         Returns q, k, v as `[B, H, n, D]`, with the score scale already folded
-        into q so the kernel runs at scale 1.
+        into q so the kernel runs at scale 1. Under `gqa` k and v are prepared
+        on the kv heads and copied to the query heads last, as the dense GQA
+        does.
         """
         batch, seq_len = token_ids.shape
-        heads, dhead = self.q_heads, self.dhead
+        heads, kv_heads, dhead = self.q_heads, self.kv_heads, self.dhead
 
         # One call when a memory-parallel controller has fused the pair. The two
         # banks are gathered on the SAME ids and their results are used
@@ -718,13 +764,14 @@ class AMEAttention(nn.Module, AttentionGates):
             q = self.q_bank(token_ids)
             k = self.k_bank(token_ids)
         if self.bank_gate == "confidence":
-            # B1: a row's last H columns are its trust logits, one per head.
-            datt = heads * dhead
+            # B1: a row's last columns are its trust logits, one per head of
+            # its side (H for a query row, kv_heads for a key row).
+            datt, kv_datt = heads * dhead, kv_heads * dhead
             q, q_trust = q[..., :datt], q[..., datt:]
-            k, k_trust = k[..., :datt], k[..., datt:]
+            k, k_trust = k[..., :kv_datt], k[..., kv_datt:]
         q = q.view(batch, seq_len, heads, dhead)
-        k = k.view(batch, seq_len, heads, dhead)
-        v = self.v_proj(x).view(batch, seq_len, heads, dhead)
+        k = k.view(batch, seq_len, kv_heads, dhead)
+        v = self.v_proj(x).view(batch, seq_len, kv_heads, dhead)
 
         if self.bank_gate == "backoff":
             # B3, Gemma 3n's per-layer-embedding mix: every row is averaged with
@@ -785,7 +832,15 @@ class AMEAttention(nn.Module, AttentionGates):
         #   state are fp32.
         q, k = q.to(v.dtype), k.to(v.dtype)
 
-        return (z.transpose(1, 2) for z in (q, k, v))
+        q, k, v = (z.transpose(1, 2) for z in (q, k, v))
+        if kv_heads != heads:
+            # `gqa`, the dense rule (RoPEAttention.forward): everything above
+            # ran on the kv heads; each is now copied to the query heads of its
+            # group, so the kernels, the sink and the diagnostics see
+            # [B, H, n, D] as they do without it.
+            k = repeat_kv(k, heads // kv_heads)
+            v = repeat_kv(v, heads // kv_heads)
+        return q, k, v
 
     def forward(self, x, token_ids):
         if token_ids is None:
@@ -824,13 +879,25 @@ class AMEAttention(nn.Module, AttentionGates):
     # what makes the bias affordable at a real context length (and keeps the
     # slopes differentiable, unlike flash's alibi_slopes argument).
 
+    def _sink(self, name, dtype):
+        """`k_sink` or `v_sink` as `[1, H, 1, D]` in `dtype`: stored per kv
+        head and, under `gqa`, copied to the query heads of each group the way
+        `repeat_kv` copies the keys and values."""
+        sink = getattr(self, name).to(dtype)
+        if self.kv_heads != self.q_heads:
+            # [kv_heads, D] -> [kv_heads, n_rep, D] -> [H, D]: query head h
+            # gets kv head h // n_rep, repeat_kv's order.
+            n_rep = self.q_heads // self.kv_heads
+            sink = sink[:, None, :].expand(-1, n_rep, -1).reshape(-1, self.dhead)
+        return sink.view(1, self.q_heads, 1, self.dhead)
+
     def _with_sink(self, k, v):
         """Prepend the learned sink key/value as kv column 0."""
         if not self.use_sink:
             return k, v, 0
         batch = k.shape[0]
-        k_sink = self.k_sink.to(k.dtype).view(1, self.q_heads, 1, self.dhead)
-        v_sink = self.v_sink.to(v.dtype).view(1, self.q_heads, 1, self.dhead)
+        k_sink = self._sink("k_sink", k.dtype)
+        v_sink = self._sink("v_sink", v.dtype)
         k = torch.cat([k_sink.expand(batch, -1, -1, -1), k], dim=2)
         v = torch.cat([v_sink.expand(batch, -1, -1, -1), v], dim=2)
         return k, v, 1
@@ -969,7 +1036,7 @@ class AMEAttention(nn.Module, AttentionGates):
         # worse than the fp32 accumulation cuBLAS gave the einsum for free.
         # inductor fuses the upcast into the reduction, so no [B, H, n, D] fp32
         # temporary is ever materialised.
-        k_sink = self.k_sink.to(q.dtype).view(1, self.q_heads, 1, self.dhead)
+        k_sink = self._sink("k_sink", q.dtype)
         sink_score = (q.to(torch.float32) * k_sink.to(torch.float32)).sum(-1)
 
         # The merge, written as a LERP rather than as the ratio it comes from.
@@ -991,7 +1058,7 @@ class AMEAttention(nn.Module, AttentionGates):
         # `sink_score` is already fp32 from the reduction above; only `lse_seq`
         # needs the cast, and flex returns it fp32 anyway on every path we use.
         alpha = torch.sigmoid(sink_score - lse_seq.to(torch.float32)).to(out_seq.dtype)
-        v_sink = self.v_sink.to(out_seq.dtype).view(1, self.q_heads, 1, self.dhead)
+        v_sink = self._sink("v_sink", out_seq.dtype)
         # Written as the fused multiply-add rather than torch.lerp: lerp wants
         # its three arguments the same shape, so `v_sink` would be expanded to
         # the full [B, H, n, D] first. This broadcasts instead, and inside
@@ -1139,13 +1206,16 @@ class AMEAttention(nn.Module, AttentionGates):
         """QK^T and AV, the PaLM convention: 2*s*datt each per token forward,
         tripled for the backward pass. Identical to standard attention -- AME's
         saving is the deleted W_Q/W_K matmuls, not the score path. The sink is
-        one more key column, so it adds one to the key count."""
+        one more key column, so it adds one to the key count. `gqa` changes
+        nothing here, as in the dense GQA: the kernel runs q_heads heads on
+        the copied keys and values."""
         keys = seq_len + (1 if self.use_sink else 0)
         return 12 * keys * self.q_heads * self.dhead
 
     def extra_repr(self):
         return (
-            f"vocab_size={self.vocab_size}, q_heads={self.q_heads}, dhead={self.dhead}, "
+            f"vocab_size={self.vocab_size}, q_heads={self.q_heads}, "
+            f"kv_heads={self.kv_heads}, dhead={self.dhead}, "
             f"qk_norm={self.qk_norm}, sink={self.use_sink}, "
             f"alpha_pinned={self.alpha_is_pinned}, beta_pinned={self.beta_is_pinned}, "
             f"bank_gate={self.bank_gate}"

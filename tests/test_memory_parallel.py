@@ -48,10 +48,14 @@ GA = 2  # micro-steps per optimizer step, so accumulation is exercised
 STEPS = 3
 LR = 0.01
 CLIP = 1.0
+# AME's `gqa` (tests/test_ame_gqa.py): two kv heads under the four query heads,
+# so every K bank is half as wide as its Q bank and the fused gather carries a
+# pair of unequal parts.
+GROUPED = dict(kv_heads=HEADS // 2, gqa=True)
 
 
 class ToyBlock(nn.Module):
-    def __init__(self, **gates):
+    def __init__(self, kv_heads=HEADS, **gates):
         super().__init__()
         # sigma = 1, the regime these gates were built in. At the default 1e-4
         # the QK-norm scales a bank row's gradient by 1/|row|, so the banks'
@@ -61,7 +65,7 @@ class ToyBlock(nn.Module):
         self.attention = AMEAttention(
             dmodel=DMODEL,
             q_heads=HEADS,
-            kv_heads=HEADS,
+            kv_heads=kv_heads,
             seq_len=SEQ,
             vocab_size=VOCAB,
             bank_init_std=1.0,
@@ -94,7 +98,8 @@ class ToyAME(nn.Module):
 
 def build_model(dtype=torch.float64, seed=0, **gates):
     """`gates`: AME's attention-gate options (read_gate, output_gate,
-    gate_activation), none by default."""
+    gate_activation), none by default, or GROUPED for grouped keys and
+    values."""
     torch.manual_seed(seed)
     model = ToyAME(**gates)
     return model.to(dtype)
@@ -183,7 +188,8 @@ def named_tensors(model):
 # ---- Tier 2: the hand-managed path is the ordinary path ---------------------
 
 
-def test_toy_model_parameter_equivalence_without_clipping():
+@pytest.mark.parametrize("options", [{}, GROUPED], ids=["mha_shaped", "gqa"])
+def test_toy_model_parameter_equivalence_without_clipping(options):
     """Section 1.4.1, in its strict form: with no clip in the way, the
     hand-managed path must be **bit-identical** to the ordinary one.
 
@@ -193,17 +199,22 @@ def test_toy_model_parameter_equivalence_without_clipping():
     float64 at one rank there is no reduction order for them to disagree about.
     A tolerance here would hide a frozen bank, a dropped micro-step or a
     double-applied weight decay.
+
+    Under `gqa` a layer's K bank is half as wide as its Q bank, and the fused
+    pair hands each bank back at its own width.
     """
     batches = micro_batches()
 
-    baseline = build_model()
+    baseline = build_model(**options)
     train(baseline, batches, clip=None)
 
-    managed = build_model()
+    managed = build_model(**options)
     banks = MemoryParallelController(managed, 1, compute_dtype=torch.float64)
     train(managed, batches, banks=banks, clip=None)
 
     assert len(banks.banks) == 2 * BLOCKS, "not every bank was claimed"
+    k_width = DMODEL // 2 if options else DMODEL
+    assert [bank.width for bank in banks.banks] == [DMODEL, k_width] * BLOCKS
     # The controller fuses q/k by default, so this gate covers the SHIPPING
     # data path. Asserted rather than assumed: if the default ever flips, the
     # section 1.4.1 equivalence would quietly be testing code nobody runs.
@@ -211,7 +222,7 @@ def test_toy_model_parameter_equivalence_without_clipping():
         len(banks.fused_pairs) == BLOCKS
     ), "the equivalence gate is not exercising the fused path"
 
-    before = named_tensors(build_model())
+    before = named_tensors(build_model(**options))
     expected, actual = named_tensors(baseline), named_tensors(managed)
     assert set(expected) == set(actual), (
         f"parameter sets diverged: only baseline "
@@ -552,10 +563,13 @@ def full_width_master(controller, index):
     return torch.cat(slices, dim=1)
 
 
-def _tier3_worker(rank, world_size, port, mem_parallel_size, out_path):
+def _tier3_worker(
+    rank, world_size, port, mem_parallel_size, out_path, options=None, clip=CLIP
+):
     """Results go to a file, not to an mp.Queue: the payload is a few MB of
     tensors and the queue's feeder socket does not survive the spawned process
-    exiting under it."""
+    exiting under it. `options` are build_model's (GROUPED); `clip` is the
+    trajectory's, phase B's."""
     try:
         os.environ["MASTER_ADDR"] = "127.0.0.1"
         os.environ["MASTER_PORT"] = str(port)
@@ -564,7 +578,8 @@ def _tier3_worker(rank, world_size, port, mem_parallel_size, out_path):
         os.environ["LOCAL_RANK"] = str(rank)
         dist.init_process_group("gloo", rank=rank, world_size=world_size)
 
-        model = build_model()  # identical on every rank under one seed
+        # identical on every rank under one seed
+        model = build_model(**(options or {}))
         banks = MemoryParallelController(
             model, mem_parallel_size, compute_dtype=torch.float64
         )
@@ -596,7 +611,7 @@ def _tier3_worker(rank, world_size, port, mem_parallel_size, out_path):
         # Phase B: the same schedule from scratch, three full steps.
         banks.zero_grad()
         model.zero_grad(set_to_none=True)
-        norms = train(model, batches, banks=banks)
+        norms = train(model, batches, banks=banks, clip=clip)
         losses = train.last_losses
         masters = [full_width_master(banks, i).clone() for i in range(len(banks.banks))]
 
@@ -612,6 +627,8 @@ def _tier3_worker(rank, world_size, port, mem_parallel_size, out_path):
                     "slice_width": banks.banks[0].slice_width,
                     "dp_size": banks.dp_size,
                     "n_banks": len(banks.banks),
+                    # (q width, k width) of every pair the forward fused
+                    "pair_widths": [(p.q.width, p.k.width) for p in banks.fused_pairs],
                 },
                 out_path,
             )
@@ -627,7 +644,14 @@ def _tier3_worker(rank, world_size, port, mem_parallel_size, out_path):
             dist.destroy_process_group()
 
 
-def run_tier3(world_size, mem_parallel_size, tmp_path, wrong_divisor=False):
+def run_tier3(
+    world_size,
+    mem_parallel_size,
+    tmp_path,
+    wrong_divisor=False,
+    options=None,
+    clip=CLIP,
+):
     from conftest import spawn_on_free_port
 
     out = str(tmp_path / f"tier3_mp{mem_parallel_size}_{int(wrong_divisor)}.pt")
@@ -637,7 +661,7 @@ def run_tier3(world_size, mem_parallel_size, tmp_path, wrong_divisor=False):
     try:
         spawn_on_free_port(
             _tier3_worker,
-            lambda port: (world_size, port, mem_parallel_size, out),
+            lambda port: (world_size, port, mem_parallel_size, out, options, clip),
             world_size,
         )
     finally:
@@ -718,6 +742,51 @@ def test_loss_trajectory_coincides_across_mem_parallel_size(
     for i, (want, got) in enumerate(zip(reference["masters"], sharded["masters"])):
         worst = (want - got).abs().max().item()
         assert worst <= 1e-12, f"bank {i} master differs by {worst:.3e} after 3 steps"
+
+
+@pytest.mark.parametrize("mem_parallel_size", [2, 4])
+def test_grouped_banks_shard_like_unsharded_ones(mem_parallel_size, tmp_path):
+    """The two Tier 3 gates above on a grouped model, whose K banks are half as
+    wide as their Q banks: the gradient at full width, the losses and the
+    masters at mem_parallel_size 2 and 4 are those of unsharded banks. At 4 a K
+    slice is half a head, so nothing may rely on a slice holding whole heads.
+
+    No clip in the trajectory, unlike the gate above. The joint norm is summed
+    in fp32 (Trainer.clip_gradient), so resharding can change the clip
+    coefficient in its last bit, which alone moves the masters by up to 3e-7 in
+    three steps. That happens for banks of either shape, at seeds where the sum
+    rounds the other way (six seeds tried, 2026-12-15), and would hide what this
+    test is about. The gradient is compared before the clip."""
+    reference = run_tier3(4, 1, tmp_path, options=GROUPED, clip=None)
+    sharded = run_tier3(4, mem_parallel_size, tmp_path, options=GROUPED, clip=None)
+
+    assert reference["pair_widths"] == sharded["pair_widths"]
+    assert (
+        sharded["pair_widths"] == [(DMODEL, DMODEL // 2)] * BLOCKS
+    ), "the gate is not exercising fused pairs of unequal widths"
+    assert reference["n_banks"] == sharded["n_banks"] == 2 * BLOCKS
+
+    for i, (want, got) in enumerate(zip(reference["grads"], sharded["grads"])):
+        assert want.shape == got.shape == (VOCAB, DMODEL // (1 + i % 2))
+        assert want.abs().max() > 0, f"bank {i} gradient was all zero"
+        worst = (want - got).abs().max().item()
+        assert worst <= 1e-14, (
+            f"bank {i}: gradient differs by {worst:.3e} at mem_parallel_size "
+            f"{mem_parallel_size}"
+        )
+    for step, (a, b) in enumerate(zip(reference["losses"], sharded["losses"])):
+        assert abs(a - b) <= 1e-12 * max(1.0, abs(a)), (
+            f"loss diverged at step {step}: mp=1 {a!r} vs "
+            f"mp={mem_parallel_size} {b!r}"
+        )
+    start = named_tensors(build_model(**GROUPED))
+    names = [
+        f"blocks.{b}.attention.{w}_bank.weight" for b in range(BLOCKS) for w in "qk"
+    ]
+    for name, want, got in zip(names, reference["masters"], sharded["masters"]):
+        assert not torch.equal(want, start[name]), f"{name} never moved"
+        worst = (want - got).abs().max().item()
+        assert worst <= 1e-12, f"{name} differs by {worst:.3e} after 3 steps"
 
 
 def _forward_worker(rank, world_size, port, mem_parallel_size, queue):
@@ -960,13 +1029,17 @@ def test_an_fp32_accumulator_beats_a_bf16_one_on_duplicate_token_ids():
 # ---- D2: fusing the q/k pair is a data-path change only -------------------
 
 
-def _fused_vs_unfused_worker(rank, world_size, port, mem_parallel_size, out_path):
+def _fused_vs_unfused_worker(
+    rank, world_size, port, mem_parallel_size, out_path, options
+):
     """The fused pair must be bit-identical to the unfused banks.
 
     It batches two gathers, two all-to-alls and two permutes into one of each.
     The all-to-all layout is where that can go wrong: the pair is carried as one
     `[mp*n, 2*width/mp]` buffer, and reassembling it in the wrong order silently
-    swaps q with k, or interleaves heads. Both still train.
+    swaps q with k, or interleaves heads. Both still train. A grouped layer's
+    pair is `[mp*n, (q_width + k_width)/mp]` with unequal parts, a layout of its
+    own, so it is checked on its own.
     """
     try:
         os.environ.update(
@@ -981,7 +1054,7 @@ def _fused_vs_unfused_worker(rank, world_size, port, mem_parallel_size, out_path
 
         results = {}
         for tag, fuse in (("unfused", False), ("fused", True)):
-            model = build_model()
+            model = build_model(**options)
             banks = MemoryParallelController(
                 model, mem_parallel_size, compute_dtype=torch.float64, fuse_qk=fuse
             )
@@ -1032,13 +1105,16 @@ def _fused_vs_unfused_worker(rank, world_size, port, mem_parallel_size, out_path
             dist.destroy_process_group()
 
 
+@pytest.mark.parametrize("options", [{}, GROUPED], ids=["mha_shaped", "gqa"])
 @pytest.mark.parametrize("mem_parallel_size", [1, 2, 4])
-def test_fusing_the_qk_pair_changes_nothing(mem_parallel_size, tmp_path):
+def test_fusing_the_qk_pair_changes_nothing(mem_parallel_size, options, tmp_path):
     from conftest import spawn_on_free_port
 
     out = str(tmp_path / f"fused_mp{mem_parallel_size}.pt")
     spawn_on_free_port(
-        _fused_vs_unfused_worker, lambda port: (4, port, mem_parallel_size, out), 4
+        _fused_vs_unfused_worker,
+        lambda port: (4, port, mem_parallel_size, out, options),
+        4,
     )
     payload = torch.load(out, weights_only=False)
     if payload["status"] == "error":
