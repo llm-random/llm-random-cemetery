@@ -442,6 +442,20 @@ def test_a_task_that_fails_leaves_the_others_and_is_tried_twice(
     assert not os.path.exists(downstream.record_path(export, "toy/0"))
 
 
+def test_a_write_that_fails_leaves_the_old_file_and_no_other(tmp_path):
+    path = str(tmp_path / "downstream" / "toy_0shot.json")
+    with downstream._replacing(path) as temporary:
+        with open(temporary, "w") as f:
+            f.write("old")
+    with pytest.raises(OSError, match="no space"):
+        with downstream._replacing(path) as temporary:
+            with open(temporary, "w") as f:
+                f.write("ne")
+            raise OSError("no space")
+    assert os.listdir(os.path.dirname(path)) == ["toy_0shot.json"]
+    assert open(path).read() == "old"
+
+
 def test_a_quick_look_leaves_nothing(export, toy_tasks, monkeypatch):
     monkeypatch.setattr(downstream, "log_to_wandb", pytest.fail)
     values, errors = downstream.evaluate_export(export, toy_tasks, "cpu", limit=2)

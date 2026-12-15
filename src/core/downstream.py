@@ -31,6 +31,7 @@ import os
 import re
 import sys
 import time
+import uuid
 
 logger = logging.getLogger(__name__)
 
@@ -153,10 +154,16 @@ def read_record(export, name):
 
 @contextlib.contextmanager
 def _replacing(path):
-    """A temporary name to write to; the finished file then takes `path`'s place."""
+    """A temporary name to write to; the finished file then takes `path`'s place. The
+    name is new each time, since two jobs may score one model at once."""
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    yield path + ".tmp"
-    os.replace(path + ".tmp", path)
+    temporary = f"{path}.{uuid.uuid4().hex[:8]}.tmp"
+    try:
+        yield temporary
+        os.replace(temporary, path)
+    finally:
+        with contextlib.suppress(FileNotFoundError):
+            os.remove(temporary)
 
 
 def _sample_lines(samples):
