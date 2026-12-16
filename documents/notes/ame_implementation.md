@@ -8,10 +8,10 @@ models); their results and decisions are
 followed, from 2026-11-27 to 11-30 ([ame_attention_gate.md](ame_attention_gate.md)): their
 winner, `Aelem_sig`, joined the standard AME model (Maciej, 2026-12-01): recipe v5, on
 `ame_main` since 2026-12-07 (PR #207). Two variants with half of dense's KV cache, `gqa` and
-`gqka`, are on branch `ame_kv`; their first runs are queued
-([below](#grouped-heads-half-of-denses-kv-cache)). So are the runs that measure what the size
-of the memory banks is worth, `bank_dhead` on branch `ame_bank_width`
-([below](#bank-width-query-and-key-vectors-of-another-length)).
+`gqka`, are on branch `ame_kv`; in their first runs, at h12 and h16, half the cache cost about
+0.02 in loss ([below](#result-half-the-cache-costs-about-002-2026-12-16)). The runs that
+measure what the size of the memory banks is worth, `bank_dhead` on branch `ame_bank_width`,
+are training ([below](#bank-width-query-and-key-vectors-of-another-length)).
 Only the synthetic Stage 0 test of the mechanism has never run
 ([open item 1](#open-items-in-the-order-they-matter)).
 The throughput record is [ame_optimization_report.md](ame_optimization_report.md).
@@ -324,12 +324,12 @@ says it hurts, so it is not planned.
 
 ## Grouped heads: half of dense's KV cache
 
-**Two variants on branch `ame_kv`, not merged; their
-[first runs](#first-runs-h12-and-h16-on-lem) were submitted on 2026-12-15** (Maciej). AME
-caches no keys, but the standard model has twice dense's value heads, so it caches as many
-bytes per token as our GQA dense model. Both variants give the values the config's
-`kv_heads` = H/2, by the dense rule: query heads 2g and 2g+1 read value head g. The cache is
-then half of dense's. They differ in the keys:
+**Two variants on branch `ame_kv`, asked for by Maciej on 2026-12-15, not merged. In their
+[first runs](#result-half-the-cache-costs-about-002-2026-12-16) half the cache costs about 0.02
+in loss, and `gqka` is no better than `gqa`.** AME caches no keys, but the standard model has
+twice dense's value heads, so it caches as many bytes per token as our GQA dense model. Both
+variants give the values the config's `kv_heads` = H/2, by the dense rule: query heads 2g and
+2g+1 read value head g. The cache is then half of dense's. They differ in the keys:
 
 - **`attention.ame.gqa: true`** groups the keys with the values. AME then has the dense
   model's numbers of query, key and value heads.
@@ -403,10 +403,10 @@ with the standard AME model and with dense. The LR is the standard model's best 
 
 | Config, `configs/ame_kv/` | GPUs | Steps (tokens) | Limit | Job | W&B | State | `final_ce` |
 |---|---|---|---|---|---|---|---:|
-| `ame_gqa_h12` | 1 | 3815 (4B) | 7 h | 6609552 | | queued | |
-| `ame_gqka_h12` | 1 | 3815 (4B) | 7 h | 6609553 | | queued | |
-| `ame_gqa_h16_4gpu` | 4 | 7630 (8B) | 8 h | 6609554 | | queued | |
-| `ame_gqka_h16_4gpu` | 4 | 7630 (8B) | 8 h | 6609555 | | queued | |
+| `ame_gqa_h12` | 1 | 3815 (4B) | 7 h | 6609552 | `0tr5d8zk` | finished | 3.1289 |
+| `ame_gqka_h12` | 1 | 3815 (4B) | 7 h | 6609553 | `oqir5gzy` | finished | 3.1465 |
+| `ame_gqa_h16_4gpu` | 4 | 7630 (8B) | 8 h | 6609554 | `8qox0xs1` | finished | 2.8750 |
+| `ame_gqka_h16_4gpu` | 4 | 7630 (8B) | 8 h | 6609555 | `v9310pxn` | finished | 2.8594 |
 
 **Compared with,** by `final_ce` and by the train loss paired over the last 500 steps (the same
 seed, data order and steps); within ±0.022 is a tie:
@@ -428,7 +428,35 @@ seed, data order and steps); within ±0.022 is a tie:
 - **Submitted 2026-12-15 20:50,** after LEM's Slurm came back up: the local half with the
   secrets unset, the clones checked, the W&B key over stdin. LEM lost GitHub halfway, so two
   clones were made on the laptop and copied over. At 20:50 all four waited on the partition's
-  GPU cap (`QOSGrpGRES`, 128 of 128).
+  GPU cap (`QOSGrpGRES`, 128 of 128). They started at 02:50–02:58 and finished in 4.3–4.8 h.
+- **On LEM,** in each run's cemetery clone: the final checkpoint at `checkpoint/<job>/0/` and
+  the fp32 export at `export/<job>/0/`.
+
+#### Result: half the cache costs about 0.02 (2026-12-16)
+
+New model − reference, the train loss paired over the last 500 steps; positive means the new
+model is worse, and within ±0.022 is a tie. One seed per run.
+
+| | h12 `gqa` | h12 `gqka` | h16 `gqa` | h16 `gqka` | AME v5, h12 / h16 |
+|---|---:|---:|---:|---:|---:|
+| vs AME v5, twice the cache | +0.014 | **+0.029** | +0.021 | +0.007 | |
+| vs dense at the standard LR | +0.056 | +0.071 | +0.021 | +0.007 | +0.042 / 0.000 |
+| vs dense at its best LR | +0.075 | +0.091 | +0.065 | +0.050 | +0.062 / +0.044 |
+| median s/step, LEM | 3.89 | 3.97 | 1.80 | 1.92 | not run there |
+| peak memory per GPU, GiB | 67.2 | 72.2 | 43.5 | 46.2 | 73.0 / 46.8 |
+
+- **Half the cache is worse in all four runs,** by 0.018 on average: `gqa` +0.017, `gqka`
+  +0.018. Only `gqka` at h12 is outside the tie band. Each reference is a single run, the best
+  of nine in the gate screens, so part of the gap may be its luck.
+- **Separate keys show no gain.** `gqka` − `gqa` is +0.015 at h12 and −0.014 at h16: opposite
+  signs, both ties. `gqa` is then the better buy: half the K bank, 2% and 6% less time per step,
+  and 5.0 and 2.7 GiB less memory per GPU.
+- **Dense stays ahead.** At its best LR it leads the variants by 0.05 to 0.09 with twice their
+  cache, and AME v5 by 0.062 and 0.044 with the same cache. AME's banks train without weight
+  decay, dense's `W_Q` and `W_K` with it.
+- **The curves are calm.** At h16 both gaps to v5 are level from the second quarter on. At h12
+  the variants start slower (+0.070 and +0.144 over the first quarter) and are nearly level by
+  the third. The only loss spike is four steps at 280–283, in `gqa` at h12.
 
 ## Bank width: query and key vectors of another length
 
