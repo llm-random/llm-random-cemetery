@@ -1,23 +1,8 @@
 # GDN-2 baseline for AME: plan
 
-**Status (2026-12-16):** stopped at step 1 of the [implementation plan](#implementation-plan). The kernel gate failed on the H100 (entropy job 53808): the fp32 checks passed, but with bf16 inputs the kernel does not compile there. Nothing of step 2 or later was built. How to go on is Maciej's choice, [below](#decision-needed-how-to-go-on-after-the-failed-gate).
+**Status (2026-12-16):** step 1's kernel gate runs again (entropy job 54020, queued). It failed on the H100 the first time (job 53808): with bf16 inputs, 13 of the kernel's 213 variants do not compile there. Maciej chose to leave those 13 out ([decision 10](#decisions)). If the gate passes, steps 2 to 10 follow. Nothing of them is built yet.
 
 AME needs a baseline from the sub-quadratic family it competes with. This plan builds Gated DeltaNet-2 (GDN-2; Hatamizadeh, Choi, Kautz, arXiv 2605.22791) as an attention type of the H-balanced model, alone and mixed with dense or AME layers, and tests it on the CPU and on GPUs. The training runs and the comparison come after it ([after this plan](#after-this-plan)).
-
-## Decision needed: how to go on after the failed gate
-
-On an H100, fla-core 0.6.1 tries 213 variants of its kernels and keeps the fastest of each kernel. For bf16 inputs, our Triton 3.3.1 cannot compile 13 of them: the 8-warp variants (8 groups of 32 threads per block) of the two kernels that carry the state from chunk to chunk. One such variant stops the run. An A100 and a 4090 are not affected. The evidence is in the [record of 12-16](#records).
-
-| # | Option | What is known | Price |
-|---|---|---|---|
-| 1 | **Keep fla 0.6.1 and Triton 3.3.1, leave out those 13 variants** (recommended) | The other 200 compile for an H100, at the h12, h16 and h20 head counts. fla 0.5.1 to 0.6.0 had no 8-warp variants in these two kernels. Not run on an H100 in bf16 yet | A few lines where our layer imports fla. They change which variants are tried, not what is computed |
-| 2 | Keep both, give the kernel fp32 inputs | Passed on the H100 in this job. Speed and memory there are not measured | Most of the kernel's tensors take twice the memory, and every call needs casts |
-| 3 | Keep both, compile as for an A100 (`TRITON_OVERRIDE_ARCH=sm80` in the job) | All 213 variants compile. Not run on an H100 | It applies to every Triton kernel in the process, `torch.compile`'s too. The H100's own matrix instructions go unused |
-| 4 | fla-core 0.6.0 | Only 2 and 4 warps in these two kernels. Whether all of it compiles was not checked | 0.6.1 reorganized the GDN-2 kernels and changed the shared ones, so every check starts again |
-| 5 | A newer Triton in its own environment | torch 2.7.1 requires exactly 3.3.1, so torch changes too. fla recommends 3.9.0, and refuses to run a related kernel on this GPU with 3.4.0 to 3.7.0 because its results are wrong. Not checked | GDN-2 would train on other software than the dense and AME runs it is compared with |
-| 6 | The recurrence in chunks, in plain PyTorch | Nothing written or measured | The most work, and probably a slower layer |
-
-**Recommendation: option 1,** with option 2 as the fallback. The gate runs again first, on one H100, for about 0.3 GPU-hours, with two additions. It compares every variant the tuner can pick, not only the ones it picked, because a training job may pick others. And it keeps the compiler's own message. If it passes, steps 2 to 10 go on as planned.
 
 ## Decisions
 
@@ -32,6 +17,7 @@ On an H100, fla-core 0.6.1 tries 213 variants of its kernels and keeps the faste
 | 7 | Hybrids built: GDN-2 + dense 3:1 and GDN-2 + AME 3:1 (`every_4th`). The 1:1 layouts get a `dff` below but no config | default |
 | 8 | The kernel is `chunk_gdn2` from `fla-core` 0.6.1, read from a hash-pinned folder on `PYTHONPATH`. This plan does not touch `pixi.toml`, `pixi.lock` or any cluster environment | default |
 | 9 | Recipe configs are LEM configs, parallel to `configs/standard/`. Tests and smokes run on entropy | default |
+| 10 | fla 0.6.1 and Triton 3.3.1 stay. The 8-warp variants of fla's two state kernels are left out, because Triton cannot compile them for bf16 inputs on an H100 ([record of 12-16](#records)) | Maciej, 2026-12-16 |
 
 "default" is my choice, not yet confirmed. Change the row before running the goal.
 
@@ -321,7 +307,24 @@ One entry per step: date, commit, what was measured, what departed from the plan
   The fp32 and A100 rows agree with the real GPUs, where both passed. This check shows that a variant compiles, not that its results are right.
 - **Where it comes from.** fla 0.6.1 added these 8-warp variants; 0.5.1 to 0.6.0 had 2 and 4 warps in both kernels. Triton had the same assertion for bf16 with 8 warps on H100s before ([triton#5609](https://github.com/triton-lang/triton/issues/5609), closed in February 2025).
 - **Upstream reports that touch this kernel,** read on 12-16. [fla#1404](https://github.com/fla-org/flash-linear-attention/pull/1404), open: after an extremely large decay, later decays in the same chunk come out wrong. The probe draws only small decays, so step 8 should add a case with large ones. [fla#2109](https://github.com/fla-org/flash-linear-attention/pull/2109), fixed after 0.6.1: one term of the decay's gradient is summed in bf16. [fla#2074](https://github.com/fla-org/flash-linear-attention/issues/2074), open: a user reports silently wrong fine-tuning with fla 0.6.1 on an H100, through the v1 kernel and with Triton 3.6.0; the one attempt to reproduce it, on another GPU, found nothing.
+- **The options, and the choice.** fla tries the 213 variants and keeps the fastest of each kernel; one that fails like this stops the run. Maciej chose option 1 on 12-16, with option 2 as the fallback if the gate fails again:
+
+  | # | Option | What was known | Price |
+  |---|---|---|---|
+  | 1 | **Keep fla 0.6.1 and Triton 3.3.1, leave out those 13 variants (chosen)** | The other 200 compile for an H100, at the h12, h16 and h20 head counts. fla 0.5.1 to 0.6.0 had no 8-warp variants in these two kernels. Not run on an H100 in bf16 yet | A few lines where our layer imports fla. They change which variants are tried, not what is computed |
+  | 2 | Keep both, give the kernel fp32 inputs | Passed on the H100 in this job. Speed and memory there are not measured | Most of the kernel's tensors take twice the memory, and every call needs casts |
+  | 3 | Keep both, compile as for an A100 (`TRITON_OVERRIDE_ARCH=sm80` in the job) | All 213 variants compile. Not run on an H100 | It applies to every Triton kernel in the process, `torch.compile`'s too. The H100's own matrix instructions go unused |
+  | 4 | fla-core 0.6.0 | Only 2 and 4 warps in these two kernels. Whether all of it compiles was not checked | 0.6.1 reorganized the GDN-2 kernels and changed the shared ones, so every check starts again |
+  | 5 | A newer Triton in its own environment | torch 2.7.1 requires exactly 3.3.1, so torch changes too. fla recommends 3.9.0, and refuses to run a related kernel on this GPU with 3.4.0 to 3.7.0 because its results are wrong. Not checked | GDN-2 would train on other software than the dense and AME runs it is compared with |
+  | 6 | The recurrence in chunks, in plain PyTorch | Nothing written or measured | The most work, and probably a slower layer |
+
 - GPU-hours used: 1.16 of 8.
+
+**Step 1, 2026-12-16: the gate again, without those variants** (entropy job 54020, one H100, queued at 14:12).
+
+- The probe takes the 8-warp variants of the two state kernels out of the tuner's list before the first call. The other 200 compile for an H100 on the laptop.
+- Two additions. At the head counts of h12, h16 and h20 it compares every remaining variant with the token loop, not only the ones the tuner picked, because a training job may pick others. And it keeps the compiler's own message.
+- The branch was brought up to date with `ame_main` (merge `a02e17cf`), which now scores every training on downstream tasks, and the test baseline is measured again on that commit.
 
 ### Validation
 
