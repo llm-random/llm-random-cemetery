@@ -5,7 +5,7 @@ A trained model's scores on standard benchmarks, through EleutherAI's lm-eval. C
 as lm-eval sees it). Asked for by Maciej on 2026-12-15.
 
 Status (2026-12-16): built and tested on branch `downstream_eval`, not merged into `ame_main` yet. The
-baselines' scores are coming in: [first results](#first-results-ame-is-far-behind-dense-on-lambada).
+baselines are scored: [first results](#first-results-ame-falls-behind-where-the-context-matters).
 
 There is one evaluator, started in two ways:
 
@@ -126,30 +126,44 @@ during training. Within each run the score was regressed on the held-out loss, b
 
   WinoGrande stays at chance for models of this size.
 
-## First results: AME is far behind dense on LAMBADA
+## First results: AME falls behind where the context matters
 
-The standard baselines (AME v4, dense v3; one run each). At h12, where all of `fast` is scored, AME keeps
-up with dense on everything but LAMBADA and, by 2 points, BLiMP:
+The standard baselines (AME v4, dense v3), one run per model and column; dense h20 on 4 GPUs was run
+twice. Scored on LEM, 2026-12-16; the numbers are also in each run's W&B record.
 
-| h12 | loss | `hellaswag/0` | `arc_easy/0` | `lambada_openai/0` | `piqa/0` | `sciq/0` | `blimp/0` |
-|---|---|---|---|---|---|---|---|
-| AME `b4jgmwco` | 3.145 | 31.5% | 53.5% | **12.0%** | 63.5% | 75.7% | 76.4% |
-| dense `m8iemgcw` | 3.066 | 31.4% | 54.0% | **22.6%** | 62.2% | 76.0% | 78.4% |
-
-LAMBADA at every size. The last column is AME's distance from the line through the seven dense runs,
-which gain 3.35 points per −0.1 nat of loss and scatter around it by 0.8:
-
-| | Loss, AME / dense | AME | dense | Gap | What the loss gap explains | AME off the dense line |
+| AME / dense, % | h12 | h16 | h16, 4 GPUs | h20 | h20, 4 GPUs | AME − dense, mean |
 |---|---|---|---|---|---|---|
-| h12 | 3.145 / 3.066 | 12.0% | 22.6% | **−10.6** | −2.6 | −8.0 |
-| h16 | 2.886 / 2.847 | 16.8% | 29.1% | **−12.3** | −1.3 | −11.8 |
-| h16, 4 GPUs | 2.885 / 2.843 | 17.2% | 29.4% | **−12.2** | −1.4 | −11.5 |
-| h20 | 2.691 / 2.655 | 23.5% | 36.3% | **−12.7** | −1.2 | −11.7 |
-| h20, 4 GPUs | 2.693 / 2.641 | 23.4% | 38.0% | **−14.6** | −1.8 | −11.8 |
+| loss | 3.145 / 3.066 | 2.886 / 2.847 | 2.885 / 2.843 | 2.691 / 2.655 | 2.693 / 2.641, 2.653 | +0.048 |
+| `lambada_openai/0` | 12.0 / 22.6 | 16.8 / 29.1 | 17.2 / 29.4 | 23.5 / 36.3 | 23.4 / 38.0, 36.3 | **−12.3** |
+| `blimp/0` | 76.4 / 78.4 | 79.8 / 81.5 | 80.7 / 81.3 | 81.8 / 82.1 | 81.1 / 82.4, 82.1 | −1.2 |
+| `hellaswag/0` | 31.5 / 31.4 | 37.6 / 36.7 | 37.5 / 36.5 | 44.4 / 43.9 | 44.4 / 44.9, 43.9 | +0.5 |
+| `arc_easy/0` | 53.5 / 54.0 | 61.5 / 59.0 | 60.7 / 59.1 | 64.9 / 64.2 | 65.4 / 64.8, 63.5 | +1.1 |
+| `piqa/0` | 63.5 / 62.2 | 66.5 / 66.0 | 66.1 / 65.0 | 68.7 / 69.1 | 69.4 / 68.8, 67.9 | +0.7 |
+| `sciq/0` | 75.7 / 76.0 | 78.9 / 79.1 | 80.2 / 78.6 | 83.3 / 85.0 | 82.7 / 87.0, 84.7 | −0.8 |
+| `arc_challenge/0` | 20.7 / 22.3 | 24.2 / 24.7 | 25.0 / 25.7 | 28.5 / 28.9 | 29.9 / 27.8, 28.8 | −0.3 |
+| `openbookqa/0` | 20.6 / 19.6 | 22.2 / 21.6 | 21.6 / 21.6 | 23.8 / 24.8 | 26.0 / 24.0, 25.6 | +0.4 |
+| `social_iqa/0` | 34.7 / 36.7 | 38.6 / 37.9 | 37.2 / 36.9 | 39.8 / 39.8 | 39.7 / 40.7, 40.4 | −0.4 |
+| `winogrande/0` | 50.9 / 50.9 | 50.9 / 50.6 | 51.6 / 51.0 | 53.3 / 53.6 | 53.0 / 51.3, 52.2 | +0.4 |
+| `hellaswag/5` | 31.2 / 31.7 | 36.6 / 36.5 | 36.8 / 36.4 | 44.2 / 43.9 | 43.3 / 44.4, 44.0 | −0.1 |
+| `arc_easy/5` | 49.7 / 53.2 | 57.4 / 59.3 | 57.9 / 59.1 | 63.4 / 65.8 | 63.5 / 66.5, 65.6 | **−2.3** |
+| `piqa/5` | 62.7 / 62.2 | 65.9 / 66.0 | 65.8 / 66.2 | 69.0 / 69.6 | 68.6 / 68.9, 68.2 | −0.1 |
+| `sciq/5` | 72.5 / 76.5 | 81.4 / 81.3 | 79.7 / 83.9 | 83.3 / 89.0 | 84.6 / 89.7, 89.9 | **−3.8** |
+| `arc_challenge/5` | 21.4 / 21.3 | 25.3 / 26.3 | 25.0 / 25.7 | 31.0 / 31.5 | 29.7 / 32.4, 30.3 | −0.7 |
+| `openbookqa/5` | 18.2 / 18.8 | 21.6 / 20.2 | 22.8 / 21.0 | 25.2 / 26.0 | 25.6 / 24.4, 24.2 | +0.6 |
+| `social_iqa/5` | 35.1 / 37.0 | 38.2 / 39.2 | 38.3 / 38.4 | 39.3 / 40.9 | 39.5 / 40.3, 41.2 | −1.2 |
+| `winogrande/5` | 52.2 / 52.6 | 51.2 / 53.0 | 50.8 / 53.0 | 53.5 / 54.5 | 51.2 / 53.3, 52.2 | −1.3 |
 
-- AME h20 scores what dense h12 does, although its loss is 0.37 nats lower.
-- Split by where the answer, the passage's last word, was seen before (h20, 1 GPU; the other pairs have
-  the same pattern):
+- **Level with dense on every question task without examples,** −0.8 to +1.1 points on average, although
+  AME's loss is 0.04–0.08 nats higher.
+- **Far behind on LAMBADA, in every pair.** The loss gap explains 1 to 3 of the 11–14 points: the seven
+  dense runs (these six and `pc13v40d`, h12 at 2⁻⁷) gain 3.35 points per −0.1 nat and scatter around that
+  line by 0.8, and AME lies 8 to 12 points below it. AME h20 scores what dense h12 does, although its
+  loss is 0.37 nats lower.
+- **Examples in the context help AME less, in every pair.** Over the eight tasks with a 5-shot version,
+  five examples change dense by +0.9 points on average and AME by −0.4. The difference is largest on
+  ARC-easy (3.5 points, every pair) and SciQ (3.0, every pair but h16 on one GPU).
+- Where LAMBADA is lost: the questions split by where the answer, the passage's last word, was seen before
+  (h20, 1 GPU; the other pairs have the same pattern):
 
   | The answer | Questions | AME | dense | AME / dense |
   |---|---|---|---|---|
@@ -163,6 +177,8 @@ which gain 3.35 points per −0.1 nat of loss and scatter around it by 0.8:
 - **A likely reason, not proven:** an AME attention score depends only on the two token ids, the tokens
   right before them (the shift) and the distance. A head can look up what followed this word before. It
   cannot look for a word by what the passage is about, which is what most of LAMBADA asks for.
+- **Not scored yet:** AME v5, the standard since 2026-12-07 (v4 and the read gate). Its two runs,
+  `f61hxi18` (h12) and `apwaw6a9` (h16), are on entropy's H100 node, where job 53904 waits for a GPU.
 
 ## How a model is scored
 
@@ -190,10 +206,12 @@ Weights and sums are fp32, matrix products on the GPU are TF32. Measured on the 
 
 ### Cost
 
-- `fast` takes about 6 minutes at h12 on an A100, and 4 of them are BLiMP: not the GPU but lm-eval's
-  own work on 67,000 sentence pairs, and 67 look-ups on the Hugging Face hub.
-- `full` adds 6–7 minutes at h12, over half of them 5-shot HellaSwag.
-- The first evaluation on a cluster also downloads the data.
+- `fast` takes 2.6 minutes at h12 on an H100. 95 seconds of them are BLiMP: not the GPU but lm-eval's own
+  work on 67,000 sentence pairs.
+- `full` adds about 5 minutes at h12 and 8 at h20, half of them 5-shot HellaSwag.
+- The first evaluation on a cluster also downloads the data. After that it is read from disk and the
+  Hugging Face hub is not asked, so many jobs can score at once. (lm-eval alone asks the hub each time:
+  879 requests and two minutes for BLiMP. With 16 jobs at once on LEM, 2026-12-16, the hub refused one.)
 - Memory is no concern: 12 GB at the most at h12.
 
 ## After training
@@ -224,7 +242,9 @@ The numbers go into the finished run's summary through the public API. Reopening
 |---|---|
 | `ScoringLM` against lm-eval's own Hugging Face wrapper, on Pythia-70m: all 18 entries of `full`, 40 questions per task (BLiMP: per phenomenon), 7,560 requests | the same scores, and the same greedy answer to every request. Log-likelihoods differ by at most 0.023, the rounding of that model's fp32 logits (up to 1,086 in size): both wrappers are equally far from a float64 reference |
 | AME h12 (`b4jgmwco`) on 1,000 LAMBADA passages: the evaluator (reference kernel, padded batches) against plain forwards of one passage at a time with flex | no answer differs; the largest change of a log-likelihood is 1.6e-5. Dense h12 the same, 2.6e-5 |
-| A real Slurm job in small (entropy, A100; a 200-step h4 AME, otherwise as `configs/standard`) | trained, exported, then scored itself on `fast` in 7 minutes: six columns in the run's own W&B record beside `final_ce`, its history intact, job status the training's |
+| A real Slurm job in small (entropy, A100; a 200-step h4 AME, otherwise as `configs/standard`) | trained, exported, then scored itself on `fast`: six columns in the run's own W&B record beside `final_ce`, its history intact, job status the training's |
+| The baselines on LEM (GPU jobs, 2026-12-16) | `full` scored and logged: 18 new columns in each run, `final_ce` and the rest of the record untouched |
+| All 18 entries of `full` with the Hugging Face hub made unreachable, and four tasks with no data on disk | the first reads everything from disk, the second downloads what is missing |
 | W&B: 12 finished scratch runs of 400–900 metrics, written to 7–330 s after their end | every write kept, no metric lost, visible after at most 63 s |
 | The whole CPU test suite, with the new code (4297a6ce, 2026-12-15) | 982 tests pass |
 | `tests/test_downstream.py` | the arithmetic against unbatched forwards and against lm-eval's wrapper on a random model; the suites against lm-eval's task files; files, reuse, failures, W&B, finding a model; `exp.job` run under bash with stand-ins for Slurm; a tiny run trained, exported and scored |
