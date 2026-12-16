@@ -13,7 +13,7 @@ winner, `Aelem_sig`, joined the standard AME model (Maciej, 2026-12-01): recipe 
 memory banks is worth was measured with `bank_dhead` on branch `ame_bank_width`: little. From
 half to twice the standard width the loss falls by 0.02 at both sizes
 ([below](#result-the-bank-size-moves-the-loss-little-2026-12-16)). Two runs with banks four
-times as wide are queued since 2026-12-16.
+times as wide are training since 2026-12-16.
 Only the synthetic Stage 0 test of the mechanism has never run
 ([open item 1](#open-items-in-the-order-they-matter)).
 The throughput record is [ame_optimization_report.md](ame_optimization_report.md).
@@ -465,7 +465,7 @@ model is worse, and within ±0.022 is a tie. One seed per run.
 **An option on branch `ame_bank_width` (cut from `ame_kv`), asked for by Maciej on 2026-12-15,
 not merged. In its [first runs](#result-the-bank-size-moves-the-loss-little-2026-12-16) the
 size of the banks moves the loss little: from width 32 to 128, four times the bank parameters,
-it falls by 0.018 at h12 and by 0.019 at h16. Two runs at width 256 are queued since
+it falls by 0.018 at h12 and by 0.019 at h16. Two runs at width 256 are training since
 2026-12-16.**
 `attention.ame.bank_dhead` is the length of a query and a key vector; unset, it is `dhead`, 64.
 The values keep their 64 channels. The question: how much does the size of the memory banks
@@ -527,8 +527,8 @@ at 2⁻⁶, not re-tuned for the width.
 | `ame_qk32_h12` | 32 | 1 | 3815 (4B) | 32 | 7 h | 6610857 | `ap0107hf` | finished | 3.1348 |
 | `ame_qk128_h16_4gpu` | 128 | 4 | 7630 (8B) | 16 | 8 h | 6610858 | `8w7uda6m` | finished | 2.8486 |
 | `ame_qk32_h16_4gpu` | 32 | 4 | 7630 (8B) | 16 | 8 h | 6610859 | `y99416re` | finished | 2.8652 |
-| `ame_qk256_h12` | 256 | 1 | 3815 (4B) | 8 | 12 h | 6619497 | | queued 12-16 11:40 | |
-| `ame_qk256_h16_4gpu` | 256 | 4 | 7630 (8B) | 8 | 12 h | 6619498 | | queued 12-16 11:40 | |
+| `ame_qk256_h12` | 256 | 1 | 3815 (4B) | 8 | 12 h | 6619497 | `sq3rfpsc` | running since 12-16 17:11 | |
+| `ame_qk256_h16_4gpu` | 256 | 4 | 7630 (8B) | 8 | 12 h | 6619498 | `o67pssfu` | running since 12-16 19:41 | |
 
 - **Judged** as the [runs above](#first-runs-h12-and-h16-on-lem): by `final_ce` and by the train
   loss paired over the last 500 steps; within ±0.022 is a tie.
@@ -538,7 +538,7 @@ at 2⁻⁶, not re-tuned for the width.
   v5's 32 (h12) and 16 (h16): 16 at h12 with width 128, and 8 in both runs at 256.
 - **Memory at width 256, estimated** from the runs at 32, 64 and 128: at micro-batch 8 a peak of
   83 GiB at h12 and 57 GiB at h16, on GPUs of 94. At 16 it would be 101 and 83, and the h16 run
-  at width 128 held 75 GiB of its GPU at a peak of 59.
+  at width 128 held 75 GiB of its GPU at a peak of 59. The runs hold 86 GiB (h12) and 70 (h16).
 - **Code:** `6295f17a`, and `44e59b31` for width 256, which adds only its configs and tests. The
   cemetery branches are those commits plus the generated files:
   `bw_ame_qk128_h12_lr8_v5_2026-12-15_22-42-33`, `bw_ame_qk32_h12_lr8_v5_2026-12-15_22-43-28`,
@@ -1350,8 +1350,8 @@ likely way to waste a month, and nothing in Stages 0–1 needs it. Also absent: 
 4. **Bank-size levers**, before any run above H4 (see the table above).
 5. **`d_bank ≠ d_head`** is an option since 2026-12-15, `bank_dhead`
    ([above](#bank-width-query-and-key-vectors-of-another-length)). From half to twice the width
-   the loss falls by 0.018 at h12 and 0.019 at h16. Both sizes are queued at four times the
-   width.
+   the loss falls by 0.018 at h12 and 0.019 at h16. Both sizes are training at four times
+   the width.
 
 ## The h20 dense baseline next to AME: architecture and active parameters
 
