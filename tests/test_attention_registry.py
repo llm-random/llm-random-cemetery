@@ -1,9 +1,10 @@
 """The attention registry: named types, one shared contract, stubs that construct.
 
 mha/mqa/gqa are the same RoPEAttention with different kv head counts, so mha must be
-bit-equal to gqa-with-kv_heads=q_heads -- not approximately, bitwise. `ame` is real
-too and lives in src.core.ame (its own math is tested in tests/test_ame.py); here it
-only has to behave like a registry citizen. The planned types (mla, mamba2,
+bit-equal to gqa-with-kv_heads=q_heads -- not approximately, bitwise. `ame` and `gdn2`
+are real too and live in src.core.ame and src.core.gdn2 (their own math is tested in
+tests/test_ame.py and tests/test_gdn2.py); here they only have to behave like registry
+citizens. The planned types (mla, mamba2,
 gated_deltanet) must construct from a config today and fail only at forward, so the
 per-layer mixing can be wired and tested before their implementations land.
 """
@@ -20,7 +21,7 @@ from src.core.attention import ATTENTION_TYPES, build_attention, resolve_layer_t
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
-REAL = ("mha", "mqa", "gqa", "ame")
+REAL = ("mha", "mqa", "gqa", "ame", "gdn2")
 PLANNED = ("mla", "mamba2", "gated_deltanet")
 
 DIMS = dict(dmodel=64, q_heads=4, kv_heads=2, seq_len=16, vocab_size=128)
@@ -89,7 +90,7 @@ def test_a_block_id_outside_the_stack_is_a_build_error():
         build_attention(5, attention={"type": "gqa"}, n_blocks=4, **DIMS)
 
 
-@pytest.mark.parametrize("name", ["mha", "mqa", "mla", "ame"])
+@pytest.mark.parametrize("name", ["mha", "mqa", "mla", "ame", "gdn2"])
 def test_the_h4_config_builds_with_any_registered_type(name):
     """The config surface: overriding common.attention.type swaps every layer."""
     with initialize_config_dir(
@@ -108,6 +109,7 @@ def test_the_h4_config_builds_with_any_registered_type(name):
         "mqa": "RoPEAttention",
         "mla": "MLAttention",
         "ame": "AMEAttention",
+        "gdn2": "GatedDeltaNet2",
     }[name]
     assert type(layer).__name__ == expected
     if name == "mha":

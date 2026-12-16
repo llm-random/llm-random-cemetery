@@ -9,10 +9,12 @@ differ only in how many kv heads they keep (mha: q_heads, mqa: 1, gqa: the confi
 kv_heads) and in the k/v projection widths that follow. `ame` is real and lives in
 `src.core.ame`: it takes two extra pieces of context the others do not -- the vocab
 size (its banks are indexed by token id) and the token ids themselves at forward,
-which is why it declares `wants_token_ids`. `mla`, `mamba2` and `gated_deltanet` are
-registered interfaces: they construct (so a config naming them composes and
-instantiates today) and raise on forward until their real implementations land.
-Adding a type = one builder function + one registry line.
+which is why it declares `wants_token_ids`. `gdn2` is real and lives in
+`src.core.gdn2`: Gated DeltaNet-2, a recurrence in place of attention, whose kernel
+runs on a GPU with fla-core on PYTHONPATH. `mla`, `mamba2` and `gated_deltanet` (the
+first version of GDN-2) are registered interfaces: they construct (so a config naming
+them composes and instantiates today) and raise on forward until their real
+implementations land. Adding a type = one builder function + one registry line.
 
 The config surface lives in `common.attention` (see configs/_model/h_balanced/
 base.yaml); `build_attention` is the `attention_fn` the transformer block calls
@@ -32,13 +34,15 @@ operator, so a dense baseline can match them one at a time:
 keeps its default (mha/mqa/gqa off, ame on). `gqa` and `ame` also take them as
 options; an option may repeat the stack-wide value but not contradict it -- that
 is a build error, not a silent win for either side. The planned types ignore
-both until they have a forward.
+both until they have a forward. `gdn2` has neither: it normalizes q and k itself and
+mixes neighbours with its convolutions. A stack-wide switch on a stack with a gdn2
+layer is a build error; set it in the `gqa` or `ame` block, for the layers that have it.
 
 The attention gates (src.core.attention_gates; documents/notes/ame_attention_gate.md)
--- `read_gate`, `output_gate`, `gate_activation` -- are options of both types that
-take an options block, `ame` and `gqa`, one implementation for both: A on the
-heads' output before W_O, B on W_O's output. Unlike the two switches they have no
-stack-wide form; mha and mqa build without them.
+-- `read_gate`, `output_gate`, `gate_activation` -- are options of `ame` and `gqa`,
+one implementation for both: A on the heads' output before W_O, B on W_O's output.
+Unlike the two switches they have no stack-wide form; mha and mqa build without them,
+and gdn2 has gates of its own.
 """
 
 from functools import partial
@@ -46,6 +50,7 @@ from functools import partial
 import torch.nn as nn
 
 from src.core.ame import AMEAttention
+from src.core.gdn2 import GatedDeltaNet2
 from src.core.model import Linear, RoPEAttention, llm_random_weight_init
 
 
@@ -214,6 +219,34 @@ def _build_ame(
     )
 
 
+def _build_gdn2(
+    dmodel, q_heads, kv_heads, *, options=None, qk_norm=None, shift=None, **kwargs
+):
+    """Gated DeltaNet-2 (src.core.gdn2): a recurrence in place of attention.
+
+    `options` is the config's `attention.gdn2` block. Its heads follow from the head
+    dim, dmodel / kv_heads unless `head_dim` says otherwise. `qk_norm` and `shift` can
+    only arrive from the stack-wide switches, which promise every layer of every type:
+    an error here, rather than three quarters of a hybrid left out without a word.
+    """
+    options = dict(options or {})
+    unknown = set(options) - set(_GDN2_OPTIONS)
+    if unknown:
+        raise ValueError(
+            f"unknown attention.gdn2 options {sorted(unknown)}; "
+            f"expected {sorted(_GDN2_OPTIONS)}"
+        )
+    for switch, value in (("qk_norm", qk_norm), ("shift", shift)):
+        if value is not None:
+            raise ValueError(
+                f"attention.{switch}={value} sets every layer, and a gdn2 layer has no "
+                f"such switch (it normalizes q and k itself and mixes neighbours with "
+                f"its convolutions): set {switch} in the attention.gqa or attention.ame "
+                f"block, for the layers that have it"
+            )
+    return GatedDeltaNet2(dmodel, q_heads, kv_heads, **_rope_kwargs(kwargs), **options)
+
+
 class _PlannedAttention(nn.Module):
     """A registered attention type whose implementation has not landed yet.
 
@@ -274,6 +307,7 @@ ATTENTION_TYPES = {
     "mamba2": _planned(Mamba2Mixer),
     "gated_deltanet": _planned(GatedDeltaNet),
     "ame": _build_ame,
+    "gdn2": _build_gdn2,
 }
 
 # The options `attention.ame` accepts, i.e. AMEAttention's keyword-only knobs
@@ -312,15 +346,19 @@ _GQA_OPTIONS = (
     "gate_activation",
 )
 
+# The options `attention.gdn2` accepts (see src.core.gdn2.GatedDeltaNet2).
+_GDN2_OPTIONS = ("head_dim", "conv_size", "output_gate", "backend")
+
 # The stack-wide switches: `attention.<name>` applies to every layer of every
-# real type, and must agree with any per-type option of the same name.
+# real type, and must agree with any per-type option of the same name. gdn2 has
+# neither, so a stack with a gdn2 layer cannot set them (_build_gdn2).
 _SWITCHES = ("qk_norm", "shift")
 
 # Which types accept an options block, and which options. Checked instead of
 # `ATTENTION_TYPES` so that a block for a type that has no options -- `{type:
 # mha, mha: {...}}`, or one aimed at a still-planned type -- is an error rather
 # than silently dropped on the floor by the builder's kwarg filter.
-_TYPE_OPTIONS = {"ame": _AME_OPTIONS, "gqa": _GQA_OPTIONS}
+_TYPE_OPTIONS = {"ame": _AME_OPTIONS, "gqa": _GQA_OPTIONS, "gdn2": _GDN2_OPTIONS}
 
 
 _NTH_PATTERNS = {"every_2nd": 2, "every_4th": 4}

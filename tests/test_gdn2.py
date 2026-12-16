@@ -8,15 +8,24 @@ so its tests are at the end, marked `gpu`; they need fla-core on PYTHONPATH
 """
 
 import math
+import os
 import sys
 import types
 
 import pytest
 import torch
 import torch.nn.functional as F
+from hydra import compose, initialize_config_dir
+from hydra.utils import instantiate
 
+import resolver  # noqa: F401
 from src.core import gdn2
+from src.core.attention import build_attention
 from src.core.gdn2 import GatedDeltaNet2, gdn2_recurrence, gdn2_reference
+from src.core.mfu import model_flops_per_token
+from src.core.model import parameter_groups
+
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 NAMES = ("q", "k", "v", "g", "b", "w")
 
@@ -459,3 +468,195 @@ def test_head_dim_sets_the_number_of_heads():
     assert (layer.q_heads, layer.kv_heads, layer.head_dim) == (4, 4, 8)
     assert layer.q_conv.weight.shape == (32, 1, 2)
     assert layer(_x(layer)).shape == (2, TOKENS, 32)
+
+
+# ---------------------------------------------------------------------------
+# In the model: the registry, the three layouts, the optimizer and the cost. h4 has
+# dmodel 256, 4 layers and 2 kv heads, so 2 GDN-2 heads of 128, and 16 tokens here.
+
+VOCAB = 96
+H4_TOKENS = 16
+# The settings of configs/gdn2: base gdn2, and every 4th layer of the partner's type.
+LAYOUTS = {
+    "pure": ([], None),
+    "dense31": (
+        [
+            "+common.attention.mix={type: gqa, layers: every_4th}",
+            "+common.attention.gqa={qk_norm: true, shift: true}",
+        ],
+        "RoPEAttention",
+    ),
+    "ame31": (
+        [
+            "+common.attention.mix={type: ame, layers: every_4th}",
+            "+common.attention.ame={shift: true, bank_init_std: 1.0e-4, "
+            "read_gate: elementwise, gate_activation: sigmoid}",
+        ],
+        "AMEAttention",
+    ),
+}
+
+
+def _h4_model(overrides=(), attention="gdn2", seed=0, device="cpu"):
+    """An h4 model built as main.py builds one: torch.manual_seed, then instantiate."""
+    with initialize_config_dir(
+        version_base=None,
+        config_dir=os.path.join(REPO_ROOT, "configs", "_model", "h_balanced"),
+    ):
+        cfg = compose(
+            config_name="h4",
+            overrides=[
+                f"common.sequence_length={H4_TOKENS}",
+                f"common.vocab_size={VOCAB}",
+                f"common.attention.type={attention}",
+                *overrides,
+            ],
+        )
+    torch.manual_seed(seed)
+    with torch.device(device):
+        return instantiate(cfg.model, _convert_="all")
+
+
+def _attention_layers(model):
+    return [block.attention_layer.layer for block in model.encoder.blocks]
+
+
+@pytest.mark.parametrize("layout", LAYOUTS)
+def test_each_layout_builds_its_layers(layout):
+    overrides, partner = LAYOUTS[layout]
+    layers = _attention_layers(_h4_model(overrides, device="meta"))
+    names = [type(layer).__name__ for layer in layers]
+    assert names == ["GatedDeltaNet2"] * 3 + [partner or "GatedDeltaNet2"]
+    for layer in layers[:3]:
+        assert (layer.q_heads, layer.head_dim, layer.backend) == (2, 128, "auto")
+    if partner:
+        # QK-norm (tau) and the shift (alpha, beta), set in the partner's own block,
+        # reach its layer and no other.
+        found = [
+            {"tau", "alpha", "beta"} & set(dict(layer.named_parameters()))
+            for layer in layers
+        ]
+        assert found == [set()] * 3 + [{"tau", "alpha", "beta"}]
+
+
+@pytest.mark.parametrize("layout", LAYOUTS)
+def test_each_layout_trains_on_the_cpu(layout):
+    model = _h4_model(LAYOUTS[layout][0])
+    generator = torch.Generator().manual_seed(1)
+    ids = torch.randint(0, VOCAB, (4, H4_TOKENS + 1), generator=generator)
+    optimizer = torch.optim.AdamW(parameter_groups(model, 0.1), lr=1e-3)
+    losses = []
+    for _ in range(4):
+        logits = model(ids[:, :-1])
+        loss = F.cross_entropy(logits.flatten(0, 1), ids[:, 1:].flatten())
+        optimizer.zero_grad()
+        loss.backward()
+        for name, parameter in model.named_parameters():
+            assert parameter.grad is not None, name
+            assert parameter.grad.isfinite().all(), name
+        optimizer.step()
+        losses.append(loss.item())
+    assert losses[-1] < losses[0] - 0.1, losses
+
+
+def _build(attention, dmodel=64, q_heads=4, kv_heads=2):
+    return build_attention(
+        0,
+        attention=attention,
+        n_blocks=1,
+        dmodel=dmodel,
+        q_heads=q_heads,
+        kv_heads=kv_heads,
+        seq_len=16,
+        vocab_size=VOCAB,
+    )
+
+
+def test_the_options_block_reaches_every_gdn2_layer():
+    options = {
+        "head_dim": 64,
+        "conv_size": 2,
+        "output_gate": "sigmoid",
+        "backend": "reference",
+    }
+    text = ", ".join(f"{key}: {value}" for key, value in options.items())
+    overrides = [
+        "+common.attention.mix={type: gdn2, layers: every_2nd}",
+        f"+common.attention.gdn2={{{text}}}",
+    ]
+    layers = _attention_layers(_h4_model(overrides, attention="gqa", device="meta"))
+    assert [type(x).__name__ for x in layers] == ["RoPEAttention", "GatedDeltaNet2"] * 2
+    for layer in layers[1::2]:
+        assert {key: getattr(layer, key) for key in options} == options
+        assert layer.q_heads == 4
+
+
+@pytest.mark.parametrize(
+    "options, message",
+    [
+        ({"heads": 4}, r"unknown attention.gdn2 options \['heads'\].*head_dim"),
+        # Not options of this type, whatever the stack-wide switches say.
+        ({"qk_norm": True}, r"unknown attention.gdn2 options \['qk_norm'\]"),
+        ({"head_dim": 48}, "attention.gdn2.head_dim=48 does not divide dmodel=64"),
+        ({"head_dim": 512}, "attention.gdn2.head_dim=512"),
+    ],
+)
+def test_a_wrong_options_block_is_a_build_error(options, message):
+    with pytest.raises(ValueError, match=message):
+        _build({"type": "gdn2", "gdn2": options})
+
+
+@pytest.mark.parametrize("value", [True, False])
+@pytest.mark.parametrize("switch", ["qk_norm", "shift"])
+@pytest.mark.parametrize("gdn2_is", ["base", "mix"])
+def test_a_stack_wide_switch_on_a_gdn2_stack_is_a_build_error(gdn2_is, switch, value):
+    """The switch promises every layer, and gdn2 has none of it. The error says where
+    to set it."""
+    base, mix = ("gdn2", "gqa") if gdn2_is == "base" else ("gqa", "gdn2")
+    overrides = [
+        f"+common.attention.mix={{type: {mix}, layers: every_4th}}",
+        f"+common.attention.{switch}={str(value).lower()}",
+    ]
+    # Hydra reports the builder's ValueError as an InstantiationException around it.
+    with pytest.raises(Exception, match=f"set {switch} in the attention.gqa or"):
+        _h4_model(overrides, attention=base, device="meta")
+    with pytest.raises(ValueError, match=f"attention.{switch}={value} sets every"):
+        _build({"type": "gdn2", switch: value})
+
+
+def test_only_the_decay_parameters_leave_weight_decay():
+    model = _h4_model()
+    names = {id(p): name for name, p in model.named_parameters()}
+    decayed, undecayed = parameter_groups(model, 0.1)
+    assert (decayed["weight_decay"], undecayed["weight_decay"]) == (0.1, 0.0)
+    assert {names[id(p)] for p in undecayed["params"]} == {
+        f"encoder.blocks.{i}.attention_layer.layer.{name}"
+        for i in range(4)
+        for name in ("A_log", "dt_bias")
+    }
+    assert len(decayed["params"]) + len(undecayed["params"]) == len(names)
+
+
+def test_the_training_flops_by_hand():
+    """6 per matmul weight, and 3 * (6 h n^2 + 24 d) per layer for the state and the
+    convolutions, the same at every sequence length."""
+    d, layers, h, n, dff = 256, 4, 2, 128, 1024
+    matmuls = layers * (6 * d**2 + 4 * n * d + 3 * d * dff) + VOCAB * d
+    recurrence = layers * 3 * (6 * h * n**2 + 24 * d)
+    model = _h4_model(device="meta")
+    for tokens in (H4_TOKENS, 2048):
+        assert model_flops_per_token(model, tokens) == 6 * matmuls + recurrence
+
+
+def test_in_a_hybrid_each_layer_reports_its_own_flops():
+    """Three GDN-2 layers and one dense: the dense layer's scores grow with the sequence."""
+    pure = _h4_model(device="meta")
+    hybrid = _h4_model(LAYOUTS["dense31"][0], device="meta")
+    d, h, n = 256, 2, 128
+    gdn2_layer = 6 * (6 * d**2 + 4 * n * d) + 3 * (6 * h * n**2 + 24 * d)
+    for tokens in (H4_TOKENS, 2048):
+        dense_layer = 6 * 3 * d**2 + 12 * tokens * d
+        difference = model_flops_per_token(hybrid, tokens) - model_flops_per_token(
+            pure, tokens
+        )
+        assert difference == dense_layer - gdn2_layer
