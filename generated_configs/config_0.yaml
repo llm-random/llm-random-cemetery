@@ -1,0 +1,85 @@
+_run_: true
+
+cluster_switch:
+  eval_path_c4: /lustre/pd01/plgrid/plgllmefficont2/datasets/c4/validation
+  eval_path_fineweb: /lustre/pd01/plgrid/plgllmefficont2/crewtool/proba2/fineweb-edu/train/train
+  train_path_c4: /lustre/pd01/plgrid/plgllmefficont2/datasets/c4/train
+  train_path_fineweb: /lustre/pd01/plgrid/plgllmefficont2/crewtool/proba2/fineweb-edu/train/train
+
+downstream:
+  models:
+  - ideas_cv/nano-ame/b4jgmwco
+  - ideas_cv/nano-ame/m8iemgcw
+  overwrite: true
+  tasks: fast
+
+infrastructure:
+  cemetery_experiments_dir: ${oc.select:infrastructure.cluster_cemetery_dir,'~/llmrandom_cemetery'}
+  cluster_cemetery_dir: /lustre/pd03/plgrid/plgllmefficont3/nano/$USER/llmrandom_cemetery
+  generated_configs_path: generated_configs
+  git:
+    remote_name: cemetery
+    remote_url: git@github.com:llm-random/llm-random-cemetery.git
+    sparse_exclude:
+    - tests
+    - scripts
+    - documents
+  max_concurrent_jobs: null
+  metric_logger:
+    heavy_metrics_calculation_interval: 100
+    name: downstream_disk_first
+    new_wandb_job: true
+    project_name: llm-random-test
+    tags:
+    - new_wandb_job
+    type: wandb
+    wandb_entity: ideas_cv
+  script:
+  - ${export_env_variables_placeholders:}
+  - export PROJECT_HOME_PATH=/lustre/pd03/plgrid/plgllmefficont3/nano
+  - export HF_HOME=$PROJECT_HOME_PATH/hf_cache
+  - export HYDRA_FULL_ERROR=1
+  - export USER_HOME_PATH=$PROJECT_HOME_PATH/$USER
+  - export HF_DATASETS_CACHE="$USER_HOME_PATH/hf_datasets"
+  - export HF_MODULES_CACHE="$USER_HOME_PATH/hf_modules"
+  - export HF_HUB_CACHE="$USER_HOME_PATH/hf_cache"
+  - export HF_XET_CACHE="$USER_HOME_PATH/hf_xet"
+  - export HF_DATASETS_TRUST_REMOTE_CODE=1
+  - export PIXI_HOME=$USER_HOME_PATH/pixi
+  - export PATH="$HOME/.pixi/bin:$PATH"
+  - export XDG_DATA_HOME="$USER_HOME_PATH/data"
+  - export XDG_CACHE_HOME="$USER_HOME_PATH/cache"
+  - export XDG_STATE_HOME="$USER_HOME_PATH/state"
+  - export RATTLER_CACHE_DIR="$XDG_CACHE_HOME/rattler"
+  - export PIXI_CACHE_DIR="$XDG_CACHE_HOME/pixi"
+  - cd "$PIXI_HOME"
+  - eval "$(pixi shell-hook)"
+  - cd -
+  server: lem
+  slurm:
+    account: plgllmefficont3
+    cpus_per_gpu: 16
+    exclude: r16-11
+    gres: gpu:hopper:1
+    job-name: downstream_disk_first
+    mem_per_gpu: 228G
+    nodes: 1
+    partition: plgrid-lem-gpu-h100
+    time: 0-00:30:00
+
+overrides: []
+
+trainer:
+  checkpoint:
+    load:
+      model_checkpoint_filename: __model_checkpoint_filename.pt
+      only_weights: true
+      path: null
+      training_state_filename: null
+      type: nano
+    save:
+      interval: -1
+      model_checkpoint_filename: __model_checkpoint_filename.pt
+      path: null
+      training_state_filename: __training_state_filename.pt
+      type: nano
