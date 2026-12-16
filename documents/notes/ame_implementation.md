@@ -10,14 +10,14 @@ winner, `Aelem_sig`, joined the standard AME model (Maciej, 2026-12-01): recipe 
 `ame_main` since 2026-12-07 (PR #207). Two variants with half of dense's KV cache, `gqa` and
 `gqka`, are on branch `ame_kv`; in their first runs, at h12 and h16, half the cache cost about
 0.02 in loss ([below](#result-half-the-cache-costs-about-002-2026-12-16)). What the size of the
-memory banks is worth was measured with `bank_dhead` on branch `ame_bank_width`: little, and
-one of the four runs is being repeated
+memory banks is worth was measured with `bank_dhead` on branch `ame_bank_width`: little. From
+half to twice the standard width the loss falls by 0.02 at both sizes
 ([below](#result-the-bank-size-moves-the-loss-little-2026-12-16)). Two runs with banks four
 times as wide are queued since 2026-12-16.
 Only the synthetic Stage 0 test of the mechanism has never run
 ([open item 1](#open-items-in-the-order-they-matter)).
 The throughput record is [ame_optimization_report.md](ame_optimization_report.md).
-Written 2026-11-03; this status block last updated 2026-12-15.
+Written 2026-11-03; this status block last updated 2026-12-16.
 
 AME — *Attention Memory Embedding* — replaces the Q and K projections of a standard
 attention head with two memory banks indexed by **token id**. The design record lives
@@ -464,9 +464,9 @@ model is worse, and within ±0.022 is a tie. One seed per run.
 
 **An option on branch `ame_bank_width` (cut from `ame_kv`), asked for by Maciej on 2026-12-15,
 not merged. In its [first runs](#result-the-bank-size-moves-the-loss-little-2026-12-16) the
-size of the banks moves the loss little: at h16 four times the bank parameters are worth 0.019.
-The h12 run at width 128 was spoiled by a loss spike and is being repeated. Two runs at width
-256 are queued since 2026-12-16.**
+size of the banks moves the loss little: from width 32 to 128, four times the bank parameters,
+it falls by 0.018 at h12 and by 0.019 at h16. Two runs at width 256 are queued since
+2026-12-16.**
 `attention.ame.bank_dhead` is the length of a query and a key vector; unset, it is `dhead`, 64.
 The values keep their 64 channels. The question: how much does the size of the memory banks
 move the loss, when a decoder that reads precomputed score tables pays nothing for it? It is
@@ -523,7 +523,7 @@ at 2⁻⁶, not re-tuned for the width.
 | Config, `configs/ame_bank_width/` | Width | GPUs | Steps (tokens) | Micro-batch per GPU | Limit | Job | W&B | State | `final_ce` |
 |---|---:|---|---|---:|---|---|---|---|---:|
 | `ame_qk128_h12` | 128 | 1 | 3815 (4B) | 16 | 7 h | 6610856 | `ebn5vv6k` | finished, spoiled by a spike | 3.1738 |
-| `ame_qk128_h12`, again | 128 | 1 | 3815 (4B) | 16 | 7 h | 6618033 | `tjuezl93` | running since 12-16 08:41 | |
+| `ame_qk128_h12`, again | 128 | 1 | 3815 (4B) | 16 | 7 h | 6618033 | `tjuezl93` | finished | 3.1152 |
 | `ame_qk32_h12` | 32 | 1 | 3815 (4B) | 32 | 7 h | 6610857 | `ap0107hf` | finished | 3.1348 |
 | `ame_qk128_h16_4gpu` | 128 | 4 | 7630 (8B) | 16 | 8 h | 6610858 | `8w7uda6m` | finished | 2.8486 |
 | `ame_qk32_h16_4gpu` | 32 | 4 | 7630 (8B) | 16 | 8 h | 6610859 | `y99416re` | finished | 2.8652 |
@@ -548,39 +548,42 @@ at 2⁻⁶, not re-tuned for the width.
   `bw_ame_qk256_h16_lr8_v5_4gpu_2026-12-16_11-39-57`.
 - **Submitted 2026-12-15 22:47** to LEM, in the way of the four runs above. They started at
   03:07–03:10 and finished in 3.9–5.4 h; checkpoints and exports lie as theirs do. The repeat
-  was submitted on 12-16 at 08:41 from a fresh clone of the first run's cemetery branch: the
-  same code, config, seed and data order. A try from the old clone (job 6617877) had trained
-  nothing ([why](../concepts/comparing-runs.md#rerunning-or-resuming-an-older-run)).
+  was submitted on 12-16 at 08:41 from a fresh clone of the first run's cemetery branch, the
+  same code, config, seed and data order, and finished in 5.3 h. A try from the old clone (job
+  6617877) had trained nothing
+  ([why](../concepts/comparing-runs.md#rerunning-or-resuming-an-older-run)).
 
 #### Result: the bank size moves the loss little (2026-12-16)
 
 New model − AME v5, whose width is 64: the train loss paired over the last 500 steps. Positive
-means the new model is worse, and within ±0.022 is a tie. One seed per run.
+means the new model is worse, and within ±0.022 is a tie. One seed. At h12 the column for 128
+is the repeat, because the first run spiked.
 
 | | h12, 32 | h12, 128 | h16, 32 | h16, 128 | width 64, h12 / h16 |
 |---|---:|---:|---:|---:|---:|
-| vs width 64 | +0.016 | +0.057, a spike | +0.013 | −0.006 | |
-| vs dense at its best LR | +0.078 | +0.119, a spike | +0.056 | +0.038 | +0.062 / +0.044 |
-| median s/step, LEM | 3.75 | 4.73 | 1.70 | 2.31 | 3.87 / 1.87 (AME v4) |
+| vs width 64 | +0.016 | −0.002 | +0.013 | −0.006 | |
+| vs dense at its best LR | +0.078 | +0.060 | +0.056 | +0.038 | +0.062 / +0.044 |
+| median s/step, LEM | 3.75 | 4.74 | 1.70 | 2.31 | 3.87 / 1.87 (AME v4) |
 | peak memory per GPU, GiB | 62.2 | 64.2 | 40.7 | 58.6 | 73.0 / 46.8 |
-| `tau` at the end, mean | 5.86 | 11.23 | 5.77 | 11.07 | 8.05 / 7.96 |
+| `tau` at the end, mean | 5.86 | 11.22 | 5.77 | 11.07 | 8.05 / 7.96 |
 
-- **At h16 wider is better, by less each time:** 32 → 64 is worth 0.013, 64 → 128 0.006, both
-  inside the tie band and level from the second quarter on. From 0.82B to 3.30B bank parameters
-  the loss falls by 0.019.
-- **Half the width costs about as much at h12,** 0.016.
+- **The loss falls with the width, by less each time:** 32 → 64 is worth 0.016 at h12 and 0.013
+  at h16, 64 → 128 only 0.002 and 0.006. The gaps hardly move after the first half of training.
+- **From 32 to 128 it falls by 0.018 at h12 and 0.019 at h16.** This is the cleanest pair: both
+  widths ran on LEM with the same code. The gaps to width 64 also carry v5's luck, since v5 is
+  one run per size, picked as the best of nine gate variants, on entropy.
+- **Every gap between widths is inside the tie band,** the one from 32 to 128 included. What
+  speaks for an effect is that the two sizes agree in sign and in size.
 - **Twice the width is free at decode from the tables only.** Training takes 22–24% more time per
   step than AME v4 on LEM, for 9–10% more FLOPs.
-- **The h12 run at width 128 measures its spike, not its width.** It led v5 by 0.03–0.06 until
-  step 200. At steps 216–251 the loss jumped by 2.6 and the gradient norm reached 3.4. From then
-  on the first two layers put 61% and 53% of their attention on the sink, against 21% and 10%
-  before and 33% and 18% at the end of v5. They never recovered. The standard h12 recipe has
-  spiked by chance too, in 1 of its 3 runs, and its repeat tied
+- **The first h12 run at width 128 measured its spike, not its width.** At steps 216–251 its
+  loss jumped by 2.6 and the gradient norm reached 3.4. From then on the first two layers put
+  61% and 53% of their attention on the sink, and they never recovered. The repeat matches its
+  loss up to step 10, has no spike, ends with 33% and 17% on the sink (v5: 33% and 18%), and
+  finishes 0.059 lower. So the spike was chance, as in the standard h12 recipe
   ([comparing-runs.md](../concepts/comparing-runs.md#when-a-difference-is-a-tie)).
 - **Width and score range move together.** `tau` caps a head's score, and it stayed at √width, so
   a wider head also had the larger range. These runs cannot tell the two apart.
-- **The references are the same two runs as for the grouped heads,** one per size and the best of
-  nine, so a gap of 0.01–0.02 may be their luck here too.
 
 ## Positional encoding, and what a dense comparison must control
 
@@ -1347,8 +1350,8 @@ likely way to waste a month, and nothing in Stages 0–1 needs it. Also absent: 
 4. **Bank-size levers**, before any run above H4 (see the table above).
 5. **`d_bank ≠ d_head`** is an option since 2026-12-15, `bank_dhead`
    ([above](#bank-width-query-and-key-vectors-of-another-length)). From half to twice the width
-   the loss moves by 0.019 at h16; the h12 run at twice the width is being repeated, and both
-   sizes are queued at four times the width.
+   the loss falls by 0.018 at h12 and 0.019 at h16. Both sizes are queued at four times the
+   width.
 
 ## The h20 dense baseline next to AME: architecture and active parameters
 
