@@ -4,7 +4,7 @@
 # has 12: the dense model's rule (src/core/ame.py, "Grouped heads";
 # documents/notes/ame_implementation.md). Asked by Maciej on 2026-12-15: an AME
 # with the dense model's numbers of query, key and value heads. One submit = 1
-# run. Not run yet.
+# run. Run on 2026-12-16 (LEM): W&B 0tr5d8zk, final_ce 3.1289.
 #
 # What decoding caches per token is the mixed values, kv_heads x 64 numbers per
 # layer: 9.0 KiB per token over the 12 layers in bf16, half of the 18.0 KiB

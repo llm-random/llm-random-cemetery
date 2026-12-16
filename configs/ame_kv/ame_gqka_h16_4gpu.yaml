@@ -1,7 +1,8 @@
 # ame_gqka_h16.yaml on one LEM node (4 H100): ame_gqa_h16_4gpu.yaml with the
 # switch moved as there, and nothing else but the run's names (tests/test_ame_gqa.py).
 # The banks are column-sharded over the 4 GPUs: each holds 50304 x 256 of a Q bank
-# and 50304 x 256 of a K bank, as in the standard model. Not run yet.
+# and 50304 x 256 of a K bank, as in the standard model. Run on 2026-12-16: W&B v9310pxn,
+# final_ce 2.8594.
 defaults:
   - ame_gqa_h16_4gpu
   - _self_

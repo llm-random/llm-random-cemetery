@@ -4,8 +4,8 @@
 # (common.kv_heads), each read by 2 query-key pairs (src/core/ame.py, "Grouped
 # heads"; documents/notes/ame_implementation.md). Maciej's idea, 2026-12-15: AME
 # caches no keys and has one score table per query head whatever the number of key
-# heads, so grouping the keys only makes the K bank smaller. One submit = 1 run. Not
-# run yet.
+# heads, so grouping the keys only makes the K bank smaller. One submit = 1 run. Run on
+# 2026-12-16 (LEM): W&B oqir5gzy, final_ce 3.1465.
 #
 # Against ame_gqa_h12.yaml it changes the key side: per layer the K bank is
 # 50304 x 768, the standard model's, not 50304 x 384, and alpha and the sink's

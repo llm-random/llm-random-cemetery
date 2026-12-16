@@ -4,7 +4,8 @@
 # base config, the run name, the job name and the tags differ
 # (tests/test_ame_gqa.py). The banks are column-sharded over the 4 GPUs: each
 # holds 50304 x 256 of a Q bank and 50304 x 128 of a K bank, and the two travel
-# as one fused gather (src/core/memory_parallel.py). Not run yet.
+# as one fused gather (src/core/memory_parallel.py). Run on 2026-12-16: W&B 8qox0xs1,
+# final_ce 2.8750.
 defaults:
   - ame_gqa_h16
   - _self_
