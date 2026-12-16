@@ -33,6 +33,8 @@ import sys
 import time
 import uuid
 
+from src.core.utils import isolate_triton_cache
+
 logger = logging.getLogger(__name__)
 
 # The one number a task logs. Where lm-eval has several, the one that told trained
@@ -590,6 +592,7 @@ def main(argv=None):
         logging.getLogger(name).setLevel(logging.INFO)
     logging.getLogger("lm_eval").setLevel(logging.ERROR)
     os.environ.setdefault("TQDM_DISABLE", "1")
+    isolate_triton_cache()  # a GDN-2 model compiles its kernel here too
 
     models, overwrite = args.model, args.overwrite
     spec = args.tasks

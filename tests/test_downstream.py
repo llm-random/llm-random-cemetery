@@ -1005,6 +1005,19 @@ def test_a_run_is_scored_after_its_training(toy_tasks, tmp_path, monkeypatch, ca
         assert 0 <= record["value"] <= 1
 
 
+def test_the_scorer_compiles_in_a_folder_of_its_job(tmp_path, monkeypatch):
+    """A GDN-2 model compiles its kernel here too. Triton's own default is under $HOME,
+    where jobs that score at the same time would break each other's files."""
+    for name, value in (("TMPDIR", str(tmp_path)), ("SLURM_JOB_ID", "7")):
+        monkeypatch.setenv(name, value)
+    for name in ("TRITON_CACHE_DIR", "RANK"):
+        monkeypatch.delenv(name, raising=False)
+    config = tmp_path / "config_0.yaml"
+    config.write_text("{}")  # no tasks: the command returns at once
+    assert downstream.main(["--config", str(config)]) == 0
+    assert os.environ["TRITON_CACHE_DIR"] == str(tmp_path / "triton-cache-7-rank0")
+
+
 def test_a_training_config_without_tasks_scores_nothing(tmp_path, monkeypatch):
     monkeypatch.setattr(downstream, "evaluate_export", pytest.fail)
     path = tmp_path / "config_0.yaml"
