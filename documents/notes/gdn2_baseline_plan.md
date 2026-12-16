@@ -1,6 +1,6 @@
 # GDN-2 baseline for AME: plan
 
-**Status (2026-12-16):** step 1's kernel gate runs again (entropy job 54020, queued). It failed on the H100 the first time (job 53808): with bf16 inputs, 13 of the kernel's 213 variants do not compile there. Maciej chose to leave those 13 out ([decision 10](#decisions)). If the gate passes, steps 2 to 10 follow. Nothing of them is built yet.
+**Status (2026-12-16):** step 1 is done. The kernel gate passed on an H100 (entropy job 54020), with the 13 variants that do not compile there left out ([decision 10](#decisions)). Steps 2 to 10 are being built on branch `gdn2_baseline`.
 
 AME needs a baseline from the sub-quadratic family it competes with. This plan builds Gated DeltaNet-2 (GDN-2; Hatamizadeh, Choi, Kautz, arXiv 2605.22791) as an attention type of the H-balanced model, alone and mixed with dense or AME layers, and tests it on the CPU and on GPUs. The training runs and the comparison come after it ([after this plan](#after-this-plan)).
 
@@ -134,9 +134,9 @@ Read from the source and the wheel on 2026-12-15:
 
 Open before step 1, and what it found:
 
-- Whether the kernel is correct on torch 2.7.1 with Triton 3.3.1 on an H100. **With fp32 inputs it is; with bf16 inputs it does not compile.** Upstream supports Triton >= 3.3 but recommends >= 3.9 on Hopper (the H100's generation), and names GDN-2 for illegal memory accesses on older Triton with Blackwell.
-- Its behaviour under bf16 autocast, `compile_blocks_full` and FSDP2. **Still open on an H100.** Autocast changed nothing on the A100 and the 4090.
-- Its start-up cost. **About 200 s for the first call of every process, most of it compiling.** Triton 3.3.1's `autotune` cannot cache its results, so every job tunes again. fla has a cache of tuned configs of its own, off by default (`FLA_CACHE_MODE`, `FLA_CONFIG_DIR`).
+- Whether the kernel is correct on torch 2.7.1 with Triton 3.3.1 on an H100. **It is, in fp32 and in bf16, once the 8-warp variants of two of its kernels are left out** ([decision 10](#decisions)). Upstream supports Triton >= 3.3 but recommends >= 3.9 on Hopper (the H100's generation), and names GDN-2 for illegal memory accesses on older Triton with Blackwell.
+- Its behaviour under bf16 autocast, `compile_blocks_full` and FSDP2. **Autocast changes nothing.** Steps 8 and 9 test the other two.
+- Its start-up cost. **About 2 minutes for the first call of every process on an H100, 1.7 of them compiling.** Triton 3.3.1's `autotune` cannot cache its results, so every job tunes again. fla has a cache of tuned configs of its own, off by default (`FLA_CACHE_MODE`, `FLA_CONFIG_DIR`).
 
 Why a folder and not the lock: `pixi.lock` is pinned at format v6 (`tests/test_repo_hygiene.py`), and every pixi we have rewrites it to v7 and re-solves. Declaring the two packages is the first item [after this plan](#after-this-plan).
 
@@ -320,30 +320,37 @@ One entry per step: date, commit, what was measured, what departed from the plan
 
 - GPU-hours used: 1.16 of 8.
 
-**Step 1, 2026-12-16: the gate again, without those variants** (entropy job 54020, one H100, queued at 14:12).
+**Step 1, 2026-12-16: the gate again, without those variants: passed** (entropy job 54020, one H100, 12 min 27 s).
 
 - The probe takes the 8-warp variants of the two state kernels out of the tuner's list before the first call. The other 200 compile for an H100 on the laptop.
 - Two additions. At the head counts of h12, h16 and h20 it compares every remaining variant with the token loop, not only the ones the tuner picked, because a training job may pick others. And it keeps the compiler's own message.
+- Every comparison passed ([table A](#validation)), with the ratios of the A100 and the 4090. At each head count all 200 variants gave the same error, to within 0.000001, so it does not matter which ones the tuner picks. In fp32 the tuner itself skips 13 more, which need more memory or registers than this GPU has.
+- The kernel is twice as fast here as on the A100: 11.2 ms against 21.9 for h12's forward and backward.
 - The branch was brought up to date with `ame_main` (merge `a02e17cf`), which now scores every training on downstream tasks, and the test baseline is measured again on that commit.
+- GPU-hours used: 1.37 of 8.
 
 ### Validation
 
-**A. The kernel on an entropy H100 (step 1): gate failed.** Job 53808, 2026-12-16: torch 2.7.1+cu128, Triton 3.3.1, fla-core 0.6.1; NVIDIA H100 80GB HBM3, driver 595.112.07.
+**A. The kernel on an entropy H100 (step 1): gate passed.** Job 54020, 2026-12-16: torch 2.7.1+cu128, Triton 3.3.1, fla-core 0.6.1 without the 8-warp variants of its two state kernels; NVIDIA H100 80GB HBM3, driver 595.112.07. The first try, with them, is in the [records](#records).
 
-| Shape `[B, T, heads, dim]` | dtype | Output ratio | Largest gradient ratio | Pass |
-|---|---|---|---|---|
-| `[2, 2048, 6, 128]` | fp32 | 0.0011 | 0.0023 | yes |
-| `[2, 2048, 6, 128]` | bf16 | does not compile | — | **no** |
-| `[1, 200, 2, 128]` | fp32 | 0.0012 | 0.0023 | yes |
-| `[1, 200, 2, 128]` | bf16 | does not compile | — | **no** |
-| `[2, 64, 2, 32]` | fp32 | 0.0011 | 0.0022 | yes |
-| `[2, 64, 2, 32]` | bf16 | does not compile | — | **no** |
+| Shape `[B, T, heads, dim]` | dtype | Output ratio | Largest gradient ratio | The same, over all 200 variants | Pass |
+|---|---|---|---|---|---|
+| `[2, 2048, 6, 128]` (h12's heads) | fp32 | 0.0011 | 0.0023 | 0.0023 | yes |
+| `[2, 2048, 6, 128]` | bf16 | 0.0034 | 0.0045 | 0.0045 | yes |
+| the same, under bf16 autocast | bf16 | 0.0034 | 0.0045 | — | yes |
+| `[2, 2048, 8, 128]` (h16's) | bf16 | 0.0034 | 0.0045 | 0.0045 | yes |
+| `[2, 2048, 10, 128]` (h20's) | bf16 | 0.0034 | 0.0045 | 0.0045 | yes |
+| `[1, 200, 2, 128]` | fp32 | 0.0012 | 0.0023 | — | yes |
+| `[1, 200, 2, 128]` | bf16 | 0.0034 | 0.0044 | — | yes |
+| `[2, 64, 2, 32]` | fp32 | 0.0011 | 0.0022 | — | yes |
+| `[2, 64, 2, 32]` | bf16 | 0.0033 | 0.0043 | — | yes |
 
 | Training shape, bf16 | First call (s) | Forward + backward (ms) | Peak memory (GB) | Two calls bitwise equal |
 |---|---|---|---|---|
-| `[32, 2048, 6, 128]` (h12) | does not compile | — | — | — |
-| `[32, 2048, 8, 128]` (h16) | does not compile | — | — | — |
-| `[16, 2048, 10, 128]` (h20) | does not compile | — | — | — |
+| `[32, 2048, 6, 128]` (h12) | 130 | 11.2 | 4.43 | yes |
+| the same, its compiled kernels on disk | 27 | 11.4 | 4.43 | yes |
+| `[32, 2048, 8, 128]` (h16) | 121 | 14.5 | 5.91 | yes |
+| `[16, 2048, 10, 128]` (h20) | 118 | 9.7 | 3.69 | yes |
 
 **B. Tests.**
 
@@ -383,7 +390,7 @@ One entry per step: date, commit, what was measured, what departed from the plan
 Each item needs Maciej's go.
 
 1. **Declare the kernel in the environment.** `fla-core == 0.6.1` and `einops == 0.8.2` in `pixi.toml`, and the two wheels added to `pixi.lock` by hand for the three platforms, so the lock stays at v6 and nothing is re-solved. Then `scripts/sync_cluster_env.sh <PIXI_HOME> --apply` on each cluster that will run GDN-2, and the `PYTHONPATH` line leaves the configs. This changes his cluster environments.
-2. **The runs.** The LR grid at h12 for the three layouts (n = 7, 8, 9, one step further when the best is on an edge), then h16. Which cluster, and whether the partners are rerun there: today dense h12's best (2^-7) is on LEM, gated AME's (2^-8) on entropy, and the standard AME v5 runs have not run. Each start compiles for about 200 s, on every GPU of the job; compiled kernels kept between jobs would leave 30 s. They have to be copied into each rank's own folder first, because ranks that share one race (`isolate_triton_cache` in `main.py`).
+2. **The runs.** The LR grid at h12 for the three layouts (n = 7, 8, 9, one step further when the best is on an edge), then h16. Which cluster, and whether the partners are rerun there: today dense h12's best (2^-7) is on LEM, gated AME's (2^-8) on entropy, and the standard AME v5 runs have not run. Each start compiles and tunes the kernel for about 2 minutes, on every GPU of the job; compiled kernels kept between jobs would leave 27 s. They have to be copied into each rank's own folder first, because ranks that share one race (`isolate_triton_cache` in `main.py`).
 3. **The cost model.** GDN-2 rows in `documents/concepts/ame-model.md` and `documents/scripts/h_balanced_flops.ipynb`: decode cost per token is flat in context length.
 4. **The evaluation phases** of `ame_inference_plan.md` (loss by token frequency and position, long context) on GDN-2 exports.
 
