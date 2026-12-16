@@ -823,6 +823,23 @@ def test_on_cuda_the_layer_computes_the_same_on_both_paths(autocast):
     assert max(errors.values()) < (BF16_BOUND if autocast else FP32_BOUND), errors
 
 
+@pytest.mark.gpu
+@pytest.mark.parametrize("autocast", [False, True], ids=["fp32", "bf16"])
+def test_on_cuda_the_layer_never_looks_ahead(autocast):
+    """Inputs that differ from token t on give the same outputs before t, bit for bit,
+    with t at the edges of the kernel's chunks of 64 and inside them. The comparisons with
+    the loop bound an average error. A leak from later tokens could be smaller than that,
+    and a training would still find it."""
+    layer = _randomized(_layer(256, 2), size=0.03).cuda()
+    x, other = (_x(layer, tokens=200, seed=seed).cuda() for seed in (3, 4))
+    with torch.no_grad(), torch.autocast("cuda", torch.bfloat16, enabled=autocast):
+        before = layer(x)
+        for t in (1, 5, 63, 64, 65, 100, 127, 128, 130, 199):
+            after = layer(torch.cat([x[:, :t], other[:, t:]], dim=1))
+            assert torch.equal(after[:, :t], before[:, :t]), t
+            assert (after[:, t] != before[:, t]).any(-1).all(), t
+
+
 def _cuda_ids(batch=4):
     generator = torch.Generator().manual_seed(1)
     return torch.randint(0, VOCAB, (batch, H4_LONG + 1), generator=generator).cuda()
