@@ -160,6 +160,29 @@ def _linear(in_features, out_features, bias=False):
     return linear
 
 
+class CausalConv(nn.Conv1d):
+    """One filter per channel over the last `size` tokens, on `[B, T, channels]`.
+
+    nn.Conv1d's parameter and init, but computed as a sum of shifted products. Compiled,
+    as every training is, that takes less than half the time of the GPU's own depthwise
+    convolution: forward and backward through a whole h12 layer take 19.5 ms instead of
+    22.6 (documents/notes/gdn2_baseline_plan.md, step 8).
+    """
+
+    def __init__(self, channels, size):
+        super().__init__(channels, channels, size, groups=channels, bias=False)
+
+    def forward(self, x):
+        tokens, size = x.shape[1], self.kernel_size[0]
+        # Summed in fp32 and rounded once, whatever dtype x and the weight come in.
+        weight = self.weight[:, 0].to(torch.promote_types(x.dtype, torch.float32))
+        padded = F.pad(x, (0, 0, size - 1, 0))  # zeros before the first token
+        out = weight[:, 0] * padded[:, :tokens]  # the oldest token's share
+        for i in range(1, size):
+            out = out + weight[:, i] * padded[:, i : i + tokens]
+        return out.to(x.dtype)
+
+
 class GatedDeltaNet2(nn.Module):
     """One GDN-2 layer, `[B, T, dmodel] -> [B, T, dmodel]`; the module docstring has its
     equations.
@@ -245,9 +268,9 @@ class GatedDeltaNet2(nn.Module):
             _linear(dmodel, head_dim), _linear(head_dim, dmodel, bias=True)
         )
         # PyTorch's init, as in both public implementations.
-        self.q_conv = self._causal_conv()
-        self.k_conv = self._causal_conv()
-        self.v_conv = self._causal_conv()
+        self.q_conv = CausalConv(dmodel, conv_size)
+        self.k_conv = CausalConv(dmodel, conv_size)
+        self.v_conv = CausalConv(dmodel, conv_size)
         # exp(A_log) ~ U(1, 16) per head, and softplus(dt_bias) = dt, log-uniform in
         # [0.001, 0.1]: at W_f2 W_f1 x = 0 a channel keeps between 20% and 99.9% of its
         # state per token.
@@ -256,30 +279,14 @@ class GatedDeltaNet2(nn.Module):
         self.dt_bias = nn.Parameter(dt + torch.log(-torch.expm1(-dt)))
         self.norm = RMSNorm(head_dim, eps=1e-5)
 
-    def _causal_conv(self):
-        return nn.Conv1d(
-            self.dmodel,
-            self.dmodel,
-            self.conv_size,
-            groups=self.dmodel,
-            padding=self.conv_size - 1,
-            bias=False,
-        )
-
     def forward(self, x):
         batch, tokens, _ = x.shape
         heads = (batch, tokens, self.q_heads, self.head_dim)
 
-        def mixed(conv, y):
-            # The convolution pads both ends; its first `tokens` outputs are the causal
-            # ones.
-            y = conv(y.transpose(1, 2))[..., :tokens]
-            return F.silu(y).transpose(1, 2).contiguous().view(heads)
-
         out = gdn2_recurrence(
-            mixed(self.q_conv, self.q_proj(x)),
-            mixed(self.k_conv, self.k_proj(x)),
-            mixed(self.v_conv, self.v_proj(x)),
+            F.silu(self.q_conv(self.q_proj(x))).view(heads),
+            F.silu(self.k_conv(self.k_proj(x))).view(heads),
+            F.silu(self.v_conv(self.v_proj(x))).view(heads),
             self._log_decay(x),
             torch.sigmoid(self.b_proj(x)).view(heads),
             torch.sigmoid(self.w_proj(x)).view(heads),

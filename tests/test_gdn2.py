@@ -21,7 +21,12 @@ from hydra.utils import instantiate
 import resolver  # noqa: F401
 from src.core import gdn2
 from src.core.attention import build_attention
-from src.core.gdn2 import GatedDeltaNet2, gdn2_recurrence, gdn2_reference
+from src.core.gdn2 import (
+    CausalConv,
+    GatedDeltaNet2,
+    gdn2_recurrence,
+    gdn2_reference,
+)
 from src.core.mfu import model_flops_per_token
 from src.core.model import parameter_groups
 
@@ -280,14 +285,14 @@ def _x(layer, batch=2, tokens=TOKENS, seed=3):
     return torch.randn(batch, tokens, layer.dmodel, generator=generator)
 
 
-def _randomized(layer, seed=5):
+def _randomized(layer, seed=5, size=0.3):
     """Every weight away from its init: the bias and the norm's weight start as 0 and 1,
     where a mistake in how they are used would not show."""
     generator = torch.Generator().manual_seed(seed)
     with torch.no_grad():
         for parameter in layer.parameters():
             noise = torch.randn(parameter.shape, generator=generator)
-            parameter.add_(0.3 * noise.to(parameter.dtype))
+            parameter.add_(size * noise.to(parameter.dtype))
     return layer
 
 
@@ -369,6 +374,26 @@ def _by_hand(layer, x):
     gate = linear("g_proj.1", linear("g_proj.0", x)) + p["g_proj.1.bias"]
     gate = F.silu(gate) if layer.output_gate == "silu" else torch.sigmoid(gate)
     return linear("o_proj", out.flatten(-2) * gate)
+
+
+@pytest.mark.parametrize("size, tokens", [(4, 9), (4, 2), (1, 5), (6, 7)])
+def test_the_filter_is_a_causal_depthwise_convolution(size, tokens):
+    """The sum of shifted products against nn.Conv1d on the same weight, padded in front:
+    the output and both gradients, also for fewer tokens than the filter sees."""
+    torch.manual_seed(0)
+    conv = CausalConv(5, size).double()
+    assert conv.weight.shape == (5, 1, size)
+    x = torch.randn(2, tokens, 5, dtype=torch.float64, requires_grad=True)
+    expected = F.conv1d(
+        F.pad(x.transpose(1, 2), (size - 1, 0)), conv.weight, groups=5
+    ).transpose(1, 2)
+    actual, target = conv(x), torch.randn(2, tokens, 5, dtype=torch.float64)
+    for ours, theirs in zip(
+        (actual, *torch.autograd.grad((actual * target).sum(), (x, conv.weight))),
+        (expected, *torch.autograd.grad((expected * target).sum(), (x, conv.weight))),
+        strict=True,
+    ):
+        torch.testing.assert_close(ours, theirs, rtol=1e-12, atol=1e-12)
 
 
 @pytest.mark.parametrize("output_gate", ["silu", "sigmoid"])
@@ -497,7 +522,7 @@ LAYOUTS = {
 }
 
 
-def _h4_model(overrides=(), attention="gdn2", seed=0, device="cpu"):
+def _h4_model(overrides=(), attention="gdn2", seed=0, device="cpu", tokens=H4_TOKENS):
     """An h4 model built as main.py builds one: torch.manual_seed, then instantiate."""
     with initialize_config_dir(
         version_base=None,
@@ -506,7 +531,7 @@ def _h4_model(overrides=(), attention="gdn2", seed=0, device="cpu"):
         cfg = compose(
             config_name="h4",
             overrides=[
-                f"common.sequence_length={H4_TOKENS}",
+                f"common.sequence_length={tokens}",
                 f"common.vocab_size={VOCAB}",
                 f"common.attention.type={attention}",
                 *overrides,
@@ -557,6 +582,33 @@ def test_each_layout_trains_on_the_cpu(layout):
         optimizer.step()
         losses.append(loss.item())
     assert losses[-1] < losses[0] - 0.1, losses
+
+
+@pytest.mark.parametrize("layout, graphs", [("pure", 5), ("dense31", 6), ("ame31", 6)])
+def test_compiled_blocks_share_their_graphs_and_never_recompile(layout, graphs):
+    """`compile_blocks_full` on the stack. Dynamo cannot trace the recurrence, and it
+    splits each of the three frames around the call: five graphs per gdn2 block, where a
+    dense or an AME block is one. A count that grew with the blocks would reach dynamo's
+    recompile limit of 8 and silently leave the later blocks uncompiled."""
+    compiled = []
+
+    def counting(graph, _):
+        compiled.append(graph)
+        return graph
+
+    torch._dynamo.reset()
+    model = _h4_model(LAYOUTS[layout][0])
+    for block in model.encoder.blocks:
+        block.compile(backend=counting)
+    generator = torch.Generator().manual_seed(1)
+    ids = torch.randint(0, VOCAB, (2, H4_TOKENS), generator=generator)
+    counts = []
+    for _ in range(3):
+        with torch.autocast("cpu", dtype=torch.bfloat16):
+            logits = model(ids)
+        logits.float().sum().backward()
+        counts.append(len(compiled))
+    assert counts == [graphs] * 3
 
 
 def _build(attention, dmodel=64, q_heads=4, kv_heads=2):
@@ -660,3 +712,184 @@ def test_in_a_hybrid_each_layer_reports_its_own_flops():
             pure, tokens
         )
         assert difference == dense_layer - gdn2_layer
+
+
+# ---------------------------------------------------------------------------
+# On CUDA: the kernel against the loop, and training through it. An error is fla's own
+# measure, RMS(a - b) / RMS(b), and 0.005 the bound of fla's own tests. Without fla-core on
+# PYTHONPATH each of these fails with the ImportError that says how to get it. Run with
+# -rP to read what they measured.
+
+FP32_BOUND = 0.005
+BF16_BOUND = 0.02
+KERNEL_SHAPES = [(2, 2048, 6, 128), (1, 200, 2, 128), (2, 64, 2, 32)]
+H4_LONG = 160  # two and a half of the kernel's 64-token chunks
+
+
+def _kernel(*inputs):
+    return gdn2_recurrence(*inputs, backend="kernel")
+
+
+def _errors(actual, expected):
+    """name -> RMS(actual - expected) / RMS(expected), for two dicts of tensors."""
+
+    def rms(x):
+        return x.float().square().mean().sqrt()
+
+    found = {}
+    for name, truth in expected.items():
+        assert actual[name].isfinite().all(), name
+        found[name] = (rms(actual[name].float() - truth.float()) / rms(truth)).item()
+    return found
+
+
+def _cuda_inputs(*shape):
+    inputs = _inputs(*shape, dtype=torch.float32)
+    return {name: x.cuda() for name, x in inputs.items()}
+
+
+def _largest(errors):
+    name = max(errors, key=errors.get)
+    return f"output {errors['out']:.2e}, largest {errors[name]:.2e} ({name})"
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("shape", KERNEL_SHAPES[1:])
+def test_on_cuda_our_loop_is_flas_loop(shape):
+    """`naive_recurrent_gdn2` was written from the paper independently of ours. It wants
+    q and k already normalized."""
+    gdn2._load_kernel()
+    from fla.ops.gdn2.naive import naive_recurrent_gdn2
+
+    def theirs(q, k, *others):
+        return naive_recurrent_gdn2(gdn2._unit(q), gdn2._unit(k), *others)[0]
+
+    inputs = _cuda_inputs(*shape)
+    expected = _with_gradients(theirs, inputs)
+    errors = _errors(_with_gradients(gdn2_reference, inputs), expected)
+    print(shape, _largest(errors))
+    assert max(errors.values()) < 1e-5, errors
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("shape", KERNEL_SHAPES)
+def test_on_cuda_the_kernel_is_the_loop(shape):
+    """Output and all six gradients in fp32."""
+    inputs = _cuda_inputs(*shape)
+    expected = _with_gradients(gdn2_reference, inputs)
+    errors = _errors(_with_gradients(_kernel, inputs), expected)
+    print(shape, _largest(errors))
+    assert max(errors.values()) < FP32_BOUND, errors
+
+
+@pytest.mark.gpu
+def test_on_cuda_the_kernel_holds_under_large_decays():
+    """Inside a chunk the kernel works with running sums of g, and a huge decay takes the
+    later ones' precision (fla#1404). The layer starts with decays up to 1.6 per token;
+    these are spread evenly, on a log scale, from 0.001 to 100."""
+    inputs = _cuda_inputs(1, 200, 2, 128)
+    generator = torch.Generator("cuda").manual_seed(7)
+    spread = torch.rand(inputs["g"].shape, generator=generator, device="cuda")
+    inputs["g"] = -(10 ** (5 * spread - 3))
+    expected = _with_gradients(gdn2_reference, inputs)
+    errors = _errors(_with_gradients(_kernel, inputs), expected)
+    print(_largest(errors))
+    assert max(errors.values()) < FP32_BOUND, errors
+
+
+def _layer_with_gradients(layer, x, backend, autocast):
+    layer.backend = backend
+    layer.zero_grad(set_to_none=True)
+    x = x.clone().requires_grad_(True)
+    with torch.autocast("cuda", dtype=torch.bfloat16, enabled=autocast):
+        out = layer(x)
+    generator = torch.Generator("cuda").manual_seed(1)
+    target = torch.randn(out.shape, generator=generator, device="cuda")
+    (out.float() * target).sum().backward()
+    gradients = {name: p.grad for name, p in layer.named_parameters()}
+    return {"out": out.detach(), "x": x.grad, **gradients}
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("autocast", [False, True], ids=["fp32", "bf16"])
+def test_on_cuda_the_layer_computes_the_same_on_both_paths(autocast):
+    """The output and the gradient of the input and of every parameter, with the same
+    weights. Under autocast the two paths get the same bf16 inputs."""
+    layer = _randomized(_layer(256, 2), size=0.03).cuda()
+    x = _x(layer, tokens=200).cuda()
+    expected = _layer_with_gradients(layer, x, "reference", autocast)
+    errors = _errors(_layer_with_gradients(layer, x, "kernel", autocast), expected)
+    print(_largest(errors))
+    assert max(errors.values()) < (BF16_BOUND if autocast else FP32_BOUND), errors
+
+
+def _cuda_ids(batch=4):
+    generator = torch.Generator().manual_seed(1)
+    return torch.randint(0, VOCAB, (batch, H4_LONG + 1), generator=generator).cuda()
+
+
+def _loss(model, ids, autocast=True):
+    with torch.autocast("cuda", dtype=torch.bfloat16, enabled=autocast):
+        logits = model(ids[:, :-1])
+    return F.cross_entropy(logits.float().flatten(0, 1), ids[:, 1:].flatten())
+
+
+@pytest.mark.gpu
+def test_on_cuda_compiled_blocks_compute_what_eager_ones_do():
+    """The loss and every gradient of a pure stack, in fp32."""
+    torch._dynamo.reset()
+    model, ids = _h4_model(device="cuda", tokens=H4_LONG), _cuda_ids()
+
+    def run():
+        model.zero_grad(set_to_none=True)
+        loss = _loss(model, ids, autocast=False)
+        loss.backward()
+        gradients = {name: p.grad.clone() for name, p in model.named_parameters()}
+        return {"out": loss.detach(), **gradients}
+
+    eager = run()
+    for block in model.encoder.blocks:
+        block.compile()
+    errors = _errors(run(), eager)
+    print(_largest(errors))
+    assert max(errors.values()) < FP32_BOUND, errors
+
+
+def _cuda_steps(layout, steps, monkeypatch=None):
+    """The losses of a few optimizer steps, as a 1-GPU job takes them: whole blocks
+    compiled, under bf16 autocast. With `monkeypatch`, a recompile after the first step
+    is an error."""
+    torch._dynamo.reset()
+    model = _h4_model(LAYOUTS[layout][0], device="cuda", tokens=H4_LONG)
+    for block in model.encoder.blocks:
+        block.compile()
+    optimizer = torch.optim.AdamW(parameter_groups(model, 0.1), lr=1e-3)
+    ids, losses = _cuda_ids(), []
+    for step in range(steps):
+        if step == 1 and monkeypatch is not None:
+            monkeypatch.setattr(torch._dynamo.config, "error_on_recompile", True)
+        loss = _loss(model, ids)
+        optimizer.zero_grad()
+        loss.backward()
+        for name, parameter in model.named_parameters():
+            assert parameter.grad is not None, name
+            assert parameter.grad.isfinite().all(), name
+        optimizer.step()
+        losses.append(loss.item())
+    return losses
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("layout", LAYOUTS)
+def test_on_cuda_each_layout_trains_compiled_in_bf16(layout, monkeypatch):
+    losses = _cuda_steps(layout, 5, monkeypatch)
+    print(losses)
+    assert all(map(math.isfinite, losses)) and losses[-1] < losses[0] - 0.1, losses
+
+
+@pytest.mark.gpu
+def test_on_cuda_two_runs_from_one_seed_agree():
+    first, second = _cuda_steps("pure", 5), _cuda_steps("pure", 5)
+    difference = max(abs(a - b) for a, b in zip(first, second))
+    print(f"largest loss difference over 5 steps: {difference:.2e}")
+    assert difference < 1e-3, (first, second)

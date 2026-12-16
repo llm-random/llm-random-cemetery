@@ -60,10 +60,10 @@ CASES = {
     "one_process_v5_gate": (1, ["+trainer.mem_parallel_size=1", V5_GATE], 40, 18, True),
     "four_ranks_fsdp2_v5_gate": (4, [*FOUR_RANKS, V5_GATE], 60, 30, True),
     # configs/gdn2: the pure stack, which has no banks, and the hybrid whose one AME
-    # layer of four has them.
-    "one_process_gdn2": (1, [GDN2], 40, 18, True),
-    "four_ranks_fsdp2_gdn2": (4, [GDN2, "common.batch_size=8"], 40, 18, True),
-    "four_ranks_fsdp2_gdn2_ame31": (4, [*FOUR_RANKS, *GDN2_AND_AME], 40, 18, True),
+    # layer of four has them. Few steps, because the CPU runs the slow reference loop.
+    "one_process_gdn2": (1, [GDN2], 24, 9, True),
+    "four_ranks_fsdp2_gdn2": (4, [GDN2, "common.batch_size=8"], 24, 9, True),
+    "four_ranks_fsdp2_gdn2_ame31": (4, [*FOUR_RANKS, *GDN2_AND_AME], 24, 9, True),
     "four_ranks_ddp": (
         4,
         [
