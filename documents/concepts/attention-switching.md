@@ -24,8 +24,9 @@ Registered types and their state:
 | `mqa` | real | one shared kv head (`kv_heads = 1`) |
 | `mla` | interface | multi-head latent attention (DeepSeek-style kv compression) |
 | `mamba2` | interface | Mamba-2 state-space mixer; brings its own scan kernel |
-| `gated_deltanet` | interface | gated DeltaNet linear attention; chunked-scan kernel |
-| `ame` | interface | **attention memory embedding — this project's method** |
+| `gated_deltanet` | interface | gated DeltaNet linear attention, the first version of `gdn2`; chunked-scan kernel |
+| `ame` | real | **attention memory embedding — this project's method** (`src/core/ame.py`) |
+| `gdn2` | real, on branch `gdn2_baseline` | Gated DeltaNet-2, AME's sub-quadratic baseline: a recurrence in place of attention (`src/core/gdn2.py`, [below](#gdn-2)) |
 
 `mha`/`mqa`/`gqa` are one `RoPEAttention` differing only in kv head count (`mha` is
 bit-equal to `gqa` with `kv_heads = q_heads`). The interface types construct from a
@@ -68,11 +69,47 @@ common:
 `build_attention` checks the keys against the type's own option list and names the
 offender, so a typo in a sweep fails at build time rather than reaching the model.
 
-Only a type listed in `_TYPE_OPTIONS` takes a block — today that is `ame` alone. A block
-named after any other registered type (`{type: gqa, gqa: {...}}`, or one aimed at a
+Only a type listed in `_TYPE_OPTIONS` takes a block: `ame`, `gqa` and `gdn2`. A block
+named after any other registered type (`{type: mha, mha: {...}}`, or one aimed at a
 still-planned type) is a build error, not a silent no-op: the builders for those types
 filter their keyword arguments down to the shared set, so an options block would
 otherwise be accepted, validated and then dropped.
+
+## GDN-2
+
+```yaml
+common:
+  attention:
+    type: gdn2
+    gdn2:                  # every key is optional; these are the defaults
+      head_dim: 128        # dmodel / kv_heads; there are dmodel / head_dim heads
+      conv_size: 4         # tokens seen by the filter on queries, keys and values
+      output_gate: silu    # or sigmoid
+      backend: auto        # kernel on a GPU, reference elsewhere
+```
+
+The recurrence has two paths with the same arguments:
+
+- `kernel`: fla-core's Triton kernel, on a GPU only. fla-core is not in our environment:
+  `scripts/gdn2_pylib.sh <dir>` builds its folder, and the job puts it on `PYTHONPATH`. The
+  first call of every process compiles for about two minutes.
+- `reference`: a loop over tokens in PyTorch. It runs anywhere, and the kernel is tested
+  against it.
+
+A GDN-2 layer has no QK-norm or KV-shift switch: it normalizes queries and keys itself and
+mixes neighbouring tokens with its filters. So the stack-wide `qk_norm` and `shift` are build
+errors on a stack with a GDN-2 layer. In a hybrid they go in the other type's block:
+
+```yaml
+common:
+  attention:
+    type: gdn2
+    mix: {type: gqa, layers: every_4th}
+    gqa: {qk_norm: true, shift: true}
+```
+
+The decisions, the matched feed-forward widths and the measurements are in
+[gdn2_baseline_plan.md](../notes/gdn2_baseline_plan.md); the configs are `configs/gdn2/`.
 
 ## Adding a real implementation
 
