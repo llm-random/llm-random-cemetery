@@ -1,7 +1,7 @@
 # AME at h12 with query and key vectors half as long: ame_qk128_h12.yaml with
 # common.attention.ame.bank_dhead = 32, so both memory banks have half of the standard
 # model's parameters, 0.46B in place of 0.93B. Asked by Maciej on 2026-12-15. One
-# submit = 1 run. Not run yet.
+# submit = 1 run. Run on 2026-12-16 (LEM): W&B ap0107hf, final_ce 3.1348.
 #
 # tau starts at sqrt(32) = 5.7 and the slopes are the standard model's. The banks take
 # less memory than the standard model's, so the micro-batch is its 32 again. QK^T

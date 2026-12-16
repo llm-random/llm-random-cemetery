@@ -1,7 +1,8 @@
 # AME at h16 on one LEM node (4 H100) with query and key vectors twice as long: the
 # standard AME model (recipe v5) with common.attention.ame.bank_dhead = 128 in place of
 # 64, so both memory banks have twice the parameters, 3.30B in place of 1.65B. See
-# ame_qk128_h12.yaml. Asked by Maciej on 2026-12-15. One submit = 1 run. Not run yet.
+# ame_qk128_h12.yaml. Asked by Maciej on 2026-12-15. One submit = 1 run. Run on
+# 2026-12-16 (LEM): W&B 8w7uda6m, final_ce 2.8486.
 #
 # A copy of configs/standard/ame_h16_4gpu.yaml merged with the ame_h16.yaml it builds
 # on (AME v5, LEM); those two explain the recipe and the parallel settings. Only these
