@@ -1,6 +1,6 @@
 # GDN-2 baseline for AME: plan
 
-**Status (2026-12-16):** step 1 is done. The kernel gate passed on an H100 (entropy job 54020), with the 13 variants that do not compile there left out ([decision 10](#decisions)). Steps 2 to 10 are being built on branch `gdn2_baseline`.
+**Status (2026-12-16): GDN-2 is built on branch `gdn2_baseline` (`0642aac2`), not merged and not pushed.** The layer, its options, the configs of three layouts and the tests are there ([records](#records)). It trains on one H100, alone and mixed with dense or AME layers, at about 1.4 to 1.6 times the time of a dense step ([table D](#validation)). Open in this plan: the two smokes on four H100s, which wait in entropy's queue (jobs 54061 and 54062). No learning rate is tuned and no full run has been made.
 
 AME needs a baseline from the sub-quadratic family it competes with. This plan builds Gated DeltaNet-2 (GDN-2; Hatamizadeh, Choi, Kautz, arXiv 2605.22791) as an attention type of the H-balanced model, alone and mixed with dense or AME layers, and tests it on the CPU and on GPUs. The training runs and the comparison come after it ([after this plan](#after-this-plan)).
 
@@ -128,14 +128,14 @@ Read from the source and the wheel on 2026-12-15:
 - `packaging` 26.0 is in our environment, `einops` and `fla` are not. Both wheels are pure Python.
 - Importing `fla` imports `triton` and reads the GPU's name and capability. So it is imported lazily, in the training process, and never on macOS.
 - The chunk size is fixed at 64. Our 2048 tokens are 32 chunks.
-- `chunk_gdn2` is `@torch.compiler.disable`: under `compile_blocks_full` a block compiles as two graphs around the call.
+- `chunk_gdn2` is `@torch.compiler.disable`: under `compile_blocks_full` it runs uncompiled, and the rest of the block compiles as five graphs around it ([record](#records)).
 - Upstream's own test accepts a 0.005 error ratio between the kernel and the token loop, for outputs and gradients. The same bound is used here.
 - NVIDIA's `GatedDeltaNet-2` repository is under a non-commercial license. It was read for hyperparameters. No code is copied from it.
 
 Open before step 1, and what it found:
 
 - Whether the kernel is correct on torch 2.7.1 with Triton 3.3.1 on an H100. **It is, in fp32 and in bf16, once the 8-warp variants of two of its kernels are left out** ([decision 10](#decisions)). Upstream supports Triton >= 3.3 but recommends >= 3.9 on Hopper (the H100's generation), and names GDN-2 for illegal memory accesses on older Triton with Blackwell.
-- Its behaviour under bf16 autocast, `compile_blocks_full` and FSDP2. **Autocast changes nothing.** Steps 8 and 9 test the other two.
+- Its behaviour under bf16 autocast, `compile_blocks_full` and FSDP2. **None of the three breaks it** (step 8): compiled blocks compute what uncompiled ones do, and under FSDP2 on two GPUs the losses stay within 0.006 of one GPU's.
 - Its start-up cost. **About 2 minutes for the first call of every process on an H100, 1.7 of them compiling.** Triton 3.3.1's `autotune` cannot cache its results, so every job tunes again. fla has a cache of tuned configs of its own, off by default (`FLA_CACHE_MODE`, `FLA_CONFIG_DIR`).
 
 Why a folder and not the lock: `pixi.lock` is pinned at format v6 (`tests/test_repo_hygiene.py`), and every pixi we have rewrites it to v7 and re-solves. Declaring the two packages is the first item [after this plan](#after-this-plan).
@@ -329,6 +329,67 @@ One entry per step: date, commit, what was measured, what departed from the plan
 - The branch was brought up to date with `ame_main` (merge `a02e17cf`), which now scores every training on downstream tasks, and the test baseline is measured again on that commit.
 - GPU-hours used: 1.37 of 8.
 
+**Steps 2 to 7, 2026-12-16: the layer, its registry type, the configs and the CPU tests.**
+
+| Step | Commit | What was built | What its tests show |
+|---|---|---|---|
+| 2 | `0ecdf52d` | `src/core/gdn2.py`: the reference loop, and the call to the kernel | The loop equals the state equation written out with matrices, to 1e-10 in fp64, output and gradients |
+| 3 | `d4d76445` | The layer, `GatedDeltaNet2` | Its parameters are [the table's](#the-layer), and its output equals the equations computed by hand |
+| 4, 5 | `9eb8ccb6` | The type `gdn2` with its options and schema field; its cost and optimizer groups | All three layouts train on the CPU. The FLOPs equal a count by hand |
+| 6 | `3cf00f81` | `configs/gdn2/`: six recipes, three 4-GPU twins, five smokes | Every total and FLOP count of this file, exactly ([table C](#validation)) |
+| 7 | `247edef8` | GDN-2 cases in the existing tests of the export, the downstream scorer and the continuation, and one training run of `tiny_local` | An export gives the same tensors and logits bitwise. A killed and continued run ends bitwise where an uninterrupted one does: pure GDN-2 on one process and on four, and the AME hybrid on four |
+
+- The tests were tested: 27 deliberate mistakes in the code and configs, one at a time. They caught 26 at once, and the last one after a test was extended (the decay computed in bf16).
+- Not in the plan, found on the way:
+  - **A compiled GDN-2 block is five graphs, not two.** torch 2.7.1 cannot split a graph inside a nested call, so it splits each of the three functions around the kernel. A dense or an AME block is one graph. All GDN-2 blocks share the five, and nothing recompiles after the first step.
+  - **On 4 GPUs the decay rates are rounded to bf16.** FSDP2 hands every layer its parameters in bf16, so `A_log` and `dt_bias` are too, which moves a decay rate by up to about 2%. Everything computed from them is fp32.
+  - A stack-wide `qk_norm: false` or `shift: false` is an error on a stack with a GDN-2 layer too, not only `true`.
+  - **The scorer that runs after a training now has a Triton cache of its own** (`eedb842c`), as the training has. It compiled nothing before GDN-2, because it runs AME on its reference path. With Triton's default under `$HOME`, GDN-2 runs that finish together would break each other's files.
+
+**Step 8, 2026-12-16: the GPU tests all pass.**
+
+- `pytest -m gpu tests/test_gdn2.py` on one H100 of entropy, commit `eedb842c`: `13 passed, 58 deselected, 1 warning in 590.89s (0:09:50)` (job 54039).
+- The whole GPU suite on two H100s, commit `502c8965`: `57 passed, 1142 deselected, 1 warning in 776.62s (0:12:56)` (job 54058). 16 of the 57 are GDN-2's. Three of those came after the first job: two check that the kernel never looks ahead, one trains the 4-GPU configs on two GPUs.
+
+| Compared | Output or loss | Largest gradient | Bound |
+|---|---|---|---|
+| Our reference loop with fla's own, fp32 | 0.0000001 | 0.0000002 | 0.00001 |
+| The kernel with the loop, fp32, at three shapes | 0.0012 | 0.0024 | 0.005 |
+| The same, decays from 0.001 to 100 per token | 0.0012 | 0.0023 | 0.005 |
+| A whole layer through the kernel and through the loop, fp32 | 0.0012 | 0.0032 | 0.005 |
+| The same under bf16 autocast | 0.0055 | 0.0074 | 0.02 |
+| Four compiled blocks with the same blocks uncompiled, fp32 | 0.0000001 | 0.0003 | 0.005 |
+| Two training runs from one seed, 5 steps | 0 | — | 0.001 |
+| The 4-GPU configs on two GPUs with their 1-GPU recipes on one, shrunk to h4, 4 steps | 0.006 | — | 0.05 |
+
+Ratios as in table A; the last two rows are the largest difference in loss. The three layouts also train compiled in bf16, with no recompile after the first step. Inputs that differ from token t on give the same outputs before t, bit for bit, for t inside the kernel's 64-token chunks and at their edges.
+
+- **Large decays are safe.** The kernel keeps this accuracy up to decays of about 10,000 per token. At 100,000 the largest error is 1%, at 1,000,000 it is 7% ([fla#1404](https://github.com/fla-org/flash-linear-attention/pull/1404)). The layer starts at 1.6 per token or less.
+- **A GDN-2 layer takes three times as long as a dense one at 2048 tokens.** One h12 layer, forward and backward at the training shape `[32, 2048, 768]`, compiled, bf16: 19.5 ms, against 6.3 ms for dense v3's. fla's kernel alone takes 12.0 ms of it.
+- **Departure from the plan: the three convolutions are computed as sums of shifted products,** not by `nn.Conv1d`, with the same weights and the same result (to 0.0000002 in fp32). The GPU's depthwise convolution took 6.9 ms of the layer, the sums take 3.1 ms. The whole layer went from 22.6 to 19.5 ms (jobs 54029 and 54035).
+
+**Step 9, 2026-12-16: the training smokes on one H100 all passed** ([table D](#validation)). The two on four H100s are queued (jobs 54061 and 54062).
+
+- **The trained model cannot see the future, and the kernel computes what the loop computes.** Pure GDN-2 learned so much faster than dense that this was checked on the first smoke's export, on held-out rows (job 54059). With every token from some position on replaced, no earlier logit changed, bit for bit, at seven positions. With all 12 layers on the token loop instead of the kernel the loss of 8 rows is 4.68013, against 4.68007. And `scripts/eval_holdout.py` gives exactly the run's `final_ce`.
+- **Mean train loss over the same steps.** All five use learning rate 2^-8 and the same 38 warmup steps. After those the smokes lower the rate to a tenth by step 150, and the two standard runs stay near its peak, so the last rows favour the smokes.
+
+  | Steps | dense (`m8iemgcw`) | AME (`b4jgmwco`, v4) | pure GDN-2 | GDN-2 + dense | GDN-2 + AME |
+  |---|---|---|---|---|---|
+  | 10–19 | 7.453 | 7.384 | 7.106 | 7.700 | 7.034 |
+  | 30–39 | 6.800 | 6.572 | 6.381 | 6.866 | 6.066 |
+  | 50–59 | 6.466 | 6.037 | 5.722 | 6.400 | 5.556 |
+  | 90–99 | 6.006 | 5.344 | 4.997 | 5.731 | 4.963 |
+  | 140–149 | 5.594 | 4.856 | 4.653 | 5.291 | 4.597 |
+
+  Dense attention starts slowly here, alone and inside the hybrid. This says nothing about the end of a run: AME leads dense by 0.7 at step 150 and ends 0.07 behind it.
+- **Speed.** An h12 step takes 5.32 s for pure GDN-2, 4.77 s with dense 3:1 and 4.91 s with AME 3:1. On LEM a standard dense step took 3.39 s and an AME step 3.88 s, so pure GDN-2 is about 1.6 times slower than dense at 2048 tokens, with 18.5% fewer FLOPs.
+- **Start-up.** Six to seven minutes to the first step: 3.5 to 4 for the model and the dataset, which every run needs, and 2.5 for compiling.
+- **Recompiles.** One or two while the first step compiles, 8 to 11 at the first evaluation, which runs without gradients. None in any later step.
+- The first smoke's scores on the downstream tasks are near chance, as they should be after 150 steps. The scoring took 10 min 14 s.
+- The first step adds almost nothing through a GDN-2 layer: an update of norm 0.01 to a residual stream of norm 43, where the feed-forward adds 11. That is the paper's init, which is small twice in the output gate, and not a mistake.
+- The recipes now take their checkpoint interval and time limit from these speeds (`0642aac2`). For h16 they are estimates from h12's.
+- GPU-hours used: 3.5 of 8.
+
 ### Validation
 
 **A. The kernel on an entropy H100 (step 1): gate passed.** Job 54020, 2026-12-16: torch 2.7.1+cu128, Triton 3.3.1, fla-core 0.6.1 without the 8-warp variants of its two state kernels; NVIDIA H100 80GB HBM3, driver 595.112.07. The first try, with them, is in the [records](#records).
@@ -354,43 +415,45 @@ One entry per step: date, commit, what was measured, what departed from the plan
 
 **B. Tests.**
 
-| Suite | Baseline (step 1) | Final (step 10) |
+| Suite | Baseline (before step 2) | Final (step 10) |
 |---|---|---|
-| CPU gate: passed / skipped / failed | 929 / 0 / 0 | |
-| Slow CPU tests: passed / skipped / failed | 36 / 0 / 0 | |
-| `black --check` | clean, 93 files | |
-| `pytest -m gpu tests/test_gdn2.py` | — | |
-| `pytest -m gpu`, whole suite | — | |
+| CPU gate: passed / skipped / failed | 983 / 0 / 0 | 1101 / 0 / 0 (`0642aac2`) |
+| Slow CPU tests: passed / skipped / failed | 36 / 0 / 0 | 40 / 0 / 0 (`eedb842c`) |
+| `black --check` | clean, 97 files | clean, 100 files (`0642aac2`) |
+| `pytest -m gpu tests/test_gdn2.py` | — | 16 / 0 / 0 in job 54058 on two H100s; 13 / 0 / 0 in job 54039 on one, before the last three were added |
+| `pytest -m gpu`, whole suite | — | 57 / 0 / 0 (job 54058, two H100s) |
+
+The baseline is `a02e17cf`, the branch after it was brought up to date with `ame_main`: the CPU gate in 25 min 26 s on the laptop, the slow tests in 49 min 25 s on a100a (job 54022). On `c6b8fd10`, where the branch started, it was 929 and 36. The final slow tests took 58 min 49 s on a100a (job 54041). The commits after `eedb842c` change only `configs/gdn2`, its tests and the GPU tests, so they were not run again.
 
 **C. Matching, measured on the real layer (step 6).**
 
-| Config | `dff` | Active parameters | Against dense | Training FLOPs per token |
+| Config | `dff` | Active parameters | Against dense | Training FLOPs per token (against dense) |
 |---|---|---|---|---|
-| `gdn2_h12` | | | | |
-| `gdn2_dense31_h12` | | | | |
-| `gdn2_ame31_h12` | | | | |
-| `gdn2_h16` | | | | |
-| `gdn2_dense31_h16` | | | | |
-| `gdn2_ame31_h16` | | | | |
+| `gdn2_h12` | 2144 | 183,880,008 | +0.232% | 892,477,440 (−18.5%) |
+| `gdn2_dense31_h12` | 2368 | 183,552,546 | +0.053% | 941,856,768 (−14.0%) |
+| `gdn2_ame31_h12` | 2368 | 183,561,834 | +0.058% | 941,884,416 (−14.0%) |
+| `gdn2_h16` | 2912 | 355,470,464 | +0.213% | 1,861,091,328 (−16.2%) |
+| `gdn2_dense31_h16` | 3200 | 354,888,480 | +0.049% | 1,948,876,800 (−12.3%) |
+| `gdn2_ame31_h16` | 3200 | 354,904,992 | +0.053% | 1,948,925,952 (−12.3%) |
 
 **D. Training smokes on entropy (step 9).**
 
-| Smoke | Job | Loss, first 10 / last 10 steps | s/step | MFU | Peak memory | First step after (s) | Recompiles | Pass |
+| Smoke | Job | Loss, first 10 / last 10 steps | s/step | MFU | Peak memory (GiB) | First step after (s) | Recompiles after the first step | Pass |
 |---|---|---|---|---|---|---|---|---|
-| `smoke_gdn2_h12_entropy` | | | | | | | | |
-| `smoke_gdn2_dense31_h12_entropy` | | | | | | | | |
-| `smoke_gdn2_ame31_h12_entropy` | | | | | | | | |
-| `smoke_gdn2_h16_4gpu_entropy` | | | | | | | | |
-| `smoke_gdn2_ame31_h16_4gpu_entropy` | | | | | | | | |
+| `smoke_gdn2_h12_entropy` | 54040 | 9.03 / 4.65 | 5.32 | 17.8% | 59.2 | 416 | 0 | yes |
+| `smoke_gdn2_dense31_h12_entropy` | 54047 | 8.84 / 5.29 | 4.77 | 21.0% | 57.2 | 366 | 0 | yes |
+| `smoke_gdn2_ame31_h12_entropy` | 54057 | 8.83 / 4.60 | 4.91 | 20.3% | 62.5 | 372 | 0 | yes |
+| `smoke_gdn2_h16_4gpu_entropy` | 54061, queued | | | | | | | |
+| `smoke_gdn2_ame31_h16_4gpu_entropy` | 54062, queued | | | | | | | |
 
-`final_ce` of the first smoke: logged —, from the export —.
+`final_ce` of the first smoke: logged 4.62890625, from the export 4.62890625 (job 54059). Of the other two h12 smokes: 5.2500 with dense, 4.5742 with AME.
 
 ## After this plan
 
 Each item needs Maciej's go.
 
 1. **Declare the kernel in the environment.** `fla-core == 0.6.1` and `einops == 0.8.2` in `pixi.toml`, and the two wheels added to `pixi.lock` by hand for the three platforms, so the lock stays at v6 and nothing is re-solved. Then `scripts/sync_cluster_env.sh <PIXI_HOME> --apply` on each cluster that will run GDN-2, and the `PYTHONPATH` line leaves the configs. This changes his cluster environments.
-2. **The runs.** The LR grid at h12 for the three layouts (n = 7, 8, 9, one step further when the best is on an edge), then h16. Which cluster, and whether the partners are rerun there: today dense h12's best (2^-7) is on LEM, gated AME's (2^-8) on entropy, and the standard AME v5 runs have not run. Each start compiles and tunes the kernel for about 2 minutes, on every GPU of the job; compiled kernels kept between jobs would leave 27 s. They have to be copied into each rank's own folder first, because ranks that share one race (`isolate_triton_cache` in `main.py`).
+2. **The runs.** The LR grid at h12 for the three layouts (n = 7, 8, 9, one step further when the best is on an edge), then h16. Which cluster, and whether the partners are rerun there: today dense h12's best (2^-7) is on LEM, gated AME's (2^-8) on entropy, and the standard AME v5 runs have not run. The h12 grid is nine runs of 5 to 6 hours on one GPU, about 50 GPU-hours; one h16 run would take 20 to 22 hours (estimated). Each start compiles for about 2.5 minutes, on every GPU of the job. Compiled kernels kept between jobs would save most of that, but they have to be copied into each rank's own folder first, because ranks that share one race (`isolate_triton_cache`).
 3. **The cost model.** GDN-2 rows in `documents/concepts/ame-model.md` and `documents/scripts/h_balanced_flops.ipynb`: decode cost per token is flat in context length.
 4. **The evaluation phases** of `ame_inference_plan.md` (loss by token frequency and position, long context) on GDN-2 exports.
 
