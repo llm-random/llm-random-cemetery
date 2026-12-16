@@ -388,15 +388,20 @@ def test_a_layer_of_another_width_runs_under_bf16_autocast(backend, width):
 
 # ---------------------------------------------------------------------------
 # The shipped configs (configs/ame_bank_width/): the standard AME model with the
-# banks at twice and at half the width.
+# banks at half, twice and four times the width.
 
 # config -> (its standard twin, bank_dhead, GPUs)
 CONFIGS = {
+    "ame_qk256_h12": ("ame_h12", 256, 1),
     "ame_qk128_h12": ("ame_h12", 128, 1),
     "ame_qk32_h12": ("ame_h12", 32, 1),
+    "ame_qk256_h16_4gpu": ("ame_h16_4gpu", 256, 4),
     "ame_qk128_h16_4gpu": ("ame_h16_4gpu", 128, 4),
     "ame_qk32_h16_4gpu": ("ame_h16_4gpu", 32, 4),
 }
+# Sequences per GPU and micro-step, where the banks' memory takes fewer than the
+# standard model's 32 (h12, one GPU) or 16 (h16, four).
+MICRO_BATCH = {"ame_qk256_h12": 8, "ame_qk128_h12": 16, "ame_qk256_h16_4gpu": 8}
 configs = pytest.mark.parametrize("name", CONFIGS)
 RUN_NAMES = {
     "infrastructure.slurm.job-name",
@@ -450,16 +455,18 @@ def _active_parameters(model):
 @configs
 def test_a_config_is_its_standard_config_but_for_the_width(name):
     """Composed, unresolved: model, trainer, data and cluster are the standard's.
-    The wide h12 also halves its micro-batch, which the banks' memory takes on one
-    GPU; the optimizer step sees the same 512 sequences."""
+    The widest banks' memory takes a smaller micro-batch, and the optimizer step sees
+    the same 512 sequences; at four times the width a run also gets a longer limit."""
     standard, width, gpus = CONFIGS[name]
     cfg, twin = _compose("ame_bank_width", name), _compose("standard", standard)
     a, b = (OmegaConf.to_container(c, resolve=False) for c in (cfg, twin))
     expected = RUN_NAMES | {"common.attention.ame.bank_dhead"}
-    if name == "ame_qk128_h12":
+    if name in MICRO_BATCH:
         expected |= {"trainer.gradient_accumulation_steps"}
-        assert b["trainer"]["gradient_accumulation_steps"] == 16
-        assert a["trainer"]["gradient_accumulation_steps"] == 32
+        steps = a["trainer"]["gradient_accumulation_steps"]
+        assert a["common"]["batch_size"] == 512 == MICRO_BATCH[name] * gpus * steps
+    if width == 256:
+        expected |= {"infrastructure.slurm.time"}
     assert set(_differences(a, b)) == expected
     assert a["common"]["attention"]["ame"]["bank_dhead"] == width
     run = f"bw_{name.replace('_4gpu', '')}_lr8_v5" + ("_4gpu" if gpus == 4 else "")
@@ -475,8 +482,8 @@ def test_a_config_is_its_standard_config_but_for_the_width(name):
 
 @configs
 def test_a_config_changes_the_banks_and_not_the_active_model(name):
-    """The banks double or halve. The active parameters move by the channels that a
-    Q row, a K row and the sink's key gain or lose, 0.015% at most, so the
+    """The banks grow with the width. The active parameters move by the channels that
+    a Q row, a K row and the sink's key gain or lose, 0.045% at most, so the
     feed-forward stays the standard model's. So does the value side, and with it
     the cache."""
     standard, width, _ = CONFIGS[name]
@@ -486,7 +493,7 @@ def test_a_config_changes_the_banks_and_not_the_active_model(name):
     assert _bank_parameters(model) * 64 == _bank_parameters(twin) * width
     moved = _active_parameters(model) - _active_parameters(twin)
     assert moved == h * 3 * h * (width - 64)
-    assert abs(moved) / _active_parameters(twin) < 2e-4
+    assert abs(moved) / _active_parameters(twin) < 5e-4
     for a, b in zip(_ame_layers(model), _ame_layers(twin)):
         assert a.v_proj.weight.shape == b.v_proj.weight.shape
         assert a.o_proj.weight.shape == b.o_proj.weight.shape
@@ -509,11 +516,11 @@ def fresh_dynamo():
 
 @pytest.mark.gpu
 @layouts
-@pytest.mark.parametrize("width", [32, 128])
+@pytest.mark.parametrize("width", [32, 128, 256])
 def test_on_cuda_the_kernel_takes_two_widths(width, layout, fresh_dynamo):
-    """The production head width, 64, for the values, and the runs' two bank
-    widths: the compiled kernel agrees with the reference path in the output and in
-    every parameter's gradient."""
+    """The production head width, 64, for the values, and the runs' bank widths: the
+    compiled kernel, whose tiles depend on the width, agrees with the reference path
+    in the output and in every parameter's gradient."""
     torch.manual_seed(0)
     layer = AMEAttention(
         dmodel=256,
