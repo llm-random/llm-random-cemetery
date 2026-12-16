@@ -256,13 +256,14 @@ CONFIG_FILE = "config.yaml"
 META_FILE = "meta.json"
 
 # What a continuation may change without being a different run: where it loads
-# from, how it continues, and the infrastructure it runs on (cluster paths, the
-# metric logger, Slurm settings).
+# from, how it continues, the infrastructure it runs on (cluster paths, the metric
+# logger, Slurm settings), and what the trained model is scored on afterwards.
 FINGERPRINT_EXCLUDE = (
     "trainer.checkpoint.load",
     "trainer.checkpoint.resume",
     "trainer.checkpoint.resume_allow",
     "infrastructure",
+    "downstream",
 )
 
 

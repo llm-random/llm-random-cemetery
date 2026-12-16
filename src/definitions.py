@@ -33,6 +33,8 @@ from typing import Any, List, Optional
 from hydra.core.config_store import ConfigStore
 from omegaconf import MISSING, DictConfig, OmegaConf, open_dict
 
+from src.core.downstream import resolve_tasks
+
 
 # trainer.bank_lr_ratio when a config leaves it out (a sweep config composed
 # without base_schema). TrainerSchema and src.core.trainer.Trainer carry the
@@ -218,13 +220,31 @@ class TrainerSchema:
 
 
 @dataclass
+class DownstreamSchema:
+    """Downstream tasks, scored through lm-eval (src/core/downstream.py,
+    documents/notes/downstream_tasks.md)."""
+
+    # What to score: a suite (`fast`, `full`) or a list of <task>/<n-shot>, e.g.
+    # [hellaswag/0, piqa/5]. A training config that sets it has its final export
+    # scored once, after training, by exp.job's last step. Null scores nothing.
+    tasks: Any = None
+    # Evaluation jobs only (configs/downstream): the trained models to score, each a
+    # W&B run (entity/project/run_id or its URL), an export or a checkpoint folder.
+    models: Any = None
+    # Score again what the model's folder already has a result for.
+    overwrite: bool = False
+
+
+@dataclass
 class RootSchema:
-    """Top level of every runnable config. Only `common` and `trainer` are
-    strict; the rest are typed Any so Pylance knows they exist but composition
-    stays permissive (the registered node reopens the root -- see register())."""
+    """Top level of every runnable config. Only `common`, `trainer` and
+    `downstream` are strict; the rest are typed Any so Pylance knows they exist
+    but composition stays permissive (the registered node reopens the root -- see
+    register())."""
 
     common: CommonSchema = field(default_factory=CommonSchema)
     trainer: TrainerSchema = field(default_factory=TrainerSchema)
+    downstream: DownstreamSchema = field(default_factory=DownstreamSchema)
     model: Any = MISSING
     infrastructure: Any = MISSING
     cluster_switch: Any = MISSING
@@ -238,7 +258,7 @@ class RootSchema:
 def _base_schema_node() -> DictConfig:
     """The node stored as `base_schema`: strict exactly where scoped.
 
-    A plain-dict root holding structured `common`/`trainer` children. Typed
+    A plain-dict root holding structured `common`/`trainer`/`downstream` children. Typed
     nodes reject unknown keys through their object_type, with no struct *flag*
     set anywhere -- flags inherit downward, so flag-based strictness on
     `trainer` would also close its untyped subtrees (train_dataloader,
@@ -251,6 +271,7 @@ def _base_schema_node() -> DictConfig:
         {
             "common": OmegaConf.structured(CommonSchema),
             "trainer": OmegaConf.structured(TrainerSchema),
+            "downstream": OmegaConf.structured(DownstreamSchema),
         }
     )
 
@@ -538,6 +559,17 @@ def validate(cfg) -> None:
         "trainer.checkpoint.wandb_continuation must be 'keep' or 'rewind', got "
         f"{continuation!r}",
     )
+    tasks = getattr(getattr(cfg, "downstream", None), "tasks", None)
+    try:
+        wanted = resolve_tasks(tasks)
+    except ValueError as exc:
+        check(False, str(exc))
+    else:
+        check(
+            not wanted or bool(export_path),
+            "downstream.tasks needs trainer.checkpoint.save.export_path: the tasks "
+            "are scored on the final export",
+        )
     allow = list(getattr(t.checkpoint, "resume_allow", None) or [])
     check(
         all(isinstance(entry, str) and entry for entry in allow),

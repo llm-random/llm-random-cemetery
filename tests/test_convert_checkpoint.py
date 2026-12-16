@@ -340,17 +340,9 @@ def test_the_cli_works_in_a_fresh_process(single_ame, tmp_path):
 
 
 def test_the_logged_final_ce_is_read_under_its_prefix():
-    import importlib.util
-
-    spec = importlib.util.spec_from_file_location(
-        "convert_checkpoint_cli",
-        os.path.join(fx.REPO_ROOT, "scripts", "convert_checkpoint.py"),
-    )
-    cli = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(cli)
-    assert cli.logged_final_ce({"steps/final_ce": 3.14453125}) == 3.14453125
-    assert cli.logged_final_ce({"final_ce": 2.5, "steps/final_ce": 9.0}) == 2.5
-    assert cli.logged_final_ce({}) is None
+    assert ex.logged_final_ce({"steps/final_ce": 3.14453125}) == 3.14453125
+    assert ex.logged_final_ce({"final_ce": 2.5, "steps/final_ce": 9.0}) == 2.5
+    assert ex.logged_final_ce({}) is None
 
 
 # ---------------------------------------------------------------------------

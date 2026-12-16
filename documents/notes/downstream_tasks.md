@@ -4,8 +4,8 @@ A trained model's scores on standard benchmarks, through EleutherAI's lm-eval. C
 `src/core/downstream.py` (tasks, files, W&B, the command) and `src/core/lm_eval_model.py` (the model
 as lm-eval sees it). Asked for by Maciej on 2026-12-15.
 
-Status (2026-12-16): built and tested on branch `downstream_eval`, not merged into `ame_main` yet. The
-baselines are scored: [first results](#first-results-ame-falls-behind-where-the-context-matters).
+Status (2026-12-16): merged into `ame_main`. The baselines are scored:
+[first results](#first-results-ame-falls-behind-where-the-context-matters).
 
 There is one evaluator, started in two ways:
 
@@ -64,10 +64,10 @@ likely. Nothing is generated.
 | Task | Asks for | Questions | Chance | Logged | `fast` | `full` |
 |---|---|---|---|---|---|---|
 | `hellaswag` | the likely next sentence, of 4 | 10,042 | 25% | `acc_norm` | 0 | 0, 5 |
-| `arc_easy` | a school science answer, of 4 | 2,376 | 25% | `acc` | 0 | 0, 5 |
+| `arc_easy` | a school science answer, of 4 | 2,376 | 25% | `acc` | 0, 5 | 0, 5 |
 | `lambada_openai` | the last word of a passage | 5,153 | ~0% | `acc` | 0 | 0 |
 | `piqa` | how to do an everyday thing, of 2 | 1,838 | 50% | `acc_norm` | 0 | 0, 5 |
-| `sciq` | a science answer, with the text that holds it, of 4 | 1,000 | 25% | `acc` | 0 | 0, 5 |
+| `sciq` | a science answer, with the text that holds it, of 4 | 1,000 | 25% | `acc` | 0, 5 | 0, 5 |
 | `blimp` | the grammatical sentence of a pair, over 67 phenomena | 67,000 | 50% | `acc` | 0 | 0 |
 | `arc_challenge` | a harder school science answer, of 4 | 1,172 | 25% | `acc` | | 0, 5 |
 | `openbookqa` | an elementary science answer, of 4 | 500 | 25% | `acc` | | 0, 5 |
@@ -76,10 +76,14 @@ likely. Nothing is generated.
 
 (0 and 5 are n-shot: how many solved examples come before the question.)
 
-- `fast` holds the tasks that tell models of our size apart best, plus BLiMP, the only one about
-  grammar.
-- `full` adds the rest of the usual set for small models, and 5-shot versions, where the model also has
-  to use the examples in its context.
+- **`fast` is what every training is scored on** (chosen by Maciej, 2026-12-16): the five tasks that
+  tell models of our size apart best; BLiMP, the only one about grammar; and ARC-easy and SciQ again at
+  5-shot, where the model also has to use the examples in its context.
+- **Why only two at 5-shot:** on ARC-easy and SciQ five examples moved AME and dense apart by 3 to 3.5
+  points. HellaSwag and PIQA score nearly the same with and without examples. The two were picked after
+  seeing AME's scores, so another method could show its gap on a task that only `full` has at 5-shot.
+- `full` adds the other 5-shot versions and the rest of the usual set for small models, where ours score
+  at most 8 points above chance.
 - `lambada_openai` has no 5-shot version in common use, and BLiMP has no examples to show.
 
 ### Which number
@@ -195,8 +199,8 @@ twice. Scored on LEM, 2026-12-16; the numbers are also in each run's W&B record.
 
 ### Numerics
 
-Weights and sums are fp32, matrix products on the GPU are TF32. Measured on the h12 baselines (`fast`,
-87,409 questions each, one A100):
+Weights and sums are fp32, matrix products on the GPU are TF32. Measured on the h12 baselines (the
+six 0-shot tasks of `fast`, 87,409 questions each, one A100):
 
 | | Time without BLiMP, AME / dense | Answers that differ from fp32's, AME / dense | Mean change of a log-likelihood |
 |---|---|---|---|
@@ -206,9 +210,10 @@ Weights and sums are fp32, matrix products on the GPU are TF32. Measured on the 
 
 ### Cost
 
-- `fast` takes 2.6 minutes at h12 on an H100. 95 seconds of them are BLiMP: not the GPU but lm-eval's own
-  work on 67,000 sentence pairs.
-- `full` adds about 5 minutes at h12 and 8 at h20, half of them 5-shot HellaSwag.
+- `fast` takes 3.5 minutes at h12 on an H100 and about 4.5 at h20 (added up from the tasks' own times):
+  under 2% of the training time of any standard run. BLiMP takes 95 seconds of them, at every size about
+  the same: not the GPU but lm-eval's own work on 67,000 sentence pairs.
+- `full` adds about 4 minutes at h12 and 6 at h20, two thirds of them 5-shot HellaSwag.
 - The first evaluation on a cluster also downloads the data. After that it is read from disk and the
   Hugging Face hub is not asked, so many jobs can score at once. (lm-eval alone asks the hub each time:
   879 requests and two minutes for BLiMP. With 16 jobs at once on LEM, 2026-12-16, the hub refused one.)
@@ -242,7 +247,7 @@ The numbers go into the finished run's summary through the public API. Reopening
 |---|---|
 | `ScoringLM` against lm-eval's own Hugging Face wrapper, on Pythia-70m: all 18 entries of `full`, 40 questions per task (BLiMP: per phenomenon), 7,560 requests | the same scores, and the same greedy answer to every request. Log-likelihoods differ by at most 0.023, the rounding of that model's fp32 logits (up to 1,086 in size): both wrappers are equally far from a float64 reference |
 | AME h12 (`b4jgmwco`) on 1,000 LAMBADA passages: the evaluator (reference kernel, padded batches) against plain forwards of one passage at a time with flex | no answer differs; the largest change of a log-likelihood is 1.6e-5. Dense h12 the same, 2.6e-5 |
-| A real Slurm job in small (entropy, A100; a 200-step h4 AME, otherwise as `configs/standard`) | trained, exported, then scored itself on `fast`: six columns in the run's own W&B record beside `final_ce`, its history intact, job status the training's |
+| A real Slurm job in small (entropy, A100; a 200-step h4 AME, otherwise as `configs/standard`) | trained, exported, then scored itself on `fast` (then its six 0-shot tasks): six columns in the run's own W&B record beside `final_ce`, its history intact, job status the training's |
 | The baselines on LEM (GPU jobs, 2026-12-16) | `full` scored and logged: 18 new columns in each run, `final_ce` and the rest of the record untouched |
 | All 18 entries of `full` with the Hugging Face hub made unreachable, and four tasks with no data on disk | the first reads everything from disk, the second downloads what is missing |
 | W&B: 12 finished scratch runs of 400–900 metrics, written to 7–330 s after their end | every write kept, no metric lost, visible after at most 63 s |

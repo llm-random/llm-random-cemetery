@@ -46,6 +46,26 @@ def create_program_call(config_folder):
     ]
 
 
+def create_downstream_call(config_folder, indent="") -> list[str]:
+    """The evaluator (src/core/downstream.py) on this array task's config: one
+    process and one GPU, however many the job has."""
+    return [
+        f"{indent}srun --nodes=1 --ntasks=1 python -m src.core.downstream \\",
+        f"{indent}  --config={config_folder}/config_${{SLURM_ARRAY_TASK_ID}}.yaml",
+    ]
+
+
+def downstream_after_training(config_folder) -> list[str]:
+    """The downstream tasks of a run that has just finished
+    (documents/notes/downstream_tasks.md). Outside the training's process and its exit
+    status: whatever happens here, the run is done and its files are written."""
+    return [
+        'if [ "${STATUS}" -eq 0 ] && [ -z "${REQUEUED}" ]; then',
+        *create_downstream_call(config_folder, indent="    "),
+        "fi",
+    ]
+
+
 def wrap_for_requeue(program_call: list[str]) -> list[str]:
     """Run the program so a clean stop can requeue the job
     (documents/notes/ame_inference_plan.md, R5).
@@ -54,7 +74,8 @@ def wrap_for_requeue(program_call: list[str]) -> list[str]:
     `scancel --batch --signal=USR1 <job>`, or by `--signal=B:USR1@<s>`) and turn it
     into STOP_<job id>, which the trainer checks every step; torchrun itself would
     die of a USR1. After a clean stop the trainer leaves REQUEUE_<job id>, and the
-    job requeues itself: same job id, and `resume: auto` picks the run up.
+    job requeues itself: same job id, and `resume: auto` picks the run up. STATUS and
+    REQUEUED say how it went to what follows.
     """
     call = list(program_call)
     call[-1] = call[-1] + " &"
@@ -70,8 +91,8 @@ def wrap_for_requeue(program_call: list[str]) -> list[str]:
         'if [ -f "REQUEUE_${SLURM_JOB_ID}" ]; then',
         '    rm -f "REQUEUE_${SLURM_JOB_ID}"',
         '    scontrol requeue "${SLURM_JOB_ID}"',
+        "    REQUEUED=1",
         "fi",
-        'exit "${STATUS}"',
     ]
 
 
@@ -82,7 +103,11 @@ def generate_sbatch_script(
     max_concurrent_jobs,
     script,
     requeue=False,
+    downstream=None,
 ) -> list[str]:
+    """Write exp.job. `downstream` is None for training alone, "after" to score the
+    trained model as the job's last step, and "only" for an evaluation job, which
+    trains nothing."""
     lines = ["#!/bin/bash -l", ""]
 
     slurm_parameters = create_slurm_parameters(slurm_config)
@@ -108,9 +133,21 @@ def generate_sbatch_script(
         lines.extend(script)
         lines.extend(["#-------- SCRIPT END --------", ""])
 
-    lines.extend(create_master_node_configuration())
-    program_call = create_program_call(config_folder)
-    lines.extend(wrap_for_requeue(program_call) if requeue else program_call)
+    if downstream == "only":
+        lines.extend(["", *create_downstream_call(config_folder)])
+    else:
+        lines.extend(create_master_node_configuration())
+        program_call = create_program_call(config_folder)
+        if requeue:
+            lines.extend(wrap_for_requeue(program_call))
+        elif downstream == "after":
+            lines.extend([*program_call, "STATUS=$?"])
+        else:
+            lines.extend(program_call)
+        if downstream == "after":
+            lines.extend(downstream_after_training(config_folder))
+        if requeue or downstream == "after":
+            lines.append('exit "${STATUS}"')
 
     with open("exp.job", "w") as f:
         f.write("\n".join(lines))

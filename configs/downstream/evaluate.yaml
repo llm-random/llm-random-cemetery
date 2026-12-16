@@ -1,0 +1,26 @@
+
+# Scores trained models on downstream tasks (documents/notes/downstream_tasks.md).
+# One submit = one job on one GPU, which goes through `models` in turn and trains
+# nothing. The scores go to each model's own W&B run and beside its export. For models
+# trained on LEM; evaluate_entropy.yaml is the same for entropy:
+#
+#   python run_exp.py --config-path configs/downstream --config-name evaluate \
+#     'downstream.models=[ideas_cv/nano-ame/b4jgmwco,ideas_cv/nano-ame/m8iemgcw]'
+defaults:
+  - ../_misc@_here_: default
+  - ../_cluster@_here_: lem
+  - _self_
+
+downstream:
+  models: ??? # W&B runs (entity/project/run_id, or the URL), exports or checkpoint folders
+  tasks: full # or fast, or a list of <task>/<n-shot>: [hellaswag/0, piqa/5]
+  overwrite: false # true scores again what already has a result
+
+infrastructure:
+  slurm:
+    gres: gpu:hopper:1
+    job-name: downstream
+    time: "0-04:00:00"
+    exclude: r16-11 # bad GPU (2026-11-06)
+  metric_logger:
+    name: downstream # names the experiment's folder; no W&B run is created

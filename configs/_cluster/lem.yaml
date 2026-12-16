@@ -42,6 +42,9 @@ infrastructure:
     # only gpt2, so the llama tokenizer load dies with "PermissionError ... Check cache
     # directory permissions" before step 1. Keep the hub cache per-user and writable.
     - 'export HF_HUB_CACHE="$USER_HOME_PATH/hf_cache"'
+    # The downloader keeps a cache of its own in HF_HOME, so a job that had to download
+    # anything died of the same PermissionError.
+    - 'export HF_XET_CACHE="$USER_HOME_PATH/hf_xet"'
     - 'export HF_DATASETS_TRUST_REMOTE_CODE=1'
     - 'export PIXI_HOME=$USER_HOME_PATH/pixi'
     - 'export PATH="$HOME/.pixi/bin:$PATH"'
