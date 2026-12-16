@@ -225,6 +225,7 @@ def test_the_suites_are_lm_eval_tasks_with_the_logged_metric():
     used = {downstream.split_name(name)[0] for name in downstream.FULL}
     assert used == set(downstream.HEADLINE)
     assert set(downstream.FAST) <= set(downstream.FULL)
+    assert len(set(downstream.FULL)) == len(downstream.FULL)  # nothing scored twice
     for task, metric in downstream.HEADLINE.items():
         config = manager._get_config(task)
         listed = config.get("metric_list") or config.get("aggregate_metric_list")

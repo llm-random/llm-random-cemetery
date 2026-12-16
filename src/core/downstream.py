@@ -49,7 +49,9 @@ HEADLINE = {
     "lambada_openai": "acc",
     "blimp": "acc",
 }
-# `<task>/<n-shot>`: also the W&B column.
+# `<task>/<n-shot>`: also the W&B column. FAST is what a training is scored on when it
+# ends; its 5-shot tasks are the two where examples in the context moved AME and dense
+# apart (notes, "The suites").
 FAST = (
     "hellaswag/0",
     "arc_easy/0",
@@ -57,6 +59,8 @@ FAST = (
     "piqa/0",
     "sciq/0",
     "blimp/0",
+    "arc_easy/5",
+    "sciq/5",
 )
 FULL = FAST + (
     "arc_challenge/0",
@@ -64,9 +68,7 @@ FULL = FAST + (
     "social_iqa/0",
     "winogrande/0",
     "hellaswag/5",
-    "arc_easy/5",
     "piqa/5",
-    "sciq/5",
     "arc_challenge/5",
     "openbookqa/5",
     "social_iqa/5",
