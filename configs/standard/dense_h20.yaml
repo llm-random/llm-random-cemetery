@@ -91,6 +91,11 @@ trainer:
       # The analysis export, the fp32 plain model, at export/<job id>/<task id>/.
       export_path: export
 
+# The trained model's scores on downstream tasks, the job's last step
+# (documents/notes/downstream_tasks.md).
+downstream:
+  tasks: fast
+
 infrastructure:
   slurm:
     gres: gpu:hopper:1 # LEM's gres syntax

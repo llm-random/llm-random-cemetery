@@ -7,13 +7,17 @@ models); their results and decisions are
 [standard_model_improvements.md](standard_model_improvements.md). The attention gates
 followed, from 2026-11-27 to 11-30 ([ame_attention_gate.md](ame_attention_gate.md)): their
 winner, `Aelem_sig`, joined the standard AME model (Maciej, 2026-12-01): recipe v5, on
-`ame_main` since 2026-12-07 (PR #207). A variant with dense's number of K and V heads, and so
-half of dense's KV cache, is on branch `ame_kv` and has not run yet
-([below](#grouped-keys-and-values-half-of-denses-kv-cache)).
+`ame_main` since 2026-12-07 (PR #207). Two variants with half of dense's KV cache, `gqa` and
+`gqka`, are on branch `ame_kv`; in their first runs, at h12 and h16, half the cache cost about
+0.02 in loss ([below](#result-half-the-cache-costs-about-002-2026-12-16)). What the size of the
+memory banks is worth was measured with `bank_dhead` on branch `ame_bank_width`: little. From
+half to twice the standard width the loss falls by 0.02 at both sizes
+([below](#result-the-bank-size-moves-the-loss-little-2026-12-16)). Two runs with banks four
+times as wide are queued since 2026-12-16.
 Only the synthetic Stage 0 test of the mechanism has never run
 ([open item 1](#open-items-in-the-order-they-matter)).
 The throughput record is [ame_optimization_report.md](ame_optimization_report.md).
-Written 2026-11-03; this status block last updated 2026-12-15.
+Written 2026-11-03; this status block last updated 2026-12-16.
 
 AME — *Attention Memory Embedding* — replaces the Q and K projections of a standard
 attention head with two memory banks indexed by **token id**. The design record lives
@@ -158,7 +162,7 @@ applied to.
 | key normalization | none | ℓ2 on the bank rows, **before** the mix |
 | score scale | fixed `1/√d` | learned `tau` per head |
 | positional signal | RoPE, base 100k | ALiBi, a fixed geometric ladder |
-| coefficients | per KV head (GQA) | per head (AME is MHA-shaped); per KV head with [`gqa`](#grouped-keys-and-values-half-of-denses-kv-cache) |
+| coefficients | per KV head (GQA) | per head (AME is MHA-shaped); with [`gqa`](#grouped-heads-half-of-denses-kv-cache) per KV head, with `gqka` β alone |
 
 In a standard transformer the shift is an **upgrade**: two layers can already build
 induction, and the shift does it in one, sooner. In AME it is **load-bearing**: it is the
@@ -320,41 +324,266 @@ says it hurts, so it is not planned.
    - Splitting the parameter readouts from the attention diagnostics would bring them
      back.
 
-## Grouped keys and values: half of dense's KV cache
+## Grouped heads: half of dense's KV cache
 
-**On branch `ame_kv`, not merged and not run yet** (Maciej, 2026-12-15: an AME with the
-dense model's numbers of Q, K and V heads). AME caches no keys, but the standard model has
-twice dense's value heads, so it caches as many bytes per token as our GQA dense model.
-`attention.ame.gqa: true` gives AME's key/value side the config's `kv_heads` = H/2, by the
-dense rule: query heads 2g and 2g+1 read kv head g. The cache is then half of dense's.
+**Two variants on branch `ame_kv`, asked for by Maciej on 2026-12-15, not merged. In their
+[first runs](#result-half-the-cache-costs-about-002-2026-12-16) half the cache costs about 0.02
+in loss, and `gqka` is no better than `gqa`.** AME caches no keys, but the standard model has
+twice dense's value heads, so it caches as many bytes per token as our GQA dense model. Both
+variants give the values the config's `kv_heads` = H/2, by the dense rule: query heads 2g and
+2g+1 read value head g. The cache is then half of dense's. They differ in the keys:
 
-| h12 / h16 / h20 | dense (GQA) | AME v5 | AME v5 + `gqa` |
-|---|---|---|---|
-| query heads | 12 / 16 / 20 | 12 / 16 / 20 | 12 / 16 / 20 |
-| key and value heads | 6 / 8 / 10 | 12 / 16 / 20 | **6 / 8 / 10** |
-| cached per token, bf16 | 18 / 32 / 50 KiB (K and V) | 18 / 32 / 50 KiB (V) | **9 / 16 / 25 KiB** (V) |
-| `dff` | 3072 / 4096 / 5120 | 3072 / 4096 / 5120 | **3200 / 4256 / 5344** |
-| active parameters vs dense | | +0.02% each | +0.01 / −0.14 / +0.14% |
-| training FLOPs per token vs dense | | +0.01% each | +0.01 / −0.13 / +0.13% |
-| bank parameters | | 0.93 / 1.65 / 2.58B | 0.70 / 1.24 / 1.93B |
+- **`attention.ame.gqa: true`** groups the keys with the values. AME then has the dense
+  model's numbers of query, key and value heads.
+- **`attention.ame.gqka: true`** (GQKA, grouped query-key attention) groups the values alone:
+  every query head keeps its own keys, and a pair of query-key heads shares a value head.
+  Dense groups its keys because it caches them and pays for `W_K`. AME does neither, and has
+  one score table per query head either way, so grouping its keys only makes the K bank
+  smaller.
 
-- **What is grouped.** Per kv head: the K bank, `W_V`, alpha, beta and the sink. Per query
-  head, as before: the Q bank, tau, the ALiBi slopes, the read gate and `W_O`. The norm and
-  the shift run on the kv heads, which are then copied to their query heads.
-- **The FF.** `W_V` loses dmodel²/2 weights per layer, and the FF takes them back as
+| h12 / h16 / h20 | dense (GQA) | AME v5 | `gqa` | `gqka` |
+|---|---|---|---|---|
+| query heads | 12 / 16 / 20 | 12 / 16 / 20 | 12 / 16 / 20 | 12 / 16 / 20 |
+| key heads | 6 / 8 / 10 | 12 / 16 / 20 | 6 / 8 / 10 | **12 / 16 / 20** |
+| value heads | 6 / 8 / 10 | 12 / 16 / 20 | 6 / 8 / 10 | 6 / 8 / 10 |
+| cached per token, bf16 | 18 / 32 / 50 KiB (K and V) | 18 / 32 / 50 KiB (V) | **9 / 16 / 25 KiB** (V) | **9 / 16 / 25 KiB** (V) |
+| score tables per layer | | 12 / 16 / 20 | 12 / 16 / 20 | 12 / 16 / 20 |
+| `dff` | 3072 / 4096 / 5120 | 3072 / 4096 / 5120 | 3200 / 4256 / 5344 | 3200 / 4256 / 5344 |
+| active parameters vs dense | | +0.02% each | +0.01 / −0.14 / +0.14% | +0.02 / −0.13 / +0.15% |
+| training FLOPs per token vs dense | | +0.01% each | +0.01 / −0.13 / +0.13% | +0.01 / −0.13 / +0.13% |
+| bank parameters | | 0.93 / 1.65 / 2.58B | 0.70 / 1.24 / 1.93B | 0.93 / 1.65 / 2.58B |
+
+- **What belongs to which head.** Per value head: `W_V`, beta and the sink's value. Per key
+  head: the K bank, alpha and the sink's key. Per query head: the Q bank, tau, the ALiBi
+  slopes, the read gate and `W_O`. The norm and the shift run on each side's own heads, which
+  are then copied to the query heads that read them.
+- **The FF.** `W_V` loses dmodel²/2 weights per layer in both, and the FF takes them back as
   dmodel/6 of width: `dff = 32 · round((27 − 2k) · H / 3)` with k elementwise gates (k = 1 in
-  v5). Without it the model would be 1.9 / 2.4 / 2.6% short of dense. The smaller K bank is
-  not compensated: a token reads one row of it, and that row is in the count.
-- **Scores** stay a function of ids and distance. The score tables do not halve: each query
-  head still has its own, `T_h = norm(E_Q^h) · norm(E_K^g)ᵀ`.
-- **Off is the standard model** bit for bit, so no run or checkpoint changes. An MHA-shaped
-  checkpoint does not load into a grouped model (the shapes differ).
-- **Configs:** `configs/ame_kv/ame_gqa_h{12,16,20}.yaml` and `ame_gqa_h{16,20}_4gpu.yaml`,
-  each its `configs/standard/` twin but for `gqa`, `dff` and the run's names.
-- **Checked on CPU only:** the layer and its sharded banks (`tests/test_ame_gqa.py`,
+  v5). Without it the models would be 1.9 / 2.4 / 2.6% short of dense. `gqa`'s smaller K bank
+  is not compensated: a token reads one row of it, and that row is in the count.
+- **Scores** stay a function of ids and distance: `T_h = norm(E_Q^h) · norm(E_K^k)ᵀ`, with k
+  the key head that query head h reads. Under `gqka`, k = h, and the scores are the standard
+  model's own.
+- **`gqka`'s keys are free at decode only with precomputed score tables**, which take 5.06 GB
+  per head and layer in bf16 (729 GB at h12). Where score rows are computed from the banks
+  instead, its K bank is twice `gqa`'s to hold and to read: 0.93 against 0.46 GB at h12.
+- **What the runs compare.** `gqka` against v5 is the price of half the value heads. `gqka`
+  against `gqa` is what separate keys are worth.
+- **Prior work, dense models only.** Value heads matter there more than key heads, so
+  `gqka`'s extra keys may buy little. None of these papers has keys looked up by token id.
+  - [Grouped Value Attention](https://arxiv.org/abs/2609.13285) (September 2026) has `gqka`'s
+    layout, a key per query head over grouped, cached values. It computes the keys from the
+    cached values by a linear map and caches a small positional key beside them. At 350M
+    parameters it scores as GQA does (44.35 against 44.36, the mean of five tasks).
+  - [Sigma](https://arxiv.org/abs/2501.13629) (DiffQKV) trained the layout with ordinary keys,
+    about 1B parameters and 32 query heads. The mean of nine benchmarks was 51.74 with 32 key
+    and 16 value heads, 52.14 with 16 and 16, 52.83 with 16 and 32, and 52.40 with 32 and 32.
+  - [SAGA](https://arxiv.org/abs/2610.04753) (October 2026) goes the other way: 1 key head with
+    8 value heads stays close to 8 and 8, at 360M parameters.
+- **Both off is the standard model** bit for bit, so no run or checkpoint changes. Both on is
+  a build error. A checkpoint of one layout does not load into another (the shapes differ).
+- **Configs:** `configs/ame_kv/ame_gqa_h{12,16,20}.yaml` and `ame_gqa_h{16,20}_4gpu.yaml`, each
+  its `configs/standard/` twin but for the option, `dff` and the run's names. The `ame_gqka_*`
+  ones are the same five with the switch moved.
+- **CPU tests:** the layer and its sharded banks (`tests/test_ame_gqa.py`,
   `tests/test_memory_parallel.py`), and the export and a killed-and-continued run on 4
-  processes (`tests/test_trainer_export.py`, `tests/test_continuation_e2e.py`). The GPU
-  test is written and has not run; step time and memory are not measured.
+  processes (`tests/test_trainer_export.py`, `tests/test_continuation_e2e.py`; `gqka`'s were
+  run once and are not in the suite). The whole CPU suite passes at `363ca7d9`: 1089 tests on
+  entropy (jobs 53870 and 53871), and on the laptop the three that compare with hashes
+  recorded there.
+- **GPU tests:** 42 passed on an A100 (entropy job 53872), all the AME ones but the one that
+  needs two GPUs. Run the files in the suite's order. With `tests/test_ame_gqa.py` first,
+  torch reaches its limit of 8 recompiles of `flex_attention` in one process, and
+  `test_the_default_path_does_not_materialize_the_score_matrix` then measures the uncompiled
+  fallback (job 53863).
+
+### First runs: h12 and h16 on LEM
+
+Asked by Maciej on 2026-12-15: each variant at h12 on 1 GPU and at h16 on 4 GPUs, to compare
+with the standard AME model and with dense. The LR is the standard model's best at both sizes,
+2⁻⁸ with the banks at 2⁻⁶; it is not re-tuned for the variants.
+
+| Config, `configs/ame_kv/` | GPUs | Steps (tokens) | Limit | Job | W&B | State | `final_ce` |
+|---|---|---|---|---|---|---|---:|
+| `ame_gqa_h12` | 1 | 3815 (4B) | 7 h | 6609552 | `0tr5d8zk` | finished | 3.1289 |
+| `ame_gqka_h12` | 1 | 3815 (4B) | 7 h | 6609553 | `oqir5gzy` | finished | 3.1465 |
+| `ame_gqa_h16_4gpu` | 4 | 7630 (8B) | 8 h | 6609554 | `8qox0xs1` | finished | 2.8750 |
+| `ame_gqka_h16_4gpu` | 4 | 7630 (8B) | 8 h | 6609555 | `v9310pxn` | finished | 2.8594 |
+
+**Compared with,** by `final_ce` and by the train loss paired over the last 500 steps (the same
+seed, data order and steps); within ±0.022 is a tie:
+
+| Size | AME v5's model | dense at the standard LR | dense at its best LR |
+|---|---|---|---|
+| h12, 1 GPU | `f61hxi18`, 3.1211, entropy | `m8iemgcw`, 2⁻⁸, 3.0664, LEM | `pc13v40d`, 2⁻⁷, 3.0430, LEM |
+| h16, 4 GPUs | `apwaw6a9`, 2.8516, entropy | `euohd18e`, 2⁻⁹, 2.8428, LEM | `ykvdysy0`, 2⁻⁷, 2.7959, entropy |
+
+- **Where:** LEM. Entropy's H100s were held by jobs ours cannot preempt, with 4-GPU jobs queued
+  ahead. The cluster moves the result little: AME v4 ended at 3.1445 on LEM and 3.1465 on
+  entropy at h12, 2.8848 and 2.8857 at h16.
+- **What differs from the AME runs above,** config against logged config: the switch, `dff`,
+  the checkpoint and continuation settings, the token-update counts and the data path.
+- **Code:** `363ca7d9`. The cemetery branches are that commit plus the generated files:
+  `kv_ame_gqa_h12_lr8_v5_2026-12-15_20-31-11`, `kv_ame_gqka_h12_lr8_v5_2026-12-15_20-32-10`,
+  `kv_ame_gqa_h16_lr8_v5_4gpu_2026-12-15_20-31-34` and
+  `kv_ame_gqka_h16_lr8_v5_4gpu_2026-12-15_20-32-45`.
+- **Submitted 2026-12-15 20:50,** after LEM's Slurm came back up: the local half with the
+  secrets unset, the clones checked, the W&B key over stdin. LEM lost GitHub halfway, so two
+  clones were made on the laptop and copied over. At 20:50 all four waited on the partition's
+  GPU cap (`QOSGrpGRES`, 128 of 128). They started at 02:50–02:58 and finished in 4.3–4.8 h.
+- **On LEM,** in each run's cemetery clone: the final checkpoint at `checkpoint/<job>/0/` and
+  the fp32 export at `export/<job>/0/`.
+
+#### Result: half the cache costs about 0.02 (2026-12-16)
+
+New model − reference, the train loss paired over the last 500 steps; positive means the new
+model is worse, and within ±0.022 is a tie. One seed per run.
+
+| | h12 `gqa` | h12 `gqka` | h16 `gqa` | h16 `gqka` | AME v5, h12 / h16 |
+|---|---:|---:|---:|---:|---:|
+| vs AME v5, twice the cache | +0.014 | **+0.029** | +0.021 | +0.007 | |
+| vs dense at the standard LR | +0.056 | +0.071 | +0.021 | +0.007 | +0.042 / 0.000 |
+| vs dense at its best LR | +0.075 | +0.091 | +0.065 | +0.050 | +0.062 / +0.044 |
+| median s/step, LEM | 3.89 | 3.97 | 1.80 | 1.92 | not run there |
+| peak memory per GPU, GiB | 67.2 | 72.2 | 43.5 | 46.2 | 73.0 / 46.8 |
+
+- **Half the cache is worse in all four runs,** by 0.018 on average: `gqa` +0.017, `gqka`
+  +0.018. Only `gqka` at h12 is outside the tie band. Each reference is a single run, the best
+  of nine in the gate screens, so part of the gap may be its luck.
+- **Separate keys show no gain.** `gqka` − `gqa` is +0.015 at h12 and −0.014 at h16: opposite
+  signs, both ties. `gqa` is then the better buy: half the K bank, 2% and 6% less time per step,
+  and 5.0 and 2.7 GiB less memory per GPU.
+- **Dense stays ahead.** At its best LR it leads the variants by 0.05 to 0.09 with twice their
+  cache, and AME v5 by 0.062 and 0.044 with the same cache. AME's banks train without weight
+  decay, dense's `W_Q` and `W_K` with it.
+- **The curves are calm.** At h16 both gaps to v5 are level from the second quarter on. At h12
+  the variants start slower (+0.070 and +0.144 over the first quarter) and are nearly level by
+  the third. The only loss spike is four steps at 280–283, in `gqa` at h12.
+
+## Bank width: query and key vectors of another length
+
+**An option on branch `ame_bank_width` (cut from `ame_kv`), asked for by Maciej on 2026-12-15,
+not merged. In its [first runs](#result-the-bank-size-moves-the-loss-little-2026-12-16) the
+size of the banks moves the loss little: from width 32 to 128, four times the bank parameters,
+it falls by 0.018 at h12 and by 0.019 at h16. Two runs at width 256 are queued since
+2026-12-16.**
+`attention.ame.bank_dhead` is the length of a query and a key vector; unset, it is `dhead`, 64.
+The values keep their 64 channels. The question: how much does the size of the memory banks
+move the loss, when a decoder that reads precomputed score tables pays nothing for it? It is
+open question 9 in `research/ame/ame.md` §8, unmeasured until now.
+
+| h12 / h16 | width 32 | 64, AME v5 | 128 | 256 |
+|---|---|---|---|---|
+| bank parameters | 0.46 / 0.82B | 0.93 / 1.65B | 1.85 / 3.30B | 3.71 / 6.59B |
+| highest rank of a head's score table | 32 | 64 | 128 | 256 |
+| score tables, value cache, decode from the tables | same | | same | same |
+| active parameters vs v5 | −0.008 / −0.007% | | +0.015 / +0.014% | +0.045 / +0.042% |
+| training FLOPs per token vs v5 | −5.2 / −4.5% | | +10.3 / +9.1% | +31.0 / +27.2% |
+| banks with gradient and optimizer state | 7.8 / 13.8 GiB | 15.5 / 27.6 GiB | 31.1 / 55.3 GiB | 62.2 / 110.5 GiB |
+| `tau` starts at | 5.66 | 8 | 11.31 | 16 |
+
+- **What is free.** A score table holds one number per pair of token ids, however long the two
+  vectors behind it are. Where scores are computed instead, the width is paid for in
+  proportion: in training, in a prefill that multiplies Q by Kᵀ, and at decode where score rows
+  come from the banks.
+- **`tau` starts at √width,** so the scores start with the same spread at every width. It is
+  learned, but it stays near its start: the two v5 runs end at per-layer means of 7.9–8.2 (h12)
+  and 7.8–8.4 (h16), and every layer of the runs below ends within 10% of its start. So the
+  start matters.
+- **The ALiBi slopes are the standard model's at every width.** A wider model then contains the
+  narrower one exactly: zeros in the added channels, the same `tau`, the same scores. The
+  horizons `tau/m` start 1.41× longer at 128, 2× longer at 256 and 1.41× shorter at 32.
+- **`dff` does not change.** A token reads one row of each bank, so the active parameters move
+  by 0.045% at most.
+- **It combines** with `gqa`, `gqka`, the sink, the gates and the sharded banks. The sink's key
+  has the banks' width. A checkpoint of one width does not load into another.
+- **Unset is the standard model** bit for bit: weights, output, gradients and readouts are the
+  old layer's in 11 option sets on both backends. One bug went with it: the diagnostics added
+  the sink with the keys passed in place of the values, which only worked while both had the
+  same length.
+- **CPU tests:** `tests/test_ame_bank_width.py` (105), and cases in `test_init_rng.py`,
+  `test_export.py` and `test_memory_parallel.py`. Nine deliberate mistakes in the layer were
+  each caught. The whole CPU suite passes at `6295f17a`: 1160 tests on entropy (job 53902), and
+  on the laptop the three that compare with hashes recorded there. A wide model's export and
+  its killed-and-continued run, on 1 and on 4 processes, were run once (job 53903) and are not
+  in the suite.
+- **On an A100** (entropy job 53898): the 48 GPU tests of the AME and QK-norm files pass. The
+  full-size h12 model at width 128 trains on one GPU at micro-batch 16, peaks at 63.9 GiB, and
+  writes its checkpoint (24.5 GB) and its export (8.2 GB).
+- **On an H100** (entropy job 53991): the compiled kernel, which picks its tiles by the width,
+  agrees with the reference path at widths 32, 128 and 256 in all three head layouts.
+
+### The runs: half, twice and four times the width
+
+Asked by Maciej on 2026-12-15, and width 256 on 12-16 after the first results. The head layout
+is the standard one. The runs at width 64 exist: `f61hxi18` at h12 (`final_ce` 3.1211) and
+`apwaw6a9` at h16 (2.8516), both on entropy. The LR is the standard model's, 2⁻⁸ with the banks
+at 2⁻⁶, not re-tuned for the width.
+
+| Config, `configs/ame_bank_width/` | Width | GPUs | Steps (tokens) | Micro-batch per GPU | Limit | Job | W&B | State | `final_ce` |
+|---|---:|---|---|---:|---|---|---|---|---:|
+| `ame_qk128_h12` | 128 | 1 | 3815 (4B) | 16 | 7 h | 6610856 | `ebn5vv6k` | finished, spoiled by a spike | 3.1738 |
+| `ame_qk128_h12`, again | 128 | 1 | 3815 (4B) | 16 | 7 h | 6618033 | `tjuezl93` | finished | 3.1152 |
+| `ame_qk32_h12` | 32 | 1 | 3815 (4B) | 32 | 7 h | 6610857 | `ap0107hf` | finished | 3.1348 |
+| `ame_qk128_h16_4gpu` | 128 | 4 | 7630 (8B) | 16 | 8 h | 6610858 | `8w7uda6m` | finished | 2.8486 |
+| `ame_qk32_h16_4gpu` | 32 | 4 | 7630 (8B) | 16 | 8 h | 6610859 | `y99416re` | finished | 2.8652 |
+| `ame_qk256_h12` | 256 | 1 | 3815 (4B) | 8 | 12 h | 6619497 | | queued 12-16 11:40 | |
+| `ame_qk256_h16_4gpu` | 256 | 4 | 7630 (8B) | 8 | 12 h | 6619498 | | queued 12-16 11:40 | |
+
+- **Judged** as the [runs above](#first-runs-h12-and-h16-on-lem): by `final_ce` and by the train
+  loss paired over the last 500 steps; within ±0.022 is a tie.
+- **What differs from the runs at width 64,** config against logged config: `bank_dhead`, the
+  checkpoint and continuation settings, the token-update counts and the data path. Where wider
+  banks need the memory, the 512 sequences of a step are split into smaller micro-batches than
+  v5's 32 (h12) and 16 (h16): 16 at h12 with width 128, and 8 in both runs at 256.
+- **Memory at width 256, estimated** from the runs at 32, 64 and 128: at micro-batch 8 a peak of
+  83 GiB at h12 and 57 GiB at h16, on GPUs of 94. At 16 it would be 101 and 83, and the h16 run
+  at width 128 held 75 GiB of its GPU at a peak of 59.
+- **Code:** `6295f17a`, and `44e59b31` for width 256, which adds only its configs and tests. The
+  cemetery branches are those commits plus the generated files:
+  `bw_ame_qk128_h12_lr8_v5_2026-12-15_22-42-33`, `bw_ame_qk32_h12_lr8_v5_2026-12-15_22-43-28`,
+  `bw_ame_qk128_h16_lr8_v5_4gpu_2026-12-15_22-44-08`,
+  `bw_ame_qk32_h16_lr8_v5_4gpu_2026-12-15_22-44-39`,
+  `bw_ame_qk256_h12_lr8_v5_2026-12-16_11-39-45` and
+  `bw_ame_qk256_h16_lr8_v5_4gpu_2026-12-16_11-39-57`.
+- **Submitted 2026-12-15 22:47** to LEM, in the way of the four runs above. They started at
+  03:07–03:10 and finished in 3.9–5.4 h; checkpoints and exports lie as theirs do. The repeat
+  was submitted on 12-16 at 08:41 from a fresh clone of the first run's cemetery branch, the
+  same code, config, seed and data order, and finished in 5.3 h. A try from the old clone (job
+  6617877) had trained nothing
+  ([why](../concepts/comparing-runs.md#rerunning-or-resuming-an-older-run)).
+
+#### Result: the bank size moves the loss little (2026-12-16)
+
+New model − AME v5, whose width is 64: the train loss paired over the last 500 steps. Positive
+means the new model is worse, and within ±0.022 is a tie. One seed. At h12 the column for 128
+is the repeat, because the first run spiked.
+
+| | h12, 32 | h12, 128 | h16, 32 | h16, 128 | width 64, h12 / h16 |
+|---|---:|---:|---:|---:|---:|
+| vs width 64 | +0.016 | −0.002 | +0.013 | −0.006 | |
+| vs dense at its best LR | +0.078 | +0.060 | +0.056 | +0.038 | +0.062 / +0.044 |
+| median s/step, LEM | 3.75 | 4.74 | 1.70 | 2.31 | 3.87 / 1.87 (AME v4) |
+| peak memory per GPU, GiB | 62.2 | 64.2 | 40.7 | 58.6 | 73.0 / 46.8 |
+| `tau` at the end, mean | 5.86 | 11.22 | 5.77 | 11.07 | 8.05 / 7.96 |
+
+- **The loss falls with the width, by less each time:** 32 → 64 is worth 0.016 at h12 and 0.013
+  at h16, 64 → 128 only 0.002 and 0.006. The gaps hardly move after the first half of training.
+- **From 32 to 128 it falls by 0.018 at h12 and 0.019 at h16.** This is the cleanest pair: both
+  widths ran on LEM with the same code. The gaps to width 64 also carry v5's luck, since v5 is
+  one run per size, picked as the best of nine gate variants, on entropy.
+- **Every gap between widths is inside the tie band,** the one from 32 to 128 included. What
+  speaks for an effect is that the two sizes agree in sign and in size.
+- **Twice the width is free at decode from the tables only.** Training takes 22–24% more time per
+  step than AME v4 on LEM, for 9–10% more FLOPs.
+- **The first h12 run at width 128 measured its spike, not its width.** At steps 216–251 its
+  loss jumped by 2.6 and the gradient norm reached 3.4. From then on the first two layers put
+  61% and 53% of their attention on the sink, and they never recovered. The repeat matches its
+  loss up to step 10, has no spike, ends with 33% and 17% on the sink (v5: 33% and 18%), and
+  finishes 0.059 lower. So the spike was chance, as in the standard h12 recipe
+  ([comparing-runs.md](../concepts/comparing-runs.md#when-a-difference-is-a-tie)).
+- **Width and score range move together.** `tau` caps a head's score, and it stayed at √width, so
+  a wider head also had the larger range. These runs cannot tell the two apart.
 
 ## Positional encoding, and what a dense comparison must control
 
@@ -772,7 +1001,10 @@ common:
     qk_norm: null         # every layer of every type; null keeps each type's default
     shift: null           #   (ame on, mha/mqa/gqa off). Since 2026-11-22
     ame:                  # options, applied wherever ame is built (base or mix)
-      gqa: false          # true: kv_heads key/value heads, as dense (branch ame_kv)
+      gqa: false          # true: kv_heads key and value heads, as dense (branch ame_kv)
+      gqka: false         # true: kv_heads value heads, a key slice per query head (ame_kv)
+      bank_dhead: null    # length of a query and a key vector; null: dhead, 64
+                          #   (branch ame_bank_width)
       shift: true         # KV shifting on
       pin_alpha: false    # pin the key-side mix to (1,0)   -- ablation arms
       pin_beta: false     # pin the value-side mix to (1,0)
@@ -809,7 +1041,7 @@ commits to; each is one config key away from being revisited.
 | AME everywhere or alternating | **everywhere by default**; `mix` interleaves | the hybrid is a fallback, not the plan |
 | bank tied to the input embedding | **no** | an untested lever (`ame.md` §8.9), not a default |
 | Option A's gate | **not implemented** | B is the method; A is a later ablation (E1.3) |
-| `kv_heads` | **ignored by default**; AME is MHA-shaped | `mha` sets the precedent. Every head has its own bank slice and value head. `gqa: true` uses it as dense does ([above](#grouped-keys-and-values-half-of-denses-kv-cache)). |
+| `kv_heads` | **ignored by default**; AME is MHA-shaped | `mha` sets the precedent. Every head has its own bank slice and value head. `gqa: true` uses it as dense does, `gqka: true` for the values alone ([above](#grouped-heads-half-of-denses-kv-cache)). |
 | `cu_seqlens` for the roll | **not needed here** — see below | |
 | weight decay on the scales | **off** for `tau`, `alpha`, `beta`, `slopes`, sinks | see the review, F2 |
 | weight decay on the **banks** | **off**, decided 2026-11-03 | With QK-norm a row's length never reaches the score, so decay changes no output — it only shrinks `‖row‖`, inflating the effective LR on direction and breaking Stage 1's "rare-type rows stay at init" check. Costs matched regularization against the dense baseline's `W_Q`/`W_K`; say so when reporting (`ame_fix_plan.md` 2.6). |
@@ -1116,7 +1348,10 @@ likely way to waste a month, and nothing in Stages 0–1 needs it. Also absent: 
    `trainer.profile_timers=true` separates the last two; the first needs either more
    memory headroom or an explicit decision to compare at equal micro-batch.
 4. **Bank-size levers**, before any run above H4 (see the table above).
-5. **`d_bank < d_head`** is accepted as a constructor argument (`dhead=`) but untested.
+5. **`d_bank ≠ d_head`** is an option since 2026-12-15, `bank_dhead`
+   ([above](#bank-width-query-and-key-vectors-of-another-length)). From half to twice the width
+   the loss falls by 0.018 at h12 and 0.019 at h16. Both sizes are queued at four times the
+   width.
 
 ## The h20 dense baseline next to AME: architecture and active parameters
 

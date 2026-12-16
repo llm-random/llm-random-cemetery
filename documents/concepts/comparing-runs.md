@@ -57,7 +57,10 @@ one name.
   them.
 - **Spikes happen in AME too.** The standard AME h12 recipe spiked in 1 of its 3 runs
   (`zs1bceoy`, steps 330–360, +0.077), and its rerun tied
-  ([standard_models_report.md](../notes/archive/standard_models_report.md); U6).
+  ([standard_models_report.md](../notes/archive/standard_models_report.md); U6). An h12 run with
+  query and key vectors of length 128 spiked as well (`ebn5vv6k`, steps 216–251, +0.057); its
+  repeat, the same code, seed and data order, had no spike and tied
+  ([ame_implementation.md](../notes/ame_implementation.md#result-the-bank-size-moves-the-loss-little-2026-12-16)).
 
 ## Across clusters
 
@@ -76,6 +79,10 @@ judged" and Result 4; [review_upgrades.md](../notes/review_upgrades.md), U7.
 
 - **An exact rerun needs the code the run used:** its cemetery branch, `<run name>_<timestamp>`,
   which `run_exp.py` pushes at submit. A run submitted by hand (a `.` in its name) has none.
+- **Submit a repeat from a fresh clone.** With `trainer.checkpoint.resume: auto`, in the standard
+  configs since 2026-12-15, a job takes the newest complete checkpoint under its clone's
+  `checkpoint/`, whichever job wrote it. A second `sbatch` in a finished run's clone therefore
+  trains nothing: it loads the final checkpoint, reopens that W&B run and ends.
 - **On today's code** (2026-11-27), `trainer.bank_lr_ratio=1` and
   `++common.attention.ame.bank_init_std=1.0` restore a pre-merge AME run's optimizer and init
   scale. They do not restore its init draw (v2) or its training rows (v3).

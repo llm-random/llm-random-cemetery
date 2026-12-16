@@ -565,12 +565,47 @@ def _locate(checkpoint_dir: str, config):
 def default_export_dir(checkpoint_dir: str, config) -> Optional[str]:
     """`<exp dir>/export/<job id>/<task id>/step_<s>`: the export of the checkpoint
     at `<exp dir>/<save.path>/<job id>/<task id>/step_<s>`, in the run's experiment
-    dir. None when the checkpoint is not at such a path."""
+    dir. Runs on entropy save to a node's own disk, under an absolute save.path: their
+    export goes there too, to `<save.path>/export/<job id>/<task id>/step_<s>`. None
+    when the checkpoint is at neither path."""
     located = _locate(checkpoint_dir, config)
-    if located is None:
-        return None
-    exp_dir, ids, step_folder = located
-    return os.path.join(exp_dir, "export", *ids, step_folder)
+    if located is not None:
+        exp_dir, ids, step_folder = located
+        return os.path.join(exp_dir, "export", *ids, step_folder)
+    save_path = _save_config(config_container(config)).get("path")
+    if save_path and os.path.isabs(save_path):
+        *ids, step_folder = os.path.relpath(checkpoint_dir, save_path).split(os.sep)
+        if (
+            _STEP_FOLDER.fullmatch(step_folder)
+            and len(ids) in (0, 2)
+            and all(part.isdigit() for part in ids)
+        ):
+            return os.path.join(save_path, "export", *ids, step_folder)
+    return None
+
+
+def wandb_ids(path: str) -> dict:
+    entity, project, run_id = path.split("/")
+    return {"entity": entity, "project": project, "run_id": run_id}
+
+
+def logged_final_ce(summary) -> Optional[float]:
+    """WandbLogger files every metric under `steps/` and `tokens/`, so a run's
+    final_ce sits in its summary as `steps/final_ce`."""
+    for key in ("final_ce", "steps/final_ce"):
+        value = summary.get(key)
+        if value is not None:
+            return float(value)
+    return None
+
+
+def from_wandb(path: str):
+    """(config, final_ce, wandb ids) of a W&B run `entity/project/run_id`."""
+    import wandb
+
+    run = wandb.Api().run(path)
+    config = {key: value for key, value in run.config.items() if key != "_wandb"}
+    return config, logged_final_ce(run.summary), wandb_ids(path)
 
 
 def _verify_written(folder: str, state: Mapping[str, torch.Tensor]) -> None:

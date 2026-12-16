@@ -18,6 +18,7 @@ import paramiko.ssh_exception
 from grid_generator.generate_configs import create_grid_config
 from grid_generator.sbatch_builder import generate_sbatch_script
 from main import dump_grid_configs, run
+from src.core import downstream
 from src.definitions import RootSchema, check_point, resolve_n_steps, tokens_per_step
 import resolver
 
@@ -342,11 +343,16 @@ def submit_experiment(
 
     # cast: the runtime object is a DictConfig; RootSchema is Pylance sugar.
     configs_grid = create_grid_config(cast(DictConfig, cfg))
+    # A config that names trained models to score (configs/downstream) trains none.
+    evaluation = downstream.is_job(configs_grid[0][0])
     # Schema-check every expanded grid point before anything is dumped or
     # submitted. `^key` grids are expanded by now, so a mistyped sweep key or
     # out-of-range value fails here, on the laptop, naming the point.
     for point_dict, point_overrides in configs_grid:
         try:
+            if evaluation:
+                downstream.check_job(point_dict)
+                continue
             checked = check_point(point_dict)
         except Exception as exc:
             raise RuntimeError(
@@ -377,6 +383,13 @@ def submit_experiment(
         ((point.get("trainer") or {}).get("checkpoint") or {}).get("requeue", False)
         for point, _ in configs_grid
     )
+    # What exp.job runs besides the training, or in its place
+    # (documents/notes/downstream_tasks.md).
+    scoring = None
+    if evaluation:
+        scoring = "only"
+    elif any((point.get("downstream") or {}).get("tasks") for point, _ in configs_grid):
+        scoring = "after"
     generate_sbatch_script(
         cfg.infrastructure.slurm,
         cfg.infrastructure.generated_configs_path,
@@ -384,11 +397,16 @@ def submit_experiment(
         max_concurrent_jobs,
         script,
         requeue=requeue,
+        downstream=scoring,
     )
     if cfg.infrastructure.server == "local":
-        config, _overrides = configs_grid[0]
-        omega_conf = OmegaConf.create(config)
-        run(cast(RootSchema, omega_conf))
+        if not evaluation:
+            config, _overrides = configs_grid[0]
+            omega_conf = OmegaConf.create(config)
+            run(cast(RootSchema, omega_conf))
+        if scoring:
+            folder = cfg.infrastructure.generated_configs_path
+            downstream.main(["--config", os.path.join(folder, "config_0.yaml")])
     else:
         experiment_branch_name = version_code(
             remote_url=cfg.infrastructure.git.remote_url,
