@@ -13,6 +13,8 @@ the converter, continuation after a failure, and the training-side changes, and 
 [implementation plan](#implementation-plan-p0). The evaluation phases P1–P3 are
 [scoped](#later-the-evaluation-phases); each gets its own detailed plan next.
 
+**P2's first test is planned (2026-12-16), not started:** [which of the three AME layouts, `mha`, `gqka` or `gqa`, extends from 2k to 8k of context](#p2-first-test-which-ame-layout-extends-to-8k-h12).
+
 **Goal of the whole effort:** measure what AME costs and what it loses at inference against dense:
 - wall-clock time, for prefill and decode;
 - standard benchmarks;
@@ -673,5 +675,117 @@ Each phase gets its own detailed plan once P0 is done. All of them read exports 
 | Phase | Scope |
 |---|---|
 | P1, quality at 2k | **lm-eval:** built (2026-12-15), [downstream_tasks.md](downstream_tasks.md): the PC paper's 9 tasks and BLiMP, 0- and 5-shot, after training and on demand. **Holdout loss** split by target-token frequency, by position, and by whether the token can be copied from earlier context. **Probes:** repeated random tokens by frequency bucket (R3); recall with 1-token keys against keys that share their last token. AME's scores see only token ids, distance and, through the shift, the previous token, so the second kind of recall is the stress test |
-| P2, length | Loss by position on long documents, 2k to 32k, and passkey retrieval. Dense is run with and without its RoPE frequency scaling (`src/core/model.py:194`); its RoPE tables are rebuilt from the configured `length`. AME's trained slopes come back with its weights |
+| P2, length | Loss by position on long documents, 2k to 32k, and passkey retrieval. Dense is run with and without its RoPE frequency scaling (`src/core/model.py:194`); its RoPE tables are rebuilt from the configured `length`. AME's trained slopes come back with its weights, so a longer context needs them rebuilt. **First test, planned:** [which AME layout extends to 8k](#p2-first-test-which-ame-layout-extends-to-8k-h12) |
 | P3, wall-clock | Decoders for both models; none exist yet. Three systems: dense GQA with a KV cache; AME exact (a V-cache, score rows from the banks); AME top-k (a row cache and a bigram index). Measured on an H100: prefill tokens/s; decode ms/token at batch 1 and tokens/s batched; contexts 2k–32k; memory. Timing needs no trained weights. Top-k accuracy does, and it matters only if P2 passes |
+
+## P2, first test: which AME layout extends to 8k (h12)
+
+**Planned on 2026-12-16, at Maciej's request. Nothing is built or run yet; building and running wait for his go.**
+
+The version of AME is still open (Maciej, 2026-12-15): `mha`, which here means AME's own MHA-shaped layer, today's standard (recipe v5); `gqka`; or `gqa` ([what they are](ame_implementation.md#grouped-heads-half-of-denses-kv-cache)). The test takes the three h12 models trained at 2k of context, trains each of them on at 8k, and picks the layout that gets the most out of the longer context. AME against dense comes after it, with that layout.
+
+| | |
+|---|---|
+| Starting models | the three h12 models, trained on 4B tokens at 2k. All three exist |
+| Extension | 1B more tokens in rows of 8,192 (954 steps), starting from the weights alone |
+| Runs | five: each layout at LR 2⁻¹⁰, and `gqa` also at 2⁻⁹ and 2⁻¹¹ |
+| Judged on | held-out documents longer than 8k tokens: what the extra context gains, copying from beyond 2k, and the loss |
+| If they tie | `gqa`, the cheapest of the three |
+| Cost | about 10 GPU-hours on LEM: five runs of 1.6–1.8 h on one H100 each (estimated from the 2k step times and the FLOPs), and about 1 h of evaluation |
+
+### The three models at 2k
+
+| h12 | `mha` | `gqka` | `gqa` |
+|---|---|---|---|
+| Key heads / value heads | 12 / 12 | 12 / 6 | 6 / 6 |
+| Cache per token, bf16 (dense: 18 KiB) | 18 KiB | 9 KiB | 9 KiB |
+| K bank, bf16 | 0.93 GB | 0.93 GB | 0.46 GB |
+| W&B run, `final_ce` | `f61hxi18`, 3.1211 | `oqir5gzy`, 3.1465 | `0tr5d8zk`, 3.1289 |
+| Paired loss gap to `mha`, h12 / h16 | | +0.029 / +0.007 | +0.014 / +0.021 |
+| Copy heads that reach 2k or more: with the slopes for 2k / for 8k | 1 / 5 | 2 / 3 | 1 / 4 |
+| Match score of the strongest one that reaches 2k now | 5.5 | 8.4 | 7.0 |
+
+- **At 2k, separate keys bring nothing:** `gqka` − `gqa` is +0.015 at h12 and −0.014 at h16, both ties. So `gqka` has to earn its larger K bank at 8k.
+- **A copy head** finds where the current token occurred before and reads the token that followed it there. It is the main way we know for AME to use something far back. Its match score is τ·α₂·cos(q[t], k[t]), averaged over 256 frequent token ids; a head counts when |α₂| > |α₁| and the score is above 2.5 in size for those ids or for 256 rarer ones. Read from the exports on 2026-12-16, on a CPU.
+- **The checkpoints to start from:**
+  - `mha`: entropy, on h100a's disk, `/storage_nvme_3/mstefaniak/ame_gate_h12/Aelem_sig/47297/0/step_3814`, 13 GB;
+  - `gqka`: LEM, `llmrandom_cemetery/kv_ame_gqka_h12_lr8_v5_2026-12-15_20-32-10/checkpoint/6609553/0/step_3814`;
+  - `gqa`: LEM, `llmrandom_cemetery/kv_ame_gqa_h12_lr8_v5_2026-12-15_20-31-11/checkpoint/6609552/0/step_3814`.
+
+### What has to change at the start
+
+Loading the 2k weights into an 8k model is not enough. AME's slopes are saved in the checkpoint, so the 8k model gets the 2k slopes back without a warning, and its farthest heads fade out beyond 2k. The table shows how much of its attention a copy head gives the right place, the one after the only earlier occurrence of a token, in 8k of context. It covers one far copy head each of the h16 and the h12 AME v4 baseline, on 12 books, computed from token ids and distances with no training:
+
+| Slopes and τ | h16: 1–2k back | 2–4k | 4–8k | h12: 1–2k back | 2–4k | 4–8k |
+|---|---:|---:|---:|---:|---:|---:|
+| as trained at 2k | 21% | 7% | 0.6% | 5% | 0.6% | 0.0% |
+| slopes rebuilt for 8k | 20% | 15% | 9% | 9% | 5% | 1.2% |
+| rebuilt, τ × 1.25 | 47% | 39% | 26% | 19% | 12% | 3.7% |
+| rebuilt, τ × 1.5 | 66% | 60% | 47% | 30% | 21% | 8.2% |
+
+- **The slopes are rebuilt for 8k** by the layer's own rule: horizons from 16 to 32,772 tokens. At h12 five heads then reach 2k or more (7–11), against three now (9–11).
+- **τ is raised on those five heads,** by a factor that step 2 picks. Training cannot do it: at 2⁻¹⁰ the learning rates of all 954 steps add up to 0.5, and Adam moves a parameter by about one learning rate per step, so τ could get from 8 to about 8.5.
+- **A stronger match carries further:** the h16 head's match score is 7.5, the h12 head's 4.6. The far heads of this test's models are at 5.5 to 8.4.
+
+### The recipe
+
+Everything not listed is the model's own 2k config.
+
+| Setting | Value | Why |
+|---|---|---|
+| `common.sequence_length`, `common.batch_size` | 8193, 128 | 1,048,576 tokens per step, as at 2k. With 16 accumulation steps a micro-batch is 8 rows, as many tokens on the GPU as 32 rows of 2k |
+| `trainer.n_tokens_b` (`n_steps: null`) | 1 | a quarter of the pretraining. In [a study of 26 dense 7–8B models](https://arxiv.org/abs/2608.10296) the gaps between three architectures stayed about the same from 1B to 50B tokens of extension |
+| `trainer.learning_rate` | 10; `gqa` also 9 and 11 | a guess, a quarter of the pretraining's peak: no AME run has started from a trained model before. The banks stay at 4× |
+| Optimizer and schedule | a new AdamW, 50 steps of warmup, then cosine to 10% | the first step a rarely seen bank row gets from a new AdamW is about 2% of its size, so the reset does no harm |
+| Training rows | two thirds: a window inside one document of 8,193 tokens or more. One third: packed as today | with today's packing 11% of the positions in an 8k row have more than 2k tokens of their own document behind them, with this mix 54%. Such documents are 0.9% of FineWeb-Edu and hold 12% of its tokens (a sample of 45,103) |
+| `train_dataloader.dataset.seed` | 124 | other rows than the pretraining's, and the same ones in all five runs |
+| `eval_dataloader.dataset.max_samples` | 2048 | 16.8M tokens, as at 2k. This `final_ce` does not compare with one from rows of 2k |
+| `checkpoint.resume`, `requeue`, `save.interval` | null, false, -1 | the new kind of row cannot be skipped over after a failure: a run that dies starts again |
+
+### Steps
+
+1. **Build,** on a branch `ame_extend`: cut from `ame_kv`, which has the three layouts, with `ame_main` merged in for the downstream tasks (no conflicts on 2026-12-16).
+   - **The start:** two typed options under `trainer.checkpoint.load`. After a weights-only load, `rebuild_slopes` puts this model's own slopes back, and `far_tau_scale` multiplies τ on the heads that reach past the old context. A continued run must not apply them again.
+   - **The training rows:** an option of `FineWebEduDataset`. Long documents are found by their length in characters, before the tokenizer sees them: a step needs about 85 of them and passes over some 10,000 documents.
+   - **The evaluation:** `scripts/eval_context.py`, which gives step 4's measures for an export, at given slopes and τ. On the standard 2k holdout it must equal `scripts/eval_holdout.py`.
+   - **The configs:** five, in `configs/ame_extend/`. `mha`'s checkpoint is copied to LEM.
+2. **Pick the start, without training.** The three 2k models at 8k, each with the slopes as trained, rebuilt, and rebuilt with τ × 1.25 and × 1.5 on the far heads. The setting with the lowest loss, averaged over the three, starts all five runs; of two that are level, the one with the lower loss on far copies.
+3. **Run the five extensions** on LEM, side by side. If `gqa` does better at 2⁻⁹ or 2⁻¹¹, it goes one step further that way, and `mha` and `gqka` run again at its best LR (3.4 GPU-hours for the two).
+4. **Measure,** before and after the extension. About 2,300 held-out documents are longer than 8,192 tokens. Each gives one window of that length, and the last 1,024 tokens of the window are the targets.
+
+   | Measure | What it is | Use |
+   |---|---|---|
+   | Gain from context | the loss on the targets when the model sees only the last 2,048 tokens of the window, minus the loss when it sees all 8,192 | decides: it compares a model with itself, so most of the luck of its pretraining drops out |
+   | Far copies | the same gain, on the targets whose pair (token before, token) occurred earlier in the window, but only before its last 2,048 tokens | decides: this is what shared keys or values could break |
+   | Loss at 8k | the loss on all targets with all 8,192 tokens | decides |
+   | Loss at 2k | the standard holdout in rows of 2,048 | what the extension costs at short range |
+   | Reach | the table above for every copy head, on a CPU | explains the rest |
+   | Downstream, `fast` | runs after every training. The 2k models of `gqka` and `gqa` have not been scored yet and are scored once | LAMBADA is where AME trails dense the most |
+
+5. **Decide** by the table below, and write the results here.
+
+### The decision
+
+For the loss, a difference within ±0.022 is a tie, as always. The gain and the far copies have no such band yet: there a difference between layouts counts when it is larger than the one between `gqa`'s two best LRs.
+
+The first row that holds decides:
+
+| What the runs show at 8k | Decision |
+|---|---|
+| 1. No layout gains from the longer context | not a question of layout. Look at the recipe and at AME's scores before any h16 run |
+| 2. `gqka` and `gqa` both fall further behind `mha`: in loss by 0.022 more than at 2k, or in the gain | sharing values hurts at length. Either `mha`, with a cache as large as dense's, or a grouped model in which every far head shares its values with a near one: the `slopes` option in another order. The second needs a new 2k run, because a trained head cannot take over another head's slope |
+| 3. `gqka` is better than `gqa` | **`gqka`**, once the h16 models show the same. Both are trained at 2k already, and extending the two costs 6–7 GPU-hours |
+| 4. `gqka` is no better than `gqa` | **`gqa`**: the same cache, half the K bank, 2% less time per step (6% at h16) |
+
+### What can mislead
+
+- **One pretraining run per layout.** Which heads learn to copy is partly luck. `gqka` starts from `mha`'s banks, and yet only one of the nine copy heads each of them ends with is the same. So a win of `gqka` has to repeat at h16.
+- **`f61hxi18` is a favourable reference:** the best of nine gate variants, trained on entropy, whose FineWeb is another copy. That can widen the gaps in loss to the grouped models, much less those in the gain. A new h12 run of the standard on LEM (4.2 GPU-hours) would remove it.
+- **The far heads share.** With slopes for 8k, the five far heads of a grouped h12 model read three value heads. In the study above, halving the key-value heads did not hurt a dense model, but four query heads per key-value head together with sliding windows cost 9 points on a long-context benchmark (HELMET). AME's slopes act somewhat like a soft window (an analogy, not a measurement).
+- **The QK-norm** was by far the most harmful choice in that study. All three layouts use it, and so does our dense model, so it cannot decide this test, but it may hold all of them back. Raising τ is the counter-measure.
+
+### After it
+
+The layout it picks is extended at h16 next to dense. Those 2k models exist as well: `apwaw6a9` (`mha`), `v9310pxn` (`gqka`), `8qox0xs1` (`gqa`), and `ykvdysy0` (dense at its best LR). Two things are missing for that:
+- **Dense's RoPE has to be stretched from 2k to 8k.** Today's `rope_scale_freqs` comes with Llama's numbers, factor 32 from 8,192 tokens.
+- **A control trained on the same tokens in rows of 2k,** to tell the longer rows from the longer documents.
