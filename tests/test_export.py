@@ -88,12 +88,34 @@ GATED = {
         4,
     ),
 }
+# GDN-2 (src/core/gdn2.py) alone, and with our own attention in the last of the four
+# layers. The AME layer brings its two banks and its read gate.
+GDN2 = {
+    "gdn2": ("gdn2", [], 0),
+    "gdn2_dense31": (
+        "gdn2",
+        [
+            "++common.attention.mix={type: gqa, layers: every_4th}",
+            "++common.attention.gqa={qk_norm: true, shift: true}",
+        ],
+        0,
+    ),
+    "gdn2_ame31": (
+        "gdn2",
+        [
+            "++common.attention.mix={type: ame, layers: every_4th}",
+            "++common.attention.ame={shift: true, read_gate: elementwise, "
+            "gate_activation: sigmoid}",
+        ],
+        1,
+    ),
+}
 
 
 @pytest.mark.parametrize(
     "attention, overrides, gates",
-    [("ame", [], 0), ("gqa", [], 0), *GATED.values()],
-    ids=["ame", "gqa", *GATED],
+    [("ame", [], 0), ("gqa", [], 0), *GATED.values(), *GDN2.values()],
+    ids=["ame", "gqa", *GATED, *GDN2],
 )
 def test_an_export_round_trips_bitwise(tmp_path, attention, overrides, gates):
     config = h4_config(attention, overrides)

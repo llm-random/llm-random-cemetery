@@ -91,7 +91,7 @@ def one_by_one(model, context, continuation, max_length):
     return total, bool((logits.argmax(-1) == target).all())
 
 
-@pytest.mark.parametrize("attention", ["ame", "gqa"])
+@pytest.mark.parametrize("attention", ["ame", "gqa", "gdn2"])
 def test_scores_do_not_depend_on_the_batch(attention):
     model = fx.build(fx.h4_config(attention), seed=3).eval()
     max_length = fx.SEQ - 1

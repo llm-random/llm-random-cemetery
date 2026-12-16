@@ -190,6 +190,23 @@ def test_an_ame_stack_trains_end_to_end_through_main(tmp_path):
     )
 
 
+def test_a_gdn2_stack_trains_end_to_end_through_main(tmp_path):
+    """GDN-2 (src/core/gdn2.py) through the real entry point: the config composes, the
+    reference loop runs where there is no GPU, and the checkpoint lands on disk. The
+    first loss is near ln(vocab), as for the AME stack above."""
+    import math
+
+    save_path, output = _run(
+        tmp_path, "nano", name="gdn2", extra=["common.attention.type=gdn2"]
+    )
+    losses = [float(v) for _, v in sorted(_losses_by_step(output).items())]
+    assert len(losses) == N_STEPS, f"expected {N_STEPS} losses, got {losses}"
+    assert all(0 < v < float("inf") for v in losses), f"bad losses {losses}"
+    assert abs(losses[0] - math.log(50304)) < 1.0, f"first loss {losses[0]:.3f}"
+    step_dir = os.path.join(save_path, f"step_{N_STEPS - 1}")
+    assert os.path.isdir(step_dir), f"no checkpoint at {step_dir}"
+
+
 def _gated_run(tmp_path, name, options, attention="ame", extra=()):
     """A stack with attention gates (documents/notes/ame_attention_gate.md)
     through main.py, evaluated at steps 5 and 10 so the eval-time gate readout

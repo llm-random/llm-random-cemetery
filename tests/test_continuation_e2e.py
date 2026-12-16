@@ -47,6 +47,9 @@ COMMON = [
 FOUR_RANKS = ["+trainer.mem_parallel_size=4", "common.batch_size=8"]
 # AME recipe v5's read gate (src/core/attention_gates.py), as configs/standard has it.
 V5_GATE = "++common.attention.ame={read_gate: elementwise, gate_activation: sigmoid}"
+# GDN-2 (src/core/gdn2.py) in place of COMMON's ame: the last value of a key wins.
+GDN2 = "common.attention.type=gdn2"
+GDN2_AND_AME = [GDN2, "++common.attention.mix={type: ame, layers: every_4th}", V5_GATE]
 CASES = {
     # name: (ranks, layout overrides, n_steps, kill after, bitwise)
     # 130 steps: the 100-step average's window spans the continuation.
@@ -56,6 +59,11 @@ CASES = {
     # the continuation restores them, and their AdamW state, like any other.
     "one_process_v5_gate": (1, ["+trainer.mem_parallel_size=1", V5_GATE], 40, 18, True),
     "four_ranks_fsdp2_v5_gate": (4, [*FOUR_RANKS, V5_GATE], 60, 30, True),
+    # configs/gdn2: the pure stack, which has no banks, and the hybrid whose one AME
+    # layer of four has them.
+    "one_process_gdn2": (1, [GDN2], 40, 18, True),
+    "four_ranks_fsdp2_gdn2": (4, [GDN2, "common.batch_size=8"], 40, 18, True),
+    "four_ranks_fsdp2_gdn2_ame31": (4, [*FOUR_RANKS, *GDN2_AND_AME], 40, 18, True),
     "four_ranks_ddp": (
         4,
         [
@@ -68,6 +76,7 @@ CASES = {
         False,
     ),
 }
+WITHOUT_BANKS = {"one_process_gdn2", "four_ranks_fsdp2_gdn2"}
 
 
 def final_state(save, last):
@@ -145,7 +154,8 @@ def test_a_killed_and_continued_run_ends_where_the_uninterrupted_one_does(
     model_a, banks_a, counts_a = final_state(a, last)
     model_b, banks_b, counts_b = final_state(b, last)
     assert model_a.keys() == model_b.keys()
-    assert banks_a.keys() == banks_b.keys() and banks_a
+    assert banks_a.keys() == banks_b.keys()
+    assert bool(banks_a) == (case not in WITHOUT_BANKS)
     if bitwise:
         assert all(torch.equal(model_a[k], model_b[k]) for k in model_a)
         assert all(torch.equal(banks_a[k], banks_b[k]) for k in banks_a)
