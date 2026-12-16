@@ -5,7 +5,7 @@
 # documents/notes/ame_implementation.md). Asked by Maciej on 2026-12-15, with
 # ame_qk32_h12.yaml: how much does the size of the memory banks move the loss? One
 # submit = 1 run. Run on 2026-12-16 (LEM): W&B ebn5vv6k, final_ce 3.1738, spoiled by a
-# loss spike at steps 216-251; repeated the same day as job 6617877.
+# loss spike at steps 216-251; repeated the same day, W&B tjuezl93.
 #
 # A score table has one number per pair of token ids whatever the width, so decoding
 # with precomputed tables costs what the standard model's does. Training does not:
