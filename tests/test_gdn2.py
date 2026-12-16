@@ -16,7 +16,7 @@ import torch
 import torch.nn.functional as F
 
 from src.core import gdn2
-from src.core.gdn2 import gdn2_recurrence, gdn2_reference
+from src.core.gdn2 import GatedDeltaNet2, gdn2_recurrence, gdn2_reference
 
 NAMES = ("q", "k", "v", "g", "b", "w")
 
@@ -252,3 +252,210 @@ def test_the_kernel_is_loaded_without_the_variants_that_do_not_compile(monkeypat
     assert gdn2._load_kernel() is modules["fla.ops.gdn2"].chunk_gdn2
     warps = [[config.num_warps for config in tuner.configs] for tuner in tuners]
     assert warps == [[2, 4], [2, 4], [2, 4, 8, 8]]
+
+
+# ---------------------------------------------------------------------------
+# The layer.
+
+TOKENS = 12
+
+
+def _layer(dmodel=32, kv_heads=2, seed=0, **options):
+    """dmodel / kv_heads is the head dim: two heads of 16 unless told otherwise."""
+    torch.manual_seed(seed)
+    return GatedDeltaNet2(dmodel, 2 * kv_heads, kv_heads, seq_len=TOKENS, **options)
+
+
+def _x(layer, batch=2, tokens=TOKENS, seed=3):
+    generator = torch.Generator().manual_seed(seed)
+    return torch.randn(batch, tokens, layer.dmodel, generator=generator)
+
+
+def _randomized(layer, seed=5):
+    """Every weight away from its init: the bias and the norm's weight start as 0 and 1,
+    where a mistake in how they are used would not show."""
+    generator = torch.Generator().manual_seed(seed)
+    with torch.no_grad():
+        for parameter in layer.parameters():
+            noise = torch.randn(parameter.shape, generator=generator)
+            parameter.add_(0.3 * noise.to(parameter.dtype))
+    return layer
+
+
+@pytest.mark.parametrize("dmodel, kv_heads, n", [(32, 2, 16), (768, 6, 128)])
+def test_the_layers_parameters(dmodel, kv_heads, n):
+    """The document's table; the second case is h12's layer."""
+    with torch.device("meta"):
+        layer = _layer(dmodel, kv_heads)
+    d, h = dmodel, dmodel // n
+    assert (layer.head_dim, layer.q_heads, layer.kv_heads) == (n, h, h)
+    expected = {
+        **{f"{name}_proj.weight": (d, d) for name in "qkvobw"},
+        "f_proj.0.weight": (n, d),
+        "f_proj.1.weight": (d, n),
+        "g_proj.0.weight": (n, d),
+        "g_proj.1.weight": (d, n),
+        "g_proj.1.bias": (d,),
+        **{f"{name}_conv.weight": (d, 1, 4) for name in "qkv"},
+        "A_log": (h,),
+        "dt_bias": (d,),
+        "norm.weight": (n,),
+    }
+    assert {k: tuple(p.shape) for k, p in layer.state_dict().items()} == expected
+    count = sum(p.numel() for p in layer.parameters())
+    assert count == 6 * d**2 + (4 * n + 14) * d + h + n
+    if dmodel == 768:
+        assert count == 3_943_046
+    assert all(p.is_meta for p in layer.parameters())
+
+
+def test_the_layers_init():
+    layer = _layer(128, 4)
+    for name, parameter in layer.named_parameters():
+        if "_proj" in name and name.endswith("weight"):
+            fan_out, fan_in = parameter.shape
+            bound = 2**-2.5 * math.sqrt(6 / (fan_in + fan_out))  # Xavier uniform
+            assert 0.97 * bound < parameter.abs().max() <= bound, name
+            assert abs(parameter.std() / (bound / math.sqrt(3)) - 1) < 0.05, name
+    assert torch.equal(layer.g_proj[1].bias, torch.zeros(128))
+    assert torch.equal(layer.norm.weight, torch.ones(32))
+    for conv in (layer.q_conv, layer.k_conv, layer.v_conv):  # PyTorch's own rule
+        assert 0.45 < conv.weight.abs().max() <= 0.5
+    rate, step = layer.A_log.exp(), F.softplus(layer.dt_bias)
+    assert 1 <= rate.min() and rate.max() <= 16
+    assert 0.00099 < step.min() < 0.002 and 0.05 < step.max() < 0.101
+    again, other = _layer(128, 4), _layer(128, 4, seed=1)
+    for (name, p), same, different in zip(
+        layer.named_parameters(), again.parameters(), other.parameters()
+    ):
+        assert torch.equal(p, same), name
+        if name not in ("g_proj.1.bias", "norm.weight"):
+            assert not torch.equal(p, different), name
+
+
+def _by_hand(layer, x):
+    """The equations of the module docstring, with the layer's weights."""
+    p = dict(layer.named_parameters())
+    batch, tokens, d = x.shape
+
+    def linear(name, y):
+        return y @ p[f"{name}.weight"].T
+
+    def heads(y):
+        return y.reshape(batch, tokens, d // layer.head_dim, layer.head_dim)
+
+    def convolved(name):
+        taps = p[f"{name}_conv.weight"][:, 0].T  # one row per token seen, oldest first
+        y = linear(f"{name}_proj", x)
+        y = torch.cat([y.new_zeros(batch, len(taps) - 1, d), y], dim=1)
+        out = [(taps * y[:, t : t + len(taps)]).sum(1) for t in range(tokens)]
+        return torch.stack(out, dim=1)
+
+    q, k, v = (heads(F.silu(convolved(name))) for name in "qkv")
+    b, w = (heads(torch.sigmoid(linear(f"{name}_proj", x))) for name in "bw")
+    step = F.softplus(linear("f_proj.1", linear("f_proj.0", x)) + p["dt_bias"])
+    g = -p["A_log"].exp()[:, None] * heads(step)
+    out = _with_matrices(q, k, v, g, b, w)
+    out = p["norm.weight"] * out / (out.square().mean(-1, keepdim=True) + 1e-5).sqrt()
+    gate = linear("g_proj.1", linear("g_proj.0", x)) + p["g_proj.1.bias"]
+    gate = F.silu(gate) if layer.output_gate == "silu" else torch.sigmoid(gate)
+    return linear("o_proj", out.flatten(-2) * gate)
+
+
+@pytest.mark.parametrize("output_gate", ["silu", "sigmoid"])
+def test_the_layer_is_its_equations(output_gate):
+    """In fp64, the output and the gradient of every parameter and of the input."""
+    layer = _randomized(_layer(24, 3, output_gate=output_gate).double())
+    results = []
+    for forward in (layer, lambda y: _by_hand(layer, y)):
+        layer.zero_grad(set_to_none=True)
+        x = _x(layer).double().requires_grad_(True)
+        out = forward(x)
+        (out * torch.arange(out.numel()).view(out.shape).cos()).sum().backward()
+        grads = {name: p.grad.clone() for name, p in layer.named_parameters()}
+        results.append({"out": out.detach(), "x": x.grad, **grads})
+    actual, expected = results
+    for name, value in expected.items():
+        assert value.abs().max() > 1e-6, name
+        torch.testing.assert_close(actual[name], value, rtol=1e-9, atol=1e-11)
+
+
+def test_the_output_gate_option_changes_the_output_and_no_parameter():
+    silu, sigmoid = _layer(), _layer(output_gate="sigmoid")
+    for (name, p), q in zip(silu.named_parameters(), sigmoid.parameters(), strict=True):
+        assert torch.equal(p, q), name
+    assert silu.output_gate == "silu", "the paper's, by default"
+    assert not torch.allclose(silu(_x(silu)), sigmoid(_x(silu)))
+
+
+def test_the_layer_never_looks_ahead():
+    layer = _layer()
+    x = _x(layer)
+    before = layer(x)
+    for t in (0, 5, TOKENS - 1):
+        changed = x.clone()
+        changed[:, t] += 1.0
+        after = layer(changed)
+        assert torch.equal(after[:, :t], before[:, :t])
+        assert (after[:, t] != before[:, t]).any(-1).all()
+
+
+def test_the_layer_takes_any_length():
+    """A shorter input gives the longer one's first outputs; one token is enough."""
+    layer = _layer()
+    x = _x(layer)
+    full = layer(x)
+    for tokens in (1, 2, 7):
+        torch.testing.assert_close(layer(x[:, :tokens]), full[:, :tokens])
+
+
+@pytest.mark.parametrize("bf16_from", ["autocast", "fsdp2"])
+def test_in_bf16_the_decay_stays_in_fp32(monkeypatch, bf16_from):
+    """Both ways a run gets its bf16: autocast, with fp32 parameters, and FSDP2's mixed
+    precision, which hands the layer bf16 parameters."""
+    layer, seen = _layer(), {}
+    x = _x(layer)
+    if bf16_from == "fsdp2":
+        layer, x = layer.to(torch.bfloat16), x.to(torch.bfloat16)
+
+    def spy(*args):
+        seen.update(zip((*NAMES, "backend"), args))
+        return gdn2_recurrence(*args)
+
+    monkeypatch.setattr(gdn2, "gdn2_recurrence", spy)
+    with torch.autocast("cpu", torch.bfloat16, enabled=bf16_from == "autocast"):
+        out = layer(x)
+        raw = layer.f_proj(x)
+    out.float().square().sum().backward()
+    assert out.dtype == torch.bfloat16 and out.isfinite().all()
+    assert all(p.grad.isfinite().all() for p in layer.parameters())
+    # Everything after the two bf16 matmuls in fp32, from the parameters as they arrive.
+    assert raw.dtype == torch.bfloat16 and seen["g"].dtype == torch.float32
+    step = F.softplus(raw.float() + layer.dt_bias.float()).view_as(seen["g"])
+    assert torch.equal(seen["g"], -layer.A_log.float().exp()[:, None] * step)
+    assert (seen["g"] < 0).all()
+    assert all(seen[name].dtype == torch.bfloat16 for name in "qkvbw")
+    assert seen["backend"] == "auto"
+
+
+@pytest.mark.parametrize(
+    "options, key",
+    [
+        ({"head_dim": 24}, "head_dim"),  # does not divide 512
+        ({"head_dim": 512}, "head_dim"),  # the kernel stops at 256
+        ({"head_dim": 0}, "head_dim"),
+        ({"conv_size": 0}, "conv_size"),
+        ({"output_gate": "relu"}, "output_gate"),
+        ({"backend": "cuda"}, "backend"),
+    ],
+)
+def test_a_wrong_option_is_a_build_error_that_names_it(options, key):
+    with torch.device("meta"), pytest.raises(ValueError, match=f"attention.gdn2.{key}"):
+        _layer(512, 4, **options)
+
+
+def test_head_dim_sets_the_number_of_heads():
+    layer = _layer(32, 2, head_dim=8, conv_size=2)
+    assert (layer.q_heads, layer.kv_heads, layer.head_dim) == (4, 4, 8)
+    assert layer.q_conv.weight.shape == (32, 1, 2)
+    assert layer(_x(layer)).shape == (2, TOKENS, 32)
