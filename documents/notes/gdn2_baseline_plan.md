@@ -1,8 +1,23 @@
 # GDN-2 baseline for AME: plan
 
-**Status (2026-12-15):** running, at step 1 of the [implementation plan](#implementation-plan). The kernel passed every check on an A100 and on an RTX 4090; the gate itself needs an H100 and is queued (entropy job 53808). Nothing of step 2 or later is built before it passes. See the [records](#records).
+**Status (2026-12-16):** stopped at step 1 of the [implementation plan](#implementation-plan). The kernel gate failed on the H100 (entropy job 53808): the fp32 checks passed, but with bf16 inputs the kernel does not compile there. Nothing of step 2 or later was built. How to go on is Maciej's choice, [below](#decision-needed-how-to-go-on-after-the-failed-gate).
 
 AME needs a baseline from the sub-quadratic family it competes with. This plan builds Gated DeltaNet-2 (GDN-2; Hatamizadeh, Choi, Kautz, arXiv 2605.22791) as an attention type of the H-balanced model, alone and mixed with dense or AME layers, and tests it on the CPU and on GPUs. The training runs and the comparison come after it ([after this plan](#after-this-plan)).
+
+## Decision needed: how to go on after the failed gate
+
+On an H100, fla-core 0.6.1 tries 213 variants of its kernels and keeps the fastest of each kernel. For bf16 inputs, our Triton 3.3.1 cannot compile 13 of them: the 8-warp variants (8 groups of 32 threads per block) of the two kernels that carry the state from chunk to chunk. One such variant stops the run. An A100 and a 4090 are not affected. The evidence is in the [record of 12-16](#records).
+
+| # | Option | What is known | Price |
+|---|---|---|---|
+| 1 | **Keep fla 0.6.1 and Triton 3.3.1, leave out those 13 variants** (recommended) | The other 200 compile for an H100, at the h12, h16 and h20 head counts. fla 0.5.1 to 0.6.0 had no 8-warp variants in these two kernels. Not run on an H100 in bf16 yet | A few lines where our layer imports fla. They change which variants are tried, not what is computed |
+| 2 | Keep both, give the kernel fp32 inputs | Passed on the H100 in this job. Speed and memory there are not measured | Most of the kernel's tensors take twice the memory, and every call needs casts |
+| 3 | Keep both, compile as for an A100 (`TRITON_OVERRIDE_ARCH=sm80` in the job) | All 213 variants compile. Not run on an H100 | It applies to every Triton kernel in the process, `torch.compile`'s too. The H100's own matrix instructions go unused |
+| 4 | fla-core 0.6.0 | Only 2 and 4 warps in these two kernels. Whether all of it compiles was not checked | 0.6.1 reorganized the GDN-2 kernels and changed the shared ones, so every check starts again |
+| 5 | A newer Triton in its own environment | torch 2.7.1 requires exactly 3.3.1, so torch changes too. fla recommends 3.9.0, and refuses to run a related kernel on this GPU with 3.4.0 to 3.7.0 because its results are wrong. Not checked | GDN-2 would train on other software than the dense and AME runs it is compared with |
+| 6 | The recurrence in chunks, in plain PyTorch | Nothing written or measured | The most work, and probably a slower layer |
+
+**Recommendation: option 1,** with option 2 as the fallback. The gate runs again first, on one H100, for about 0.3 GPU-hours, with two additions. It compares every variant the tuner can pick, not only the ones it picked, because a training job may pick others. And it keeps the compiler's own message. If it passes, steps 2 to 10 go on as planned.
 
 ## Decisions
 
@@ -131,11 +146,11 @@ Read from the source and the wheel on 2026-12-15:
 - Upstream's own test accepts a 0.005 error ratio between the kernel and the token loop, for outputs and gradients. The same bound is used here.
 - NVIDIA's `GatedDeltaNet-2` repository is under a non-commercial license. It was read for hyperparameters. No code is copied from it.
 
-Not known until step 1 runs:
+Open before step 1, and what it found:
 
-- Whether the kernel is correct on torch 2.7.1 with Triton 3.3.1 on an H100. Upstream supports Triton >= 3.3 but recommends >= 3.9 on Hopper, and names GDN-2 for illegal memory accesses on older Triton with Blackwell.
-- Its behaviour under bf16 autocast, `compile_blocks_full` and FSDP2.
-- Its start-up cost. Triton 3.3.1's `autotune` cannot cache its results, so every job tunes again. fla has a cache of tuned configs of its own, off by default (`FLA_CACHE_MODE`, `FLA_CONFIG_DIR`); step 1 measures the cost before anyone turns it on.
+- Whether the kernel is correct on torch 2.7.1 with Triton 3.3.1 on an H100. **With fp32 inputs it is; with bf16 inputs it does not compile.** Upstream supports Triton >= 3.3 but recommends >= 3.9 on Hopper (the H100's generation), and names GDN-2 for illegal memory accesses on older Triton with Blackwell.
+- Its behaviour under bf16 autocast, `compile_blocks_full` and FSDP2. **Still open on an H100.** Autocast changed nothing on the A100 and the 4090.
+- Its start-up cost. **About 200 s for the first call of every process, most of it compiling.** Triton 3.3.1's `autotune` cannot cache its results, so every job tunes again. fla has a cache of tuned configs of its own, off by default (`FLA_CACHE_MODE`, `FLA_CONFIG_DIR`).
 
 Why a folder and not the lock: `pixi.lock` is pinned at format v6 (`tests/test_repo_hygiene.py`), and every pixi we have rewrites it to v7 and re-solves. Declaring the two packages is the first item [after this plan](#after-this-plan).
 
@@ -243,7 +258,7 @@ Why a folder and not the lock: `pixi.lock` is pinned at format v6 (`tests/test_r
 
 One entry per step: date, commit, what was measured, what departed from the plan.
 
-**Step 1, 2026-12-15.** Set-up and baseline are done. The gate waits for an H100 (entropy job 53808).
+**Step 1, 2026-12-15.** Set-up, baseline, and trials of the kernel on two other GPUs.
 
 - Branch `gdn2_baseline` and its worktree start at `c6b8fd10`. The baseline on the untouched tree is in table B. The CPU gate and `black` ran on the laptop, the slow tests on a100a's idle CPUs (job 53914, no GPU). On the laptop, with another session's test suite beside them, 34 of the 36 slow tests passed and two 4-process ones (`four_ranks_fsdp2` and `four_ranks_fsdp2_v5_gate` in `tests/test_continuation_e2e.py`) hit their own 900 s limit. Step 10 repeats each suite on the same machine.
 - `scripts/gdn2_pylib.sh` builds the kernel folder from the two pinned wheels; it refuses a wrong hash and an existing folder. `~/gdn2_tools/pylib` is on the laptop and on entropy.
@@ -265,24 +280,67 @@ One entry per step: date, commit, what was measured, what departed from the plan
 
 - **The start-up cost is compiling, not tuning.** A new process needs about 200 s for its first call, because it compiles every variant of the kernel. A second h12 process that found the first one's compiled kernels needed 30 s; that part is the tuning, which Triton 3.3.1 repeats in every process. The first version of this record said the opposite. It took the h16 and h20 times for runs with compiled kernels on disk, but the number of heads is a compile-time constant in these kernels, so each size compiles its own.
 - **The probe changed after the A100 trial.** Its comparisons had taken 27 of the 38 minutes, compiling for six combinations of shape and dtype one after another. They now run first and at the same time, a process each: 6.5 minutes on the 4090, so the verdict no longer depends on the gate job's 40-minute limit. The first try ran out of memory in one process (job 53916), because the token loops kept theirs. They now free it, and the rerun (job 53918) peaked at 19.2 of the 4090's 24 GiB. An H100 has 80.
-- GPU-hours used so far: 1.05 of 8.
+- GPU-hours used up to here: 1.05 of 8.
+
+**Step 1, 2026-12-16: the gate failed** (entropy job 53808, one H100 of h100a, 6 min 17 s).
+
+- The import works without `transformers`. The three fp32 comparisons passed, with the A100's ratios to within 0.00001, and two identical calls were bitwise equal. All three bf16 comparisons and all four timing runs crashed with the same error, so there are no speed or memory numbers for this GPU. The log, shortened:
+
+  ```
+  {"kind": "compare_failed", "case": "[2, 2048, 6, 128] bfloat16", "exit": 1, "stderr": [...
+    File ".../triton/runtime/autotuner.py", line 156, in kernel_call
+    ...
+    File ".../triton/backends/nvidia/compiler.py", line 341, in make_llir
+      pm.run(mod)
+  RuntimeError: PassManager::run failed
+  {"kind": "gate", "passed": false, "results": {"import": true,
+    "[2, 2048, 6, 128] float32": true, "[2, 2048, 6, 128] bfloat16": false,
+    "[1, 200, 2, 128] float32": true, "[1, 200, 2, 128] bfloat16": false,
+    "[2, 64, 2, 32] float32": true, "[2, 64, 2, 32] bfloat16": false, "timing": false}}
+  GATE FAILED
+  probe exit 1
+  ```
+
+- **The compiler's own message is not in that log,** because the probe kept only the last 15 lines of each error. Compiling needs no GPU, so it was repeated on the laptop: the same torch, Triton and fla, with a stand-in for the GPU driver that reports an H100. It fails at the same place, every time with
+
+  ```
+  LinearLayoutConversions.cpp:1155: ... chooseStMatrixLayoutLeadingOffset(MLIRContext *, RankedTensorType, int):
+  Assertion `instrN >= numColsPerChunk && "Each chunk is filled in with a single warp"' failed.
+  ```
+
+- **What fails** is every 8-warp variant of `chunk_gated_delta_rule_fwd_kernel_h_blockdim64` (9 of its 27 variants) and of `chunk_gated_delta_rule_bwd_kernel_dhu_blockdim64` (4 of 12), both in `fla/ops/common/chunk_delta_h.py`, and nothing else. Triton's tuner skips a variant that needs too many resources, but not one that fails like this.
+
+  | Compiled on the laptop for | Variants | Fail |
+  |---|---|---|
+  | H100, bf16, 6, 8 or 10 heads of 128 (h12, h16, h20) | 213 each | 13 each |
+  | H100, bf16, 2 heads of 32 | 204 | 10 |
+  | H100, fp32, 6 heads of 128 | 213 | 0 |
+  | A100, bf16, 6 heads of 128 | 234 | 0 |
+  | H100, bf16, 6 heads of 128, with `TRITON_OVERRIDE_ARCH=sm80` | 213 | 0 |
+
+  The fp32 and A100 rows agree with the real GPUs, where both passed. This check shows that a variant compiles, not that its results are right.
+- **Where it comes from.** fla 0.6.1 added these 8-warp variants; 0.5.1 to 0.6.0 had 2 and 4 warps in both kernels. Triton had the same assertion for bf16 with 8 warps on H100s before ([triton#5609](https://github.com/triton-lang/triton/issues/5609), closed in February 2025).
+- **Upstream reports that touch this kernel,** read on 12-16. [fla#1404](https://github.com/fla-org/flash-linear-attention/pull/1404), open: after an extremely large decay, later decays in the same chunk come out wrong. The probe draws only small decays, so step 8 should add a case with large ones. [fla#2109](https://github.com/fla-org/flash-linear-attention/pull/2109), fixed after 0.6.1: one term of the decay's gradient is summed in bf16. [fla#2074](https://github.com/fla-org/flash-linear-attention/issues/2074), open: a user reports silently wrong fine-tuning with fla 0.6.1 on an H100, through the v1 kernel and with Triton 3.6.0; the one attempt to reproduce it, on another GPU, found nothing.
+- GPU-hours used: 1.16 of 8.
 
 ### Validation
 
-**A. The kernel on an entropy H100 (step 1).** torch, Triton, fla versions and GPU: —
+**A. The kernel on an entropy H100 (step 1): gate failed.** Job 53808, 2026-12-16: torch 2.7.1+cu128, Triton 3.3.1, fla-core 0.6.1; NVIDIA H100 80GB HBM3, driver 595.112.07.
 
 | Shape `[B, T, heads, dim]` | dtype | Output ratio | Largest gradient ratio | Pass |
 |---|---|---|---|---|
-| `[2, 2048, 6, 128]` | fp32 | | | |
-| `[2, 2048, 6, 128]` | bf16 | | | |
-| `[1, 200, 2, 128]` | fp32 | | | |
-| `[2, 64, 2, 32]` | fp32 | | | |
+| `[2, 2048, 6, 128]` | fp32 | 0.0011 | 0.0023 | yes |
+| `[2, 2048, 6, 128]` | bf16 | does not compile | — | **no** |
+| `[1, 200, 2, 128]` | fp32 | 0.0012 | 0.0023 | yes |
+| `[1, 200, 2, 128]` | bf16 | does not compile | — | **no** |
+| `[2, 64, 2, 32]` | fp32 | 0.0011 | 0.0022 | yes |
+| `[2, 64, 2, 32]` | bf16 | does not compile | — | **no** |
 
-| Training shape | First call (s) | Forward + backward (ms) | Peak memory (GB) | Two calls bitwise equal |
+| Training shape, bf16 | First call (s) | Forward + backward (ms) | Peak memory (GB) | Two calls bitwise equal |
 |---|---|---|---|---|
-| `[32, 2048, 6, 128]` (h12) | | | | |
-| `[32, 2048, 8, 128]` (h16) | | | | |
-| `[16, 2048, 10, 128]` (h20) | | | | |
+| `[32, 2048, 6, 128]` (h12) | does not compile | — | — | — |
+| `[32, 2048, 8, 128]` (h16) | does not compile | — | — | — |
+| `[16, 2048, 10, 128]` (h20) | does not compile | — | — | — |
 
 **B. Tests.**
 
