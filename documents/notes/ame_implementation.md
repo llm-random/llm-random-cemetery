@@ -518,7 +518,7 @@ is the standard model's, 2⁻⁸ with the banks at 2⁻⁶, not re-tuned for the
 | Config, `configs/ame_bank_width/` | Width | GPUs | Steps (tokens) | Micro-batch per GPU | Limit | Job | W&B | State | `final_ce` |
 |---|---:|---|---|---:|---|---|---|---|---:|
 | `ame_qk128_h12` | 128 | 1 | 3815 (4B) | 16 | 7 h | 6610856 | `ebn5vv6k` | finished, spoiled by a spike | 3.1738 |
-| `ame_qk128_h12`, again | 128 | 1 | 3815 (4B) | 16 | 7 h | 6617877 | | running since 12-16 08:33 | |
+| `ame_qk128_h12`, again | 128 | 1 | 3815 (4B) | 16 | 7 h | 6618033 | `tjuezl93` | running since 12-16 08:41 | |
 | `ame_qk32_h12` | 32 | 1 | 3815 (4B) | 32 | 7 h | 6610857 | `ap0107hf` | finished | 3.1348 |
 | `ame_qk128_h16_4gpu` | 128 | 4 | 7630 (8B) | 16 | 8 h | 6610858 | `8w7uda6m` | finished | 2.8486 |
 | `ame_qk32_h16_4gpu` | 32 | 4 | 7630 (8B) | 16 | 8 h | 6610859 | `y99416re` | finished | 2.8652 |
@@ -534,8 +534,9 @@ is the standard model's, 2⁻⁸ with the banks at 2⁻⁶, not re-tuned for the
   `bw_ame_qk32_h16_lr8_v5_4gpu_2026-12-15_22-44-39`.
 - **Submitted 2026-12-15 22:47** to LEM, in the way of the four runs above. They started at
   03:07–03:10 and finished in 3.9–5.4 h; checkpoints and exports lie as theirs do. The repeat
-  was submitted on 12-16 at 08:32 from the first run's clone: the same code, config, seed and
-  data order.
+  was submitted on 12-16 at 08:41 from a fresh clone of the first run's cemetery branch: the
+  same code, config, seed and data order. A try from the old clone (job 6617877) had trained
+  nothing ([why](../concepts/comparing-runs.md#rerunning-or-resuming-an-older-run)).
 
 #### Result: the bank size moves the loss little (2026-12-16)
 
