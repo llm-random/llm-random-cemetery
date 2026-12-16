@@ -12,7 +12,8 @@ winner, `Aelem_sig`, joined the standard AME model (Maciej, 2026-12-01): recipe 
 0.02 in loss ([below](#result-half-the-cache-costs-about-002-2026-12-16)). What the size of the
 memory banks is worth was measured with `bank_dhead` on branch `ame_bank_width`: little, and
 one of the four runs is being repeated
-([below](#result-the-bank-size-moves-the-loss-little-2026-12-16)).
+([below](#result-the-bank-size-moves-the-loss-little-2026-12-16)). Two runs with banks four
+times as wide are queued since 2026-12-16.
 Only the synthetic Stage 0 test of the mechanism has never run
 ([open item 1](#open-items-in-the-order-they-matter)).
 The throughput record is [ame_optimization_report.md](ame_optimization_report.md).
@@ -464,21 +465,22 @@ model is worse, and within ±0.022 is a tie. One seed per run.
 **An option on branch `ame_bank_width` (cut from `ame_kv`), asked for by Maciej on 2026-12-15,
 not merged. In its [first runs](#result-the-bank-size-moves-the-loss-little-2026-12-16) the
 size of the banks moves the loss little: at h16 four times the bank parameters are worth 0.019.
-The h12 run at width 128 was spoiled by a loss spike and is being repeated.**
+The h12 run at width 128 was spoiled by a loss spike and is being repeated. Two runs at width
+256 are queued since 2026-12-16.**
 `attention.ame.bank_dhead` is the length of a query and a key vector; unset, it is `dhead`, 64.
 The values keep their 64 channels. The question: how much does the size of the memory banks
 move the loss, when a decoder that reads precomputed score tables pays nothing for it? It is
 open question 9 in `research/ame/ame.md` §8, unmeasured until now.
 
-| h12 / h16 | width 32 | 64, AME v5 | 128 |
-|---|---|---|---|
-| bank parameters | 0.46 / 0.82B | 0.93 / 1.65B | 1.85 / 3.30B |
-| highest rank of a head's score table | 32 | 64 | 128 |
-| score tables, value cache, decode from the tables | same | | same |
-| active parameters vs v5 | −0.008 / −0.007% | | +0.015 / +0.014% |
-| training FLOPs per token vs v5 | −5.2 / −4.5% | | +10.3 / +9.1% |
-| banks with gradient and optimizer state | 7.8 / 13.8 GiB | 15.5 / 27.6 GiB | 31.1 / 55.3 GiB |
-| `tau` starts at | 5.66 | 8 | 11.31 |
+| h12 / h16 | width 32 | 64, AME v5 | 128 | 256 |
+|---|---|---|---|---|
+| bank parameters | 0.46 / 0.82B | 0.93 / 1.65B | 1.85 / 3.30B | 3.71 / 6.59B |
+| highest rank of a head's score table | 32 | 64 | 128 | 256 |
+| score tables, value cache, decode from the tables | same | | same | same |
+| active parameters vs v5 | −0.008 / −0.007% | | +0.015 / +0.014% | +0.045 / +0.042% |
+| training FLOPs per token vs v5 | −5.2 / −4.5% | | +10.3 / +9.1% | +31.0 / +27.2% |
+| banks with gradient and optimizer state | 7.8 / 13.8 GiB | 15.5 / 27.6 GiB | 31.1 / 55.3 GiB | 62.2 / 110.5 GiB |
+| `tau` starts at | 5.66 | 8 | 11.31 | 16 |
 
 - **What is free.** A score table holds one number per pair of token ids, however long the two
   vectors behind it are. Where scores are computed instead, the width is paid for in
@@ -490,9 +492,9 @@ open question 9 in `research/ame/ame.md` §8, unmeasured until now.
   start matters.
 - **The ALiBi slopes are the standard model's at every width.** A wider model then contains the
   narrower one exactly: zeros in the added channels, the same `tau`, the same scores. The
-  horizons `tau/m` start 1.41× longer at 128 and 1.41× shorter at 32.
+  horizons `tau/m` start 1.41× longer at 128, 2× longer at 256 and 1.41× shorter at 32.
 - **`dff` does not change.** A token reads one row of each bank, so the active parameters move
-  by 0.015% at most.
+  by 0.045% at most.
 - **It combines** with `gqa`, `gqka`, the sink, the gates and the sharded banks. The sink's key
   has the banks' width. A checkpoint of one width does not load into another.
 - **Unset is the standard model** bit for bit: weights, output, gradients and readouts are the
@@ -508,12 +510,15 @@ open question 9 in `research/ame/ame.md` §8, unmeasured until now.
 - **On an A100** (entropy job 53898): the 48 GPU tests of the AME and QK-norm files pass. The
   full-size h12 model at width 128 trains on one GPU at micro-batch 16, peaks at 63.9 GiB, and
   writes its checkpoint (24.5 GB) and its export (8.2 GB).
+- **On an H100** (entropy job 53991): the compiled kernel, which picks its tiles by the width,
+  agrees with the reference path at widths 32, 128 and 256 in all three head layouts.
 
-### First runs: half and twice the width
+### The runs: half, twice and four times the width
 
-Asked by Maciej on 2026-12-15, with the standard head layout. The runs at width 64 exist:
-`f61hxi18` at h12 (`final_ce` 3.1211) and `apwaw6a9` at h16 (2.8516), both on entropy. The LR
-is the standard model's, 2⁻⁸ with the banks at 2⁻⁶, not re-tuned for the width.
+Asked by Maciej on 2026-12-15, and width 256 on 12-16 after the first results. The head layout
+is the standard one. The runs at width 64 exist: `f61hxi18` at h12 (`final_ce` 3.1211) and
+`apwaw6a9` at h16 (2.8516), both on entropy. The LR is the standard model's, 2⁻⁸ with the banks
+at 2⁻⁶, not re-tuned for the width.
 
 | Config, `configs/ame_bank_width/` | Width | GPUs | Steps (tokens) | Micro-batch per GPU | Limit | Job | W&B | State | `final_ce` |
 |---|---:|---|---|---:|---|---|---|---|---:|
@@ -522,16 +527,25 @@ is the standard model's, 2⁻⁸ with the banks at 2⁻⁶, not re-tuned for the
 | `ame_qk32_h12` | 32 | 1 | 3815 (4B) | 32 | 7 h | 6610857 | `ap0107hf` | finished | 3.1348 |
 | `ame_qk128_h16_4gpu` | 128 | 4 | 7630 (8B) | 16 | 8 h | 6610858 | `8w7uda6m` | finished | 2.8486 |
 | `ame_qk32_h16_4gpu` | 32 | 4 | 7630 (8B) | 16 | 8 h | 6610859 | `y99416re` | finished | 2.8652 |
+| `ame_qk256_h12` | 256 | 1 | 3815 (4B) | 8 | 12 h | 6619497 | | queued 12-16 11:40 | |
+| `ame_qk256_h16_4gpu` | 256 | 4 | 7630 (8B) | 8 | 12 h | 6619498 | | queued 12-16 11:40 | |
 
 - **Judged** as the [runs above](#first-runs-h12-and-h16-on-lem): by `final_ce` and by the train
   loss paired over the last 500 steps; within ±0.022 is a tie.
 - **What differs from the runs at width 64,** config against logged config: `bank_dhead`, the
-  checkpoint and continuation settings, the token-update counts and the data path. The wide h12
-  run also splits its 512 sequences into micro-batches of 16 in place of 32, for memory.
-- **Code:** `6295f17a`. The cemetery branches are that commit plus the generated files:
+  checkpoint and continuation settings, the token-update counts and the data path. Where wider
+  banks need the memory, the 512 sequences of a step are split into smaller micro-batches than
+  v5's 32 (h12) and 16 (h16): 16 at h12 with width 128, and 8 in both runs at 256.
+- **Memory at width 256, estimated** from the runs at 32, 64 and 128: at micro-batch 8 a peak of
+  83 GiB at h12 and 57 GiB at h16, on GPUs of 94. At 16 it would be 101 and 83, and the h16 run
+  at width 128 held 75 GiB of its GPU at a peak of 59.
+- **Code:** `6295f17a`, and `44e59b31` for width 256, which adds only its configs and tests. The
+  cemetery branches are those commits plus the generated files:
   `bw_ame_qk128_h12_lr8_v5_2026-12-15_22-42-33`, `bw_ame_qk32_h12_lr8_v5_2026-12-15_22-43-28`,
-  `bw_ame_qk128_h16_lr8_v5_4gpu_2026-12-15_22-44-08` and
-  `bw_ame_qk32_h16_lr8_v5_4gpu_2026-12-15_22-44-39`.
+  `bw_ame_qk128_h16_lr8_v5_4gpu_2026-12-15_22-44-08`,
+  `bw_ame_qk32_h16_lr8_v5_4gpu_2026-12-15_22-44-39`,
+  `bw_ame_qk256_h12_lr8_v5_2026-12-16_11-39-45` and
+  `bw_ame_qk256_h16_lr8_v5_4gpu_2026-12-16_11-39-57`.
 - **Submitted 2026-12-15 22:47** to LEM, in the way of the four runs above. They started at
   03:07–03:10 and finished in 3.9–5.4 h; checkpoints and exports lie as theirs do. The repeat
   was submitted on 12-16 at 08:41 from a fresh clone of the first run's cemetery branch: the
@@ -1333,7 +1347,8 @@ likely way to waste a month, and nothing in Stages 0–1 needs it. Also absent: 
 4. **Bank-size levers**, before any run above H4 (see the table above).
 5. **`d_bank ≠ d_head`** is an option since 2026-12-15, `bank_dhead`
    ([above](#bank-width-query-and-key-vectors-of-another-length)). From half to twice the width
-   the loss moves by 0.019 at h16; the h12 run at twice the width is being repeated.
+   the loss moves by 0.019 at h16; the h12 run at twice the width is being repeated, and both
+   sizes are queued at four times the width.
 
 ## The h20 dense baseline next to AME: architecture and active parameters
 
