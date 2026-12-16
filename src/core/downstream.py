@@ -197,6 +197,40 @@ def _tf32_products():
         matmul.allow_tf32 = before
 
 
+@contextlib.contextmanager
+def _data_from_disk_first():
+    """lm-eval's data, read from disk where it is there already.
+
+    `datasets` asks the hub about every dataset, also one it has on disk: 879 requests
+    for BLiMP's 67 parts, which take two minutes, and of a few jobs that score at once
+    the hub refuses some (429, 2026-12-16). Here only what is not on disk is asked for.
+    """
+    import datasets
+
+    load = datasets.load_dataset
+
+    def load_dataset(*args, **kwargs):
+        offline = datasets.config.HF_HUB_OFFLINE
+        verbosity = datasets.logging.get_verbosity()
+        datasets.config.HF_HUB_OFFLINE = True
+        # Reading from disk warns, each time, that the hub could not be reached.
+        datasets.logging.set_verbosity_error()
+        try:
+            return load(*args, **kwargs)
+        except Exception:  # noqa: BLE001 -- not on disk, or not whole
+            pass
+        finally:
+            datasets.config.HF_HUB_OFFLINE = offline
+            datasets.logging.set_verbosity(verbosity)
+        return load(*args, **kwargs)
+
+    datasets.load_dataset = load_dataset
+    try:
+        yield
+    finally:
+        datasets.load_dataset = load
+
+
 def score(lm, name, task_manager, limit=None):
     """(the logged number, lm-eval's results) of one `<task>/<n-shot>`."""
     import datasets
@@ -207,7 +241,7 @@ def score(lm, name, task_manager, limit=None):
         datasets.config.HF_DATASETS_TRUST_REMOTE_CODE = True
     # The bootstrap would fork a process per core out of this one, the GPU's.
     os.environ.setdefault("DISABLE_MULTIPROC", "1")
-    with _tf32_products():
+    with _tf32_products(), _data_from_disk_first():
         results = simple_evaluate(
             model=lm,
             tasks=[task],

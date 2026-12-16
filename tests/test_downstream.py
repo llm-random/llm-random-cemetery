@@ -413,6 +413,47 @@ def test_each_task_logs_its_own_metric(toy_tasks):
     assert torch.backends.cuda.matmul.allow_tf32 == before
 
 
+def test_data_on_disk_is_read_without_asking_the_hub(toy_tasks, monkeypatch):
+    """The hub refuses a cluster that asks too often, and BLiMP alone asks 879 times."""
+    import datasets
+    import lm_eval.tasks
+    from lm_eval.api.model import LM
+
+    class AnyLM(LM):
+        loglikelihood_rolling = generate_until = None
+
+        def loglikelihood(self, requests):
+            return [(-1.0, False) for _ in requests]
+
+    load, asked, on_disk = datasets.load_dataset, [], True
+
+    def load_dataset(*args, **kwargs):
+        offline = datasets.config.HF_HUB_OFFLINE
+        asked.append("disk" if offline else "hub")
+        if offline and not on_disk:
+            raise ConnectionError("offline mode is enabled")
+        return load(*args, **kwargs)
+
+    monkeypatch.setattr(datasets, "load_dataset", load_dataset)
+    monkeypatch.setattr(datasets.config, "HF_HUB_OFFLINE", False)
+    verbosity = datasets.logging.get_verbosity()
+    manager = lm_eval.tasks.TaskManager()
+
+    downstream.score(AnyLM(), "toy/0", manager)
+    assert asked == ["disk"]
+    on_disk = False
+    downstream.score(AnyLM(), "toy/0", manager)
+    assert asked == ["disk", "disk", "hub"]
+
+    # What the hub itself answers is not hidden, and nothing stays switched.
+    load = None
+    with pytest.raises(TypeError):
+        downstream.score(AnyLM(), "toy/0", manager)
+    assert datasets.load_dataset is load_dataset
+    assert datasets.config.HF_HUB_OFFLINE is False
+    assert datasets.logging.get_verbosity() == verbosity
+
+
 def test_a_scored_task_is_not_scored_again(export, toy_tasks, monkeypatch):
     values, _ = downstream.evaluate_export(export, toy_tasks, "cpu", log=False)
     scored = []
