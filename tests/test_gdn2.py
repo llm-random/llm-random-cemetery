@@ -893,3 +893,109 @@ def test_on_cuda_two_runs_from_one_seed_agree():
     difference = max(abs(a - b) for a, b in zip(first, second))
     print(f"largest loss difference over 5 steps: {difference:.2e}")
     assert difference < 1e-3, (first, second)
+
+
+# The 4-GPU configs, and the 1-GPU recipe each is the twin of.
+TWINS = {"gdn2_h16_4gpu": "gdn2_h16", "gdn2_ame31_h16_4gpu": "gdn2_ame31_h16"}
+
+
+def _config_steps(name, ids, ranks, steps=4, lr=1e-3):
+    """The losses of a few steps of a config of configs/gdn2, shrunk to h4 and set up by
+    main.py's own code: the banks' controller, compiled blocks, FSDP2, the optimizer."""
+    import main
+    from src.core.memory_parallel import get_controller
+
+    with initialize_config_dir(
+        version_base=None, config_dir=os.path.join(REPO_ROOT, "configs", "gdn2")
+    ):
+        cfg = compose(
+            config_name=name,
+            overrides=[
+                "common.h=4",
+                "common.dff=1024",
+                f"common.vocab_size={VOCAB}",
+                f"common.sequence_length={H4_LONG + 1}",
+                f"trainer.mem_parallel_size={ranks if 'ame' in name else 'null'}",
+            ],
+        )
+    torch._dynamo.reset()
+    torch.manual_seed(0)
+    model = instantiate(cfg.model, _convert_="all").cuda()
+    model, optimizer, _ = main.get_model_optimizer_scheduler(cfg, model, lr)
+    for group in optimizer.param_groups:
+        group["lr"] = lr  # the config's schedule starts its warmup near 0
+    sharded = hasattr(_attention_layers(model)[0].A_log, "full_tensor")
+    assert sharded == (cfg.trainer.distributed is not None)
+    banks, losses = get_controller(model), []
+    for step in range(steps):
+        torch._dynamo.config.error_on_recompile = step > 0
+        if banks is not None:
+            banks.materialize()
+        loss = _loss(model, ids, autocast=cfg.trainer.autocast_bf16)
+        loss.backward()
+        if banks is not None:
+            banks.reduce()
+        optimizer.step()
+        optimizer.zero_grad()
+        if banks is not None:
+            banks.step(lr=lr * cfg.trainer.bank_lr_ratio)
+            banks.zero_grad()
+        losses.append(loss.detach())
+    torch._dynamo.config.error_on_recompile = False
+    return torch.stack(losses)
+
+
+def _two_gpu_worker(rank, port, out_path):
+    """One of two ranks: the 1-GPU recipes on the whole batch, then their 4-GPU twins on
+    this rank's half of it."""
+    import json
+
+    import torch.distributed as dist
+
+    from src.core.utils import isolate_triton_cache
+
+    os.environ.update(
+        MASTER_ADDR="127.0.0.1",
+        MASTER_PORT=str(port),
+        RANK=str(rank),
+        WORLD_SIZE="2",
+        LOCAL_RANK=str(rank),
+    )
+    isolate_triton_cache()
+    torch.cuda.set_device(rank)
+    ids = _cuda_ids(batch=8)
+    alone = {name: _config_steps(twin, ids, ranks=1) for name, twin in TWINS.items()}
+    dist.init_process_group("nccl", rank=rank, world_size=2)
+    try:
+        found = {}
+        for name in TWINS:
+            losses = _config_steps(name, ids.chunk(2)[rank], ranks=2)
+            dist.all_reduce(losses, op=dist.ReduceOp.AVG)
+            found[name] = alone[name].tolist(), losses.tolist()
+        if rank == 0:
+            with open(out_path, "w") as f:
+                json.dump(found, f)
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.gpu
+def test_on_two_gpus_the_4gpu_configs_train_as_their_1gpu_recipes(tmp_path):
+    """FSDP2 with bf16 parameters and, in the AME hybrid, sliced banks: the same losses,
+    step for step, as one GPU under autocast gets from the same batch."""
+    import json
+
+    import torch.multiprocessing as mp
+
+    from conftest import free_port
+
+    if torch.cuda.device_count() < 2:
+        pytest.skip("needs two GPUs; the whole GPU suite is submitted with two")
+    out = tmp_path / "losses.json"
+    mp.spawn(_two_gpu_worker, args=(free_port(), str(out)), nprocs=2, join=True)
+    found = json.loads(out.read_text())
+    assert set(found) == set(TWINS)
+    for name, (one, two) in found.items():
+        print(name, "one GPU", one, "two GPUs", two)
+        assert all(map(math.isfinite, one + two)) and two[-1] < two[0] - 0.1
+        assert max(abs(a - b) for a, b in zip(one, two)) < 0.05
