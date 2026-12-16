@@ -51,7 +51,7 @@ HEADLINE = {
 }
 # `<task>/<n-shot>`: also the W&B column. FAST is what a training is scored on when it
 # ends; its 5-shot tasks are the two where examples in the context moved AME and dense
-# apart (notes, "The suites").
+# apart the most (notes, "The suites").
 FAST = (
     "hellaswag/0",
     "arc_easy/0",

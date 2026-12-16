@@ -80,8 +80,9 @@ likely. Nothing is generated.
   tell models of our size apart best; BLiMP, the only one about grammar; and ARC-easy and SciQ again at
   5-shot, where the model also has to use the examples in its context.
 - **Why only two at 5-shot:** on ARC-easy and SciQ five examples moved AME and dense apart by 3 to 3.5
-  points. HellaSwag and PIQA score nearly the same with and without examples. The two were picked after
-  seeing AME's scores, so another method could show its gap on a task that only `full` has at 5-shot.
+  points. On the other six it was 1.7 at the most (WinoGrande, which stays near chance), and HellaSwag
+  and PIQA score nearly the same with and without examples. The two were picked after seeing AME's
+  scores, so another method could show its gap on a task that only `full` has at 5-shot.
 - `full` adds the other 5-shot versions and the rest of the usual set for small models, where ours score
   at most 8 points above chance.
 - `lambada_openai` has no 5-shot version in common use, and BLiMP has no examples to show.
