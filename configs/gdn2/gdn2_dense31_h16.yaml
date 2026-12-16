@@ -1,0 +1,95 @@
+# GDN-2 + dense 3:1 at h16: Gated DeltaNet-2, with the standard dense attention in every
+# 4th layer (documents/notes/gdn2_baseline_plan.md). One submit = 1 run.
+#
+# A copy of configs/standard/dense_h16.yaml. Only these differ:
+#   - common.attention: type gdn2, and the twin's attention (GQA with RoPE, QK-norm and
+#     the KV shift) in layers 3, 7, 11 and 15. The two switches sit in the gqa block,
+#     because a gdn2 layer has neither;
+#   - common.dff: 3200, the multiple of 32 that brings the model closest to dense h16's
+#     parameters: 354,888,480 against 354,715,392, +0.05%;
+#   - trainer.learning_rate: 8 (2^-8) where the twin has 9. A starting point, not tuned;
+#   - the run name, job name and tags.
+# Same seed, data order, steps and schedule as the standard runs, so it pairs with them.
+#
+# It needs fla-core on the job's PYTHONPATH, and LEM does not have it yet: see "After this
+# plan" in the document. _smoke_entropy.yaml shows how the smokes get it on entropy.
+defaults:
+  - /base_schema
+  - ../_misc@_here_: default
+  - ../_cluster@_here_: lem
+  - ../_model/h_balanced@_here_: h16
+  - ../_trainer@_here_: llama
+  - ../_dataset@_here_: fineweb
+  - ../_checkpoints@_here_: none # save.path below switches on the final checkpoint
+  - _self_
+
+common:
+  sequence_length: 2049 # the model sees 2048 = 32 of the kernel's 64-token chunks = 16 x 128
+  batch_size: 512 # sequences per optimizer step = 1,048,576 tokens
+  dff: 3200 # matched to dense h16's parameters (the header)
+  attention:
+    type: gdn2
+    mix: {type: gqa, layers: every_4th} # layers 3, 7, 11 and 15
+    gqa: # dense v3: RoPE (base 10000) and these two
+      qk_norm: true # l2 per head, learned tau (no weight decay)
+      shift: true # KV shift, after QK-norm and before RoPE
+
+compile_blocks_full: true
+
+trainer:
+  # Micro-batch 16 and no FSDP2, as in the standard h16 runs, so that every h16 run
+  # shares one setting and one precision path (autocast bf16).
+  gradient_accumulation_steps: 32 # micro-batch 16
+  mem_parallel_size: null # no banks
+  distributed: null
+  autocast_bf16: true # bf16 comes from autocast instead of FSDP2
+
+  # The recipe. Everything not set here is a llama-trainer default:
+  #   - AdamW, weight decay 0.1;
+  #   - cosine schedule, warmup 1% = 76 steps, final LR 10% of peak;
+  #   - eval every 100 steps on 10 batches;
+  #   - final_ce on the fixed held-out set: 8192 samples x 2048 tokens.
+  n_steps: 7630 # D = 8B tokens / 1,048,576 tokens per step, rounded up
+  learning_rate: 8 # LR = 2^-8, a starting value: not tuned for GDN-2
+  count_token_updates: true # how often each token id was trained on; kept beside the checkpoint and the export
+  checkpoint:
+    # Continuing after a failure (documents/notes/ame_inference_plan.md): a job
+    # started on this run again -- scripts/resume_run.py, or a requeue --
+    # continues from its newest complete checkpoint.
+    resume: auto
+    # 10 min before the time limit (or on USR1) the run saves and requeues its
+    # own job, which continues it. Shown to work on LEM and entropy (P0 step 17).
+    requeue: true
+    save:
+      # In the job's cemetery clone, under checkpoint/<job id>/<task id>/:
+      # about 4 GB each, optimizer state included. The periodic ones are
+      # removed once the final checkpoint and the export exist.
+      path: checkpoint
+      interval: 550 # the twin's; GDN-2's speed on LEM is not measured
+      keep_last: 2
+      # The analysis export, the fp32 plain model, at export/<job id>/<task id>/.
+      export_path: export
+
+# The trained model's scores on downstream tasks, the job's last step
+# (documents/notes/downstream_tasks.md).
+downstream:
+  tasks: fast
+
+infrastructure:
+  slurm:
+    gres: gpu:hopper:1 # LEM's gres syntax
+    job-name: gdn2_dense31_h16
+    time: "1-00:00:00" # the twin's; GDN-2's speed on LEM is not measured
+    exclude: r16-11 # bad GPU (2026-11-06)
+  metric_logger:
+    project_name: nano-ame
+    name: gdn2_dense31_h16_lr8
+    tags:
+      - gdn2
+      - h16
+      - gdn2_baseline
+      - hybrid
+      - mix_dense31
+      - qk_norm
+      - kv_shift
+      - dff_matched

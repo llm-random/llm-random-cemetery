@@ -1,0 +1,83 @@
+# Pure GDN-2 at h12: Gated DeltaNet-2 in every layer, the sub-quadratic baseline for
+# AME (documents/notes/gdn2_baseline_plan.md). One submit = 1 run.
+#
+# A copy of configs/standard/dense_h12.yaml. Only these differ:
+#   - common.attention: type gdn2, without RoPE and without the qk_norm and shift
+#     switches: the layer normalizes q and k itself, and its convolutions and its
+#     recurrence carry the order;
+#   - common.dff: 2144, the multiple of 32 that brings the model closest to dense h12's
+#     parameters: 183,880,008 against 183,454,896, +0.23%;
+#   - the run name, job name and tags.
+# learning_rate: 8 (2^-8) is the twin's, kept as a starting point: not tuned for GDN-2.
+# Same seed, data order, steps and schedule as the standard runs, so it pairs with them.
+#
+# It needs fla-core on the job's PYTHONPATH, and LEM does not have it yet: see "After this
+# plan" in the document. _smoke_entropy.yaml shows how the smokes get it on entropy.
+defaults:
+  - /base_schema
+  - ../_misc@_here_: default
+  - ../_cluster@_here_: lem
+  - ../_model/h_balanced@_here_: h12
+  - ../_trainer@_here_: llama
+  - ../_dataset@_here_: fineweb
+  - ../_checkpoints@_here_: none # save.path below switches on the final checkpoint
+  - _self_
+
+common:
+  sequence_length: 2049 # the model sees 2048 = 32 of the kernel's 64-token chunks
+  batch_size: 512 # sequences per optimizer step = 1,048,576 tokens
+  dff: 2144 # matched to dense h12's parameters (the header)
+  attention:
+    type: gdn2
+
+compile_blocks_full: true
+
+trainer:
+  gradient_accumulation_steps: 16 # micro-batch 32
+  mem_parallel_size: null # no banks
+  distributed: null # no FSDP2, as in the standard 1-GPU runs: one precision path
+  autocast_bf16: true # bf16 comes from autocast instead of FSDP2
+
+  # Everything not set here is a llama-trainer default: AdamW, weight decay
+  # 0.1, cosine schedule with 1% warmup (38 steps) to 10% of peak, eval every
+  # 100 steps on 10 batches, final_ce on the fixed 8192 x 2048 held-out set.
+  n_steps: 3815 # D = 4B tokens / 1,048,576 tokens per step
+  learning_rate: 8 # LR = 2^-8, a starting value: not tuned for GDN-2
+  count_token_updates: true # how often each token id was trained on; kept beside the checkpoint and the export
+  checkpoint:
+    # Continuing after a failure (documents/notes/ame_inference_plan.md): a job
+    # started on this run again -- scripts/resume_run.py, or a requeue --
+    # continues from its newest complete checkpoint.
+    resume: auto
+    # 10 min before the time limit (or on USR1) the run saves and requeues its
+    # own job, which continues it. Shown to work on LEM and entropy (P0 step 17).
+    requeue: true
+    save:
+      # In the job's cemetery clone, under checkpoint/<job id>/<task id>/:
+      # about 2 GB each, optimizer state included. The periodic ones are
+      # removed once the final checkpoint and the export exist.
+      path: checkpoint
+      interval: 1000 # the twin's; GDN-2's speed on LEM is not measured
+      keep_last: 2
+      # The analysis export, the fp32 plain model, at export/<job id>/<task id>/.
+      export_path: export
+
+# The trained model's scores on downstream tasks, the job's last step
+# (documents/notes/downstream_tasks.md).
+downstream:
+  tasks: fast
+
+infrastructure:
+  slurm:
+    gres: gpu:hopper:1 # LEM's gres syntax
+    job-name: gdn2_h12
+    time: "0-07:00:00" # the twin's; GDN-2's speed on LEM is not measured
+    exclude: r16-11 # bad GPU (2026-11-06)
+  metric_logger:
+    project_name: nano-ame
+    name: gdn2_h12_lr8
+    tags:
+      - gdn2
+      - h12
+      - gdn2_baseline
+      - dff_matched

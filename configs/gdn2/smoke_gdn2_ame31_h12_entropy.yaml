@@ -1,0 +1,65 @@
+# A smoke of gdn2_ame31_h12.yaml on entropy: does it train, and how fast
+# (documents/notes/gdn2_baseline_plan.md, step 9). 150 steps on one H100.
+#
+# A copy of gdn2_ame31_h12.yaml. Only these differ:
+#   - the cluster: entropy, and _smoke_entropy.yaml after it: the kernel on PYTHONPATH,
+#     half the CPUs and memory, the metrics in the job's log instead of W&B;
+#   - trainer.n_steps: 150, and trainer.scheduler.warmup_steps: 38, the recipe's own
+#     warmup (1% of 3815), where the default would be 1% of 150;
+#   - trainer.checkpoint and downstream.tasks: no checkpoint and no export, so no
+#     continuation and no downstream tasks;
+#   - the time limit, the run name, job name and tags.
+defaults:
+  - /base_schema
+  - ../_misc@_here_: default
+  - ../_cluster@_here_: entropy
+  - _smoke_entropy
+  - ../_model/h_balanced@_here_: h12
+  - ../_trainer@_here_: llama
+  - ../_dataset@_here_: fineweb
+  - ../_checkpoints@_here_: none
+  - _self_
+
+common:
+  sequence_length: 2049 # the model sees 2048 = 32 of the kernel's 64-token chunks = 16 x 128
+  batch_size: 512 # sequences per optimizer step = 1,048,576 tokens
+  dff: 2368 # matched to dense h12's parameters (the recipe's header)
+  attention:
+    type: gdn2
+    mix: {type: ame, layers: every_4th} # layers 3, 7 and 11
+    ame: # recipe v5, as the twin
+      shift: true
+      bank_init_std: 1.0e-4
+      read_gate: elementwise
+      gate_activation: sigmoid
+
+compile_blocks_full: true
+
+trainer:
+  gradient_accumulation_steps: 16 # micro-batch 32
+  mem_parallel_size: 1 # hand-managed bank path (Tier 2), banks unsharded
+  distributed: null
+  autocast_bf16: true
+  n_steps: 150 # the recipe has 3815
+  scheduler:
+    warmup_steps: 38
+  learning_rate: 8 # LR = 2^-8
+  bank_lr_ratio: 4.0
+  count_token_updates: true
+  checkpoint:
+    requeue: false
+
+infrastructure:
+  slurm:
+    gres: gpu:h100:1 # entropy's gres syntax
+    job-name: smoke_gdn2_ame31_h12
+    time: "0-00:40:00"
+  metric_logger:
+    project_name: nano-ame
+    name: smoke_gdn2_ame31_h12
+    tags:
+      - gdn2
+      - h12
+      - gdn2_baseline
+      - smoke
+      - entropy

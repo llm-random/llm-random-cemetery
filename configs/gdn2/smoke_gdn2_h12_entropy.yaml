@@ -1,0 +1,66 @@
+# A smoke of gdn2_h12.yaml on entropy: does it train, and how fast
+# (documents/notes/gdn2_baseline_plan.md, step 9). 150 steps on one H100.
+#
+# A copy of gdn2_h12.yaml. Only these differ:
+#   - the cluster: entropy, and _smoke_entropy.yaml after it: the kernel on PYTHONPATH,
+#     half the CPUs and memory, the metrics in the job's log instead of W&B;
+#   - trainer.n_steps: 150, and trainer.scheduler.warmup_steps: 38, the recipe's own
+#     warmup (1% of 3815), where the default would be 1% of 150;
+#   - trainer.checkpoint: the final checkpoint and the export only, on /storage_nvme_3,
+#     and no continuation;
+#   - the time limit, the run name, job name and tags.
+# The only smoke that saves anything. It then scores its export on the downstream tasks,
+# as every real run does at its end.
+defaults:
+  - /base_schema
+  - ../_misc@_here_: default
+  - ../_cluster@_here_: entropy
+  - _smoke_entropy
+  - ../_model/h_balanced@_here_: h12
+  - ../_trainer@_here_: llama
+  - ../_dataset@_here_: fineweb
+  - ../_checkpoints@_here_: none # save.path below switches on the final checkpoint
+  - _self_
+
+common:
+  sequence_length: 2049 # the model sees 2048 = 32 of the kernel's 64-token chunks
+  batch_size: 512 # sequences per optimizer step = 1,048,576 tokens
+  dff: 2144 # matched to dense h12's parameters (the recipe's header)
+  attention:
+    type: gdn2
+
+compile_blocks_full: true
+
+trainer:
+  gradient_accumulation_steps: 16 # micro-batch 32
+  mem_parallel_size: null # no banks
+  distributed: null
+  autocast_bf16: true
+  n_steps: 150 # the recipe has 3815
+  scheduler:
+    warmup_steps: 38
+  learning_rate: 8 # LR = 2^-8
+  count_token_updates: true
+  checkpoint:
+    requeue: false
+    save:
+      path: /storage_nvme_3/mstefaniak/gdn2_smoke/h12/checkpoint # the final one only
+      export_path: /storage_nvme_3/mstefaniak/gdn2_smoke/h12/export
+
+downstream:
+  tasks: fast
+
+infrastructure:
+  slurm:
+    gres: gpu:h100:1 # entropy's gres syntax
+    job-name: smoke_gdn2_h12
+    time: "0-00:50:00"
+  metric_logger:
+    project_name: nano-ame
+    name: smoke_gdn2_h12
+    tags:
+      - gdn2
+      - h12
+      - gdn2_baseline
+      - smoke
+      - entropy

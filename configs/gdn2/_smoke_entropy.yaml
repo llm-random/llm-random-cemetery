@@ -1,0 +1,31 @@
+# What the GDN-2 smokes share. A part, not a config to run: each smoke lists it after the
+# cluster (documents/notes/gdn2_baseline_plan.md, step 9).
+#
+# infrastructure.script is configs/_cluster/entropy.yaml's list with two lines added at
+# its end. Hydra replaces a list as a whole, so the cluster's lines are restated here;
+# tests/test_gdn2_configs.py checks that they are still the cluster's.
+infrastructure:
+  slurm:
+    # Half of the cluster file's share per GPU: a smoke needs no more, and fits beside
+    # other jobs on h100a's one node.
+    cpus_per_gpu: 16
+    mem_per_gpu: 60G
+  script:
+    - '${export_env_variables_placeholders:}'
+    - 'export PROJECT_HOME_PATH=/storage_nvme_4/nano'
+    - 'export HF_HOME=$PROJECT_HOME_PATH/hf_cache'
+    - 'export HYDRA_FULL_ERROR=1'
+    - 'export PIXI_HOME=$PROJECT_HOME_PATH/$USER/pixi'
+    - 'export PATH="$HOME/.pixi/bin:$PATH"'
+    - 'export XDG_DATA_HOME="$PIXI_HOME/data"'
+    - 'export XDG_CACHE_HOME="$PIXI_HOME/cache"'
+    - 'export XDG_STATE_HOME="$PIXI_HOME/state"'
+    - 'cd "$PIXI_HOME"'
+    - 'eval "$(pixi shell-hook)"'
+    - 'cd -'
+    # Added: fla-core, whose kernel runs the GDN-2 recurrence (scripts/gdn2_pylib.sh).
+    - 'export PYTHONPATH="$HOME/gdn2_tools/pylib"'
+    # Added: dynamo logs every recompile, and why.
+    - 'export TORCH_LOGS=recompiles'
+  metric_logger:
+    type: stdout # every metric goes to the job's log, nothing to W&B

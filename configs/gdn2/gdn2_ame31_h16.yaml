@@ -1,0 +1,98 @@
+# GDN-2 + AME 3:1 at h16: Gated DeltaNet-2, with the standard AME attention (recipe v5) in
+# every 4th layer (documents/notes/gdn2_baseline_plan.md). One submit = 1 run.
+#
+# A copy of configs/standard/ame_h16.yaml. Only these differ:
+#   - common.attention: type gdn2, and the twin's attention in layers 3, 7, 11 and 15;
+#   - common.dff: 3200, the multiple of 32 that brings the model closest to dense h16's
+#     active parameters: 354,904,992, counting the one row per bank that a token reads,
+#     against 354,715,392, +0.05%;
+#   - the run name, job name and tags.
+# learning_rate: 8 (2^-8) is the twin's, kept as a starting point: not tuned for GDN-2.
+# Same seed, data order, steps and schedule as the standard runs, so it pairs with them.
+#
+# It needs fla-core on the job's PYTHONPATH, and LEM does not have it yet: see "After this
+# plan" in the document. _smoke_entropy.yaml shows how the smokes get it on entropy.
+defaults:
+  - /base_schema
+  - ../_misc@_here_: default
+  - ../_cluster@_here_: lem
+  - ../_model/h_balanced@_here_: h16
+  - ../_trainer@_here_: llama
+  - ../_dataset@_here_: fineweb
+  - ../_checkpoints@_here_: none # save.path below switches on the final checkpoint
+  - _self_
+
+common:
+  sequence_length: 2049 # the model sees 2048 = 32 of the kernel's 64-token chunks = 16 x 128
+  batch_size: 512 # sequences per optimizer step = 1,048,576 tokens
+  dff: 3200 # matched to dense h16's parameters (the header)
+  attention:
+    type: gdn2
+    mix: {type: ame, layers: every_4th} # layers 3, 7, 11 and 15
+    ame: # recipe v5, as the twin
+      shift: true
+      bank_init_std: 1.0e-4
+      read_gate: elementwise
+      gate_activation: sigmoid
+
+compile_blocks_full: true
+
+trainer:
+  # Micro-batch 16 and no FSDP2, as in the standard h16 runs, so that every h16 run
+  # shares one setting and one precision path (autocast bf16).
+  gradient_accumulation_steps: 32 # micro-batch 16
+  mem_parallel_size: 1 # hand-managed bank path (Tier 2), banks unsharded
+  distributed: null
+  autocast_bf16: true # bf16 comes from autocast instead of FSDP2
+
+  # The recipe. Everything not set here is a llama-trainer default:
+  #   - AdamW, weight decay 0.1 (the AME banks are exempt);
+  #   - cosine schedule, warmup 1% = 76 steps, final LR 10% of peak;
+  #   - eval every 100 steps on 10 batches;
+  #   - final_ce on the fixed held-out set: 8192 samples x 2048 tokens.
+  n_steps: 7630 # D = 8B tokens / 1,048,576 tokens per step, rounded up
+  learning_rate: 8 # LR = 2^-8, a starting value: not tuned for GDN-2
+  bank_lr_ratio: 4.0 # banks at 4 x 2^-8 for the whole schedule (also the default)
+  count_token_updates: true # how often each token id was trained on; kept beside the checkpoint and the export
+  checkpoint:
+    # Continuing after a failure (documents/notes/ame_inference_plan.md): a job
+    # started on this run again -- scripts/resume_run.py, or a requeue --
+    # continues from its newest complete checkpoint.
+    resume: auto
+    # 10 min before the time limit (or on USR1) the run saves and requeues its
+    # own job, which continues it. Shown to work on LEM and entropy (P0 step 17).
+    requeue: true
+    save:
+      # In the job's cemetery clone, under checkpoint/<job id>/<task id>/:
+      # about 9 GB each, optimizer state included. The periodic ones are
+      # removed once the final checkpoint and the export exist.
+      path: checkpoint
+      interval: 500 # the twin's; GDN-2's speed on LEM is not measured
+      keep_last: 2
+      # The analysis export, the fp32 plain model, at export/<job id>/<task id>/.
+      export_path: export
+
+# The trained model's scores on downstream tasks, the job's last step
+# (documents/notes/downstream_tasks.md).
+downstream:
+  tasks: fast
+
+infrastructure:
+  slurm:
+    gres: gpu:hopper:1 # LEM's gres syntax
+    job-name: gdn2_ame31_h16
+    time: "1-00:00:00" # the twin's; GDN-2's speed on LEM is not measured
+    exclude: r16-11 # bad GPU (2026-11-06)
+  metric_logger:
+    project_name: nano-ame
+    name: gdn2_ame31_h16_lr8
+    tags:
+      - gdn2
+      - h16
+      - gdn2_baseline
+      - hybrid
+      - mix_ame31
+      - bank_lr4
+      - bank_std1e4
+      - gate_Aelem_sig
+      - dff_matched

@@ -1,0 +1,72 @@
+# A smoke of gdn2_ame31_h16_4gpu.yaml on entropy: does it train, and how fast
+# (documents/notes/gdn2_baseline_plan.md, step 9). 60 steps on four H100s.
+#
+# A copy, flattened, of gdn2_ame31_h16_4gpu.yaml. Only these differ:
+#   - the cluster: entropy, and _smoke_entropy.yaml after it: the kernel on PYTHONPATH,
+#     half the CPUs and memory, the metrics in the job's log instead of W&B;
+#   - trainer.n_steps: 60, and trainer.scheduler.warmup_steps: 20, a third of them, where
+#     the default would be 1%;
+#   - trainer.checkpoint and downstream.tasks: no checkpoint and no export, so no
+#     continuation and no downstream tasks;
+#   - the time limit, the run name, job name and tags.
+defaults:
+  - /base_schema
+  - ../_misc@_here_: default
+  - ../_cluster@_here_: entropy
+  - _smoke_entropy
+  - ../_model/h_balanced@_here_: h16
+  - ../_trainer@_here_: llama
+  - ../_dataset@_here_: fineweb
+  - ../_checkpoints@_here_: none
+  - _self_
+
+common:
+  sequence_length: 2049 # the model sees 2048 = 32 of the kernel's 64-token chunks = 16 x 128
+  batch_size: 512 # sequences per optimizer step = 1,048,576 tokens
+  dff: 3200 # matched to dense h16's parameters (the recipe's header)
+  attention:
+    type: gdn2
+    mix: {type: ame, layers: every_4th} # layers 3, 7, 11 and 15
+    ame: # recipe v5, as the twin
+      shift: true
+      bank_init_std: 1.0e-4
+      read_gate: elementwise
+      gate_activation: sigmoid
+
+compile_blocks_full: true
+
+trainer:
+  gradient_accumulation_steps: 8 # micro-batch 16 = 512 / (4 GPUs x 8)
+  mem_parallel_size: 4 # banks column-sharded over the 4 GPUs (Tier 3)
+  distributed:
+    fsdp2:
+      modules_to_shard: # _trainer/llama.yaml's list, as the recipe restates it
+        - ${model.embedding._target_}
+        - ${model.encoder.block_fn._target_}
+        - ${model.head._target_}
+      reshard_after_forward: false
+  autocast_bf16: false # bf16 comes from FSDP2's mixed precision
+  n_steps: 60 # the recipe has 7630
+  scheduler:
+    warmup_steps: 20
+  learning_rate: 8 # LR = 2^-8
+  bank_lr_ratio: 4.0
+  count_token_updates: true
+  checkpoint:
+    requeue: false
+
+infrastructure:
+  slurm:
+    gres: gpu:h100:4 # entropy's gres syntax
+    job-name: smoke_gdn2_ame31_h16_4gpu
+    time: "0-00:30:00"
+  metric_logger:
+    project_name: nano-ame
+    name: smoke_gdn2_ame31_h16_4gpu
+    tags:
+      - gdn2
+      - h16
+      - gdn2_baseline
+      - smoke
+      - entropy
+      - 4gpu
