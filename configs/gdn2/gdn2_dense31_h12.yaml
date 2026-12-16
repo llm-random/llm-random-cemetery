@@ -7,6 +7,7 @@
 #     because a gdn2 layer has neither;
 #   - common.dff: 2368, the multiple of 32 that brings the model closest to dense h12's
 #     parameters: 183,552,546 against 183,454,896, +0.05%;
+#   - the checkpoint interval and the time limit, because a step takes longer;
 #   - the run name, job name and tags.
 # learning_rate: 8 (2^-8) is the twin's, kept as a starting point: not tuned for GDN-2.
 # Same seed, data order, steps and schedule as the standard runs, so it pairs with them.
@@ -61,7 +62,7 @@ trainer:
       # about 2 GB each, optimizer state included. The periodic ones are
       # removed once the final checkpoint and the export exist.
       path: checkpoint
-      interval: 1000 # the twin's; GDN-2's speed on LEM is not measured
+      interval: 750 # about 1 h of training at 4.8 s/step, the speed of the smoke on entropy
       keep_last: 2
       # The analysis export, the fp32 plain model, at export/<job id>/<task id>/.
       export_path: export
@@ -75,7 +76,7 @@ infrastructure:
   slurm:
     gres: gpu:hopper:1 # LEM's gres syntax
     job-name: gdn2_dense31_h12
-    time: "0-07:00:00" # the twin's; GDN-2's speed on LEM is not measured
+    time: "0-10:00:00" # about 6 h per run at that speed, plus margin
     exclude: r16-11 # bad GPU (2026-11-06)
   metric_logger:
     project_name: nano-ame

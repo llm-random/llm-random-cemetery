@@ -6,6 +6,7 @@
 #   - common.dff: 3200, the multiple of 32 that brings the model closest to dense h16's
 #     active parameters: 354,904,992, counting the one row per bank that a token reads,
 #     against 354,715,392, +0.05%;
+#   - the checkpoint interval and the time limit, because a step takes longer;
 #   - the run name, job name and tags.
 # learning_rate: 8 (2^-8) is the twin's, kept as a starting point: not tuned for GDN-2.
 # Same seed, data order, steps and schedule as the standard runs, so it pairs with them.
@@ -67,7 +68,7 @@ trainer:
       # about 9 GB each, optimizer state included. The periodic ones are
       # removed once the final checkpoint and the export exist.
       path: checkpoint
-      interval: 500 # the twin's; GDN-2's speed on LEM is not measured
+      interval: 400 # about 1 h of training at ~10 s/step, an estimate from h12's speed
       keep_last: 2
       # The analysis export, the fp32 plain model, at export/<job id>/<task id>/.
       export_path: export
@@ -81,7 +82,7 @@ infrastructure:
   slurm:
     gres: gpu:hopper:1 # LEM's gres syntax
     job-name: gdn2_ame31_h16
-    time: "1-00:00:00" # the twin's; GDN-2's speed on LEM is not measured
+    time: "1-12:00:00" # about 21 h per run at that speed, plus margin
     exclude: r16-11 # bad GPU (2026-11-06)
   metric_logger:
     project_name: nano-ame

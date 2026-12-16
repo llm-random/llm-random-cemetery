@@ -23,13 +23,13 @@ trainer:
   autocast_bf16: false # bf16 comes from FSDP2's mixed precision
   checkpoint:
     save:
-      interval: 2300 # the twin's; GDN-2's speed on LEM is not measured
+      interval: 1400 # about 1 h of training at ~2.6 s/step, a quarter of the 1-GPU estimate
 
 infrastructure:
   slurm:
     gres: gpu:hopper:4 # one whole LEM node; LEM's gres syntax
     job-name: gdn2_h16_4g
-    time: "0-08:00:00" # the twin's; GDN-2's speed on LEM is not measured
+    time: "0-10:00:00" # about 6 h at that speed, plus margin
   metric_logger:
     name: gdn2_h16_lr8_4gpu
     tags:

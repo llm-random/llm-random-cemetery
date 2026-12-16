@@ -244,13 +244,15 @@ NAMES = {
     "infrastructure.metric_logger.name",
     "infrastructure.metric_logger.tags",
 }
+# An hour of training between checkpoints, and room for the whole run.
+SPEED = {"trainer.checkpoint.save.interval", "infrastructure.slurm.time"}
 
 
 @pytest.mark.parametrize("name", RECIPES)
 def test_a_recipe_is_its_standard_twin_but_for_its_header(name):
     layout, h, twin = RECIPES[name]
     a, b = _plain(_compose("gdn2", name)), _plain(_compose("standard", twin))
-    expected = NAMES | {"common.attention.type", "common.dff"}
+    expected = NAMES | SPEED | {"common.attention.type", "common.dff"}
     if layout != "pure":
         expected.add("common.attention.mix")
     if layout != "ame31":
@@ -275,15 +277,13 @@ def test_a_4gpu_twin_is_its_recipe_with_the_standard_parallel_settings(name):
         "trainer.gradient_accumulation_steps",
         "trainer.distributed",
         "trainer.autocast_bf16",
-        "trainer.checkpoint.save.interval",
         "infrastructure.slurm.gres",
-        "infrastructure.slurm.time",
     }
     if standard.startswith("ame"):
         parallel.add("trainer.mem_parallel_size")
-    assert _differences(a, b) == parallel | NAMES
+    assert _differences(a, b) == parallel | SPEED | NAMES
     c = _plain(_compose("standard", standard))
-    for path in parallel - {"trainer.checkpoint.save.interval"}:
+    for path in parallel:
         ours, theirs = a, c
         for key in path.split("."):
             ours, theirs = ours[key], theirs[key]
