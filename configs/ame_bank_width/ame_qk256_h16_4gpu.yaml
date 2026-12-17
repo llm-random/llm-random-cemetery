@@ -1,7 +1,9 @@
 # AME at h16 on one LEM node (4 H100) with query and key vectors four times as long:
 # ame_qk128_h16_4gpu.yaml with common.attention.ame.bank_dhead = 256, so both memory
 # banks have four times the standard model's parameters, 6.59B in place of 1.65B. Asked
-# by Maciej on 2026-12-16, after the runs at 32 and 128. One submit = 1 run.
+# by Maciej on 2026-12-16, after the runs at 32 and 128. One submit = 1 run. Run on
+# 2026-12-16 (LEM): W&B o67pssfu, final_ce 2.8340, 0.023 below the standard model
+# (paired train loss).
 #
 # tau starts at sqrt(256) = 16 and the slopes are the standard model's. QK^T
 # quadruples, +27.2% training FLOPs per token. dff stays 4096: 0.042% more active
