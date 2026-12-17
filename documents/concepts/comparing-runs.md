@@ -60,7 +60,7 @@ one name.
   ([standard_models_report.md](../notes/archive/standard_models_report.md); U6). An h12 run with
   query and key vectors of length 128 spiked as well (`ebn5vv6k`, steps 216–251, +0.057); its
   repeat, the same code, seed and data order, had no spike and tied
-  ([ame_implementation.md](../notes/ame_implementation.md#result-the-bank-size-moves-the-loss-little-2026-12-16)).
+  ([ame_implementation.md](../notes/ame_implementation.md#result-four-times-the-width-is-worth-about-002-2026-12-17)).
 
 ## Across clusters
 
