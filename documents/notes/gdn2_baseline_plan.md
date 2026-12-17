@@ -1,6 +1,6 @@
 # GDN-2 baseline for AME: plan
 
-**Status (2026-12-16): GDN-2 is built on branch `gdn2_baseline` (`0642aac2`), not merged and not pushed.** The layer, its options, the configs of three layouts and the tests are there ([records](#records)). It trains on one H100, alone and mixed with dense or AME layers, at about 1.4 to 1.6 times the time of a dense step ([table D](#validation)). Open in this plan: the two smokes on four H100s, which wait in entropy's queue (jobs 54061 and 54062). No learning rate is tuned and no full run has been made.
+**Status (2026-12-18): this plan is done. GDN-2 is built on branch `gdn2_baseline` (`0642aac2`), not merged and not pushed.** The layer, its options, the configs of three layouts and the tests are there ([records](#records)). All five smokes passed ([table D](#validation)): at h12 on one H100, alone and mixed with dense or AME layers, a step takes about 1.4 to 1.6 times as long as a dense step; at h16 on four H100s a whole run would take about 5.5 hours. No learning rate is tuned and no full run has been made; what comes next, each on Maciej's go, is in [after this plan](#after-this-plan).
 
 AME needs a baseline from the sub-quadratic family it competes with. This plan builds Gated DeltaNet-2 (GDN-2; Hatamizadeh, Choi, Kautz, arXiv 2605.22791) as an attention type of the H-balanced model, alone and mixed with dense or AME layers, and tests it on the CPU and on GPUs. The training runs and the comparison come after it ([after this plan](#after-this-plan)).
 
@@ -368,7 +368,7 @@ Ratios as in table A; the last two rows are the largest difference in loss. The 
 - **A GDN-2 layer takes three times as long as a dense one at 2048 tokens.** One h12 layer, forward and backward at the training shape `[32, 2048, 768]`, compiled, bf16: 19.5 ms, against 6.3 ms for dense v3's. fla's kernel alone takes 12.0 ms of it.
 - **Departure from the plan: the three convolutions are computed as sums of shifted products,** not by `nn.Conv1d`, with the same weights and the same result (to 0.0000002 in fp32). The GPU's depthwise convolution took 6.9 ms of the layer, the sums take 3.1 ms. The whole layer went from 22.6 to 19.5 ms (jobs 54029 and 54035).
 
-**Step 9, 2026-12-16: the training smokes on one H100 all passed** ([table D](#validation)). The two on four H100s are queued (jobs 54061 and 54062).
+**Step 9, 2026-12-16 and 12-17: all five training smokes passed** ([table D](#validation)). The three on one H100 ran on 12-16. The two on four H100s waited in entropy's queue and ran on 12-17 (jobs 54061 and 54062, 10 minutes each).
 
 - **The trained model cannot see the future, and the kernel computes what the loop computes.** Pure GDN-2 learned so much faster than dense that this was checked on the first smoke's export, on held-out rows (job 54059). With every token from some position on replaced, no earlier logit changed, bit for bit, at seven positions. With all 12 layers on the token loop instead of the kernel the loss of 8 rows is 4.68013, against 4.68007. And `scripts/eval_holdout.py` gives exactly the run's `final_ce`.
 - **Mean train loss over the same steps.** All five use learning rate 2^-8 and the same 38 warmup steps. After those the smokes lower the rate to a tenth by step 150, and the two standard runs stay near its peak, so the last rows favour the smokes.
@@ -387,8 +387,11 @@ Ratios as in table A; the last two rows are the largest difference in loss. The 
 - **Recompiles.** One or two while the first step compiles, 8 to 11 at the first evaluation, which runs without gradients. None in any later step.
 - The first smoke's scores on the downstream tasks are near chance, as they should be after 150 steps. The scoring took 10 min 14 s.
 - The first step adds almost nothing through a GDN-2 layer: an update of norm 0.01 to a residual stream of norm 43, where the feed-forward adds 11. That is the paper's init, which is small twice in the output gate, and not a mistake.
-- The recipes now take their checkpoint interval and time limit from these speeds (`0642aac2`). For h16 they are estimates from h12's.
-- GPU-hours used: 3.5 of 8.
+- The recipes now take their checkpoint interval and time limit from these speeds (`0642aac2`). For h16 they were estimates from h12's, and the smokes on four H100s confirm them (next item).
+- **h16 on four H100s, 60 steps each.** A step takes 2.45 s for pure GDN-2 (MFU 20.2%) and 2.30 s with AME 3:1 (22.4%), against the recipes' estimates of 2.6 and 2.4 s. So the 4-GPU recipes write a checkpoint every 57 to 58 minutes and would finish a run in about 5.5 of their 10 hours, and the 1-GPU recipes' estimate of about 10 s per step agrees with four times the measured step. Each GPU peaked at 42 to 43 GiB, and the four ranks logged the same losses. The compiler recompiled as at h12: once or twice in the first step, 8 and 11 times at the final evaluation (their first), never in between.
+- GPU-hours used: 4.8 of 8, 1.3 of them for the two smokes on four H100s.
+
+**Step 10, 2026-12-16 and 12-18: the gate and the documents.** The CPU gate, the slow tests and `black` on the final code are in table B. This file, `documents/README.md` and `documents/concepts/attention-switching.md` were committed on `ame_main` (`fd004254`, and the update of 12-18) and cherry-picked onto the branch. Afterwards the h12 smoke's checkpoint and export on h100a's local disk (2.8 GB) and the test checkouts on entropy were deleted. The kernel folder `~/gdn2_tools/pylib` stays, because the runs need it.
 
 ### Validation
 
@@ -443,17 +446,17 @@ The baseline is `a02e17cf`, the branch after it was brought up to date with `ame
 | `smoke_gdn2_h12_entropy` | 54040 | 9.03 / 4.65 | 5.32 | 17.8% | 59.2 | 416 | 0 | yes |
 | `smoke_gdn2_dense31_h12_entropy` | 54047 | 8.84 / 5.29 | 4.77 | 21.0% | 57.2 | 366 | 0 | yes |
 | `smoke_gdn2_ame31_h12_entropy` | 54057 | 8.83 / 4.60 | 4.91 | 20.3% | 62.5 | 372 | 0 | yes |
-| `smoke_gdn2_h16_4gpu_entropy` | 54061, queued | | | | | | | |
-| `smoke_gdn2_ame31_h16_4gpu_entropy` | 54062, queued | | | | | | | |
+| `smoke_gdn2_h16_4gpu_entropy` | 54061 | 9.05 / 6.49 | 2.45 | 20.2% | 41.6 | 402 | 0 | yes |
+| `smoke_gdn2_ame31_h16_4gpu_entropy` | 54062 | 9.09 / 6.62 | 2.30 | 22.4% | 42.8 | 420 | 0 | yes |
 
-`final_ce` of the first smoke: logged 4.62890625, from the export 4.62890625 (job 54059). Of the other two h12 smokes: 5.2500 with dense, 4.5742 with AME.
+The h12 smokes run 150 steps on one H100, the h16 ones 60 steps on four, where the peak memory is per GPU. `final_ce` of the first smoke: logged 4.62890625, from the export 4.62890625 (job 54059). Of the other two h12 smokes: 5.2500 with dense, 4.5742 with AME. Of the h16 smokes: 6.4004 pure, 6.5273 with AME.
 
 ## After this plan
 
 Each item needs Maciej's go.
 
 1. **Declare the kernel in the environment.** `fla-core == 0.6.1` and `einops == 0.8.2` in `pixi.toml`, and the two wheels added to `pixi.lock` by hand for the three platforms, so the lock stays at v6 and nothing is re-solved. Then `scripts/sync_cluster_env.sh <PIXI_HOME> --apply` on each cluster that will run GDN-2, and the `PYTHONPATH` line leaves the configs. This changes his cluster environments.
-2. **The runs.** The LR grid at h12 for the three layouts (n = 7, 8, 9, one step further when the best is on an edge), then h16. Which cluster, and whether the partners are rerun there: today dense h12's best (2^-7) is on LEM, gated AME's (2^-8) on entropy, and the standard AME v5 runs have not run. The h12 grid is nine runs of 5 to 6 hours on one GPU, about 50 GPU-hours; one h16 run would take 20 to 22 hours (estimated). Each start compiles for about 2.5 minutes, on every GPU of the job. Compiled kernels kept between jobs would save most of that, but they have to be copied into each rank's own folder first, because ranks that share one race (`isolate_triton_cache`).
+2. **The runs.** The LR grid at h12 for the three layouts (n = 7, 8, 9, one step further when the best is on an edge), then h16. Which cluster, and whether the partners are rerun there: today dense h12's best (2^-7) is on LEM, gated AME's (2^-8) on entropy, and the standard AME v5 runs have not run. The h12 grid is nine runs of 5 to 6 hours on one GPU, about 50 GPU-hours; one h16 run takes about 5.5 hours on four H100s at the smokes' speed, or about 21 on one (estimated). Each start compiles for about 2.5 minutes, on every GPU of the job. Compiled kernels kept between jobs would save most of that, but they have to be copied into each rank's own folder first, because ranks that share one race (`isolate_triton_cache`).
 3. **The cost model.** GDN-2 rows in `documents/concepts/ame-model.md` and `documents/scripts/h_balanced_flops.ipynb`: decode cost per token is flat in context length.
 4. **The evaluation phases** of `ame_inference_plan.md` (loss by token frequency and position, long context) on GDN-2 exports.
 
