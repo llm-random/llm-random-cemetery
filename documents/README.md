@@ -39,7 +39,7 @@ it belongs here first. If it is a concept the team keeps re-explaining, write it
 | [bank_gates_eval.py](scripts/bank_gates_eval.py) | The bank gates' secondary evaluation: loss and attention statistics per `steps_seen` bucket, from a run's `token_counts.pt` |
 | [bank_gates_lem_eval.sh](scripts/bank_gates_lem_eval.sh) | Runs evaluation scripts on one LEM H100 from a committed state of the repo; the job exits 1 if any of them failed |
 | [ame_ckpt_readouts.py](scripts/ame_ckpt_readouts.py) | AME readouts (τ, horizons, α₂, β₂) per layer from a final checkpoint, for the runs that logged none under FSDP2 (Stage 2c) |
-| [full_training_runs.py](scripts/full_training_runs.py) | Writes `notes/full_training_runs.md` from W&B: every full-length dense and AME run, by experiment. It stops on a full-length run that no experiment lists, so a new run gets added to `SECTIONS`, never dropped |
+| [full_training_runs.py](scripts/full_training_runs.py) | Writes `notes/full_training_runs.md` (the current held-out set) and `notes/full_training_runs_old.md` (the old one) from W&B: every full-length dense and AME run, by experiment. It stops on a full-length run that no experiment lists, so a new run gets added to `SECTIONS`, never dropped |
 
 ### notes/
 
@@ -51,7 +51,8 @@ today was carried into the live notes and into [comparing-runs.md](concepts/comp
 
 | Doc | Topic |
 |---|---|
-| [full_training_runs.md](notes/full_training_runs.md) | **Every full training of the dense and AME models, 2026-11-06 → 12-16: 196 W&B runs in 25 experiments**. One table per experiment, with its question, outcome and record; per run the W&B link, variant, LR, cluster, `final_ce` and anything that went wrong (spikes, blow-ups, reruns). Generated from W&B by `scripts/full_training_runs.py` |
+| [full_training_runs.md](notes/full_training_runs.md) | **Every full training of the dense and AME models on the current held-out set (since 2026-11-27): 64 W&B runs in 9 experiments**. One table per experiment, with its question, outcome and record; per run the W&B link, variant, LR, cluster, `final_ce` and anything that went wrong (spikes, blow-ups, reruns). Generated from W&B by `scripts/full_training_runs.py` |
+| [full_training_runs_old.md](notes/full_training_runs_old.md) | The same for the runs on the old held-out set, 2026-11-06 → 11-26: 132 runs in 16 experiments (Stages 1–2c to standard v2). Their `final_ce` reads 0.12–0.13 lower for the same model, so compare them with the current runs by train loss only |
 | [ame_implementation.md](notes/ame_implementation.md) | **What AME is**: the layer, the plumbing it needed, the spec choices settled to land it, what is verified, what is open |
 | [standard_model_improvements.md](notes/standard_model_improvements.md) | **The standard AME and dense models, and why** (decided 2026-11-21, merged 2026-11-22, recipe v3 since 2026-11-26; AME recipe v5, with the read gate, since 2026-12-07): every change tested from 2026-11-04 to 11-20 with its result and verdict, the standard configs, the AME − dense gap, and the evidence behind each choice. It summarizes the results of every archived AME notebook |
 | [review_upgrades.md](notes/review_upgrades.md) | **The AME backlog** (from the 2026-11-25 review): the analyses and ablations proposed for later, each needing Maciej's OK, and the runs already planned (U9) |

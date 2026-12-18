@@ -1,14 +1,17 @@
 """Every full training of the H-balanced dense and AME models, one table per experiment.
 
-Writes documents/notes/full_training_runs.md from W&B (entity ideas_cv, projects nano-ame and
-nano-ame-parity). A full training is a run configured for its size's whole token budget, at batch
-512 x 2,048 tokens: h12 3,815 steps (4B tokens), h16 7,630 (8B), h20 15,259 (16B). Two runs of
-2026-11-07 have 3,812 and 7,625, the step formula of the time. That rule alone leaves out smoke
-tests, benchmarks and every shorter run.
+Writes two files in documents/notes/ from W&B (entity ideas_cv, projects nano-ame and
+nano-ame-parity): full_training_runs.md, the runs scored on the current held-out set (PR #200,
+on ame_main since 2026-11-27), and full_training_runs_old.md, the runs before it, scored on the
+old held-out set. Their final_ce values do not compare. A full training is a run configured for
+its size's whole token budget, at batch 512 x 2,048 tokens: h12 3,815 steps (4B tokens), h16
+7,630 (8B), h20 15,259 (16B). Two runs of 2026-11-07 have 3,812 and 7,625, the step formula of
+the time. That rule alone leaves out smoke tests, benchmarks and every shorter run.
 
-Every such run must sit in exactly one entry of SECTIONS. The script stops on a full-length run
-that no entry lists, and on a listed id that W&B does not have, so a new run gets classified,
-never dropped: add its id to its experiment (or to a new section), with a note if it needs one.
+Every such run must sit in exactly one entry of SECTIONS, and every section in one file. The
+script stops on a full-length run that no entry lists, on a listed id that W&B does not have and
+on a section that mixes the two held-out sets, so a new run gets classified, never dropped: add
+its id to its experiment (or to a new section), with a note if it needs one.
 
     ./.pixi/envs/default/bin/python documents/scripts/full_training_runs.py
     ./.pixi/envs/default/bin/python documents/scripts/full_training_runs.py --cache runs.jsonl
@@ -28,7 +31,8 @@ ENTITY = "ideas_cv"
 PROJECTS = ("nano-ame", "nano-ame-parity")
 FULL_STEPS = {3812, 3815, 7625, 7630, 15259}
 REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-OUT = os.path.join(REPO, "documents", "notes", "full_training_runs.md")
+NOTES_DIR = os.path.join(REPO, "documents", "notes")
+FILES = {False: "full_training_runs.md", True: "full_training_runs_old.md"}
 CET = ZoneInfo("Europe/Warsaw")
 V2_INIT = datetime.datetime(2026, 11, 25, tzinfo=CET)
 SUP = str.maketrans("-0123456789", "⁻⁰¹²³⁴⁵⁶⁷⁸⁹")
@@ -690,7 +694,7 @@ SECTIONS = [
         "The ungated twins of section E's LRs (Maciej, 2026-12-05).",
         "Dense's best LR is 2⁻⁷ at h12 and h16, with the gate or without. The standard dense LRs "
         "(2⁻⁸ at h12, 2⁻⁹ at h16) trail it by 0.020 and 0.044. 2⁻⁶ blew up at h16.",
-        "Dense v3. Its runs at the standard LRs are in section 17: `m8iemgcw` (h12) and "
+        "Dense v3. Its runs at the standard LRs are the standard baselines `m8iemgcw` (h12) and "
         "`l8anei0x` (h16).",
         gate,
         "1wz6e9kc pc13v40d u2ps18mb ykvdysy0 aomp869g",
@@ -704,7 +708,7 @@ SECTIONS = [
         "AME v5; only `gqka` at h12 (+0.029) is outside the tie band. Separate keys (`gqka`) buy "
         "nothing over `gqa`.",
         "AME v5 (`Aelem_sig`) with H/2 value heads; `dff` re-matched. References: `f61hxi18` "
-        "and `apwaw6a9` (sections 18 and 19).",
+        "and `apwaw6a9`, from gate screens A and B.",
         kv,
         "0tr5d8zk oqir5gzy 8qox0xs1 v9310pxn",
     ),
@@ -716,7 +720,7 @@ SECTIONS = [
         "Four times the width (256) gains −0.019 (h12) and −0.023 (h16) against 64, for about "
         "twice the training time. Twice the width ties; half costs 0.013–0.016.",
         "AME v5 (`Aelem_sig`), `dff` unchanged, the LR not re-tuned for the width. Width 64 is "
-        "`f61hxi18` and `apwaw6a9` (sections 18 and 19).",
+        "`f61hxi18` and `apwaw6a9`, from gate screens A and B.",
         width,
         "ap0107hf ebn5vv6k tjuezl93 sq3rfpsc y99416re 8w7uda6m o67pssfu",
     ),
@@ -762,7 +766,8 @@ HEADER = [
 ]
 
 
-def render(runs):
+def place(runs):
+    """The full-length runs by id, each checked to sit in exactly one section."""
     full = {
         r["id"]: r for r in runs if r["project"] in PROJECTS and steps(r) in FULL_STEPS
     }
@@ -775,56 +780,119 @@ def render(runs):
             f"unclassified full runs: {[(i, full[i]['name']) for i in missing]}\n"
             f"listed but not full runs in W&B: {unknown}\nlisted twice: {twice}"
         )
-    done = sum(map(completed, full.values()))
-    first = min(map(created, full.values()))
-    last = max(map(created, full.values()))
-    today = datetime.datetime.now(CET)
+    return full
 
-    out = [
-        "# Every full training of the dense and AME models",
-        "",
-        f"**Status: complete for {first:%Y-%m-%d} → {last:%Y-%m-%d}: {len(full)} runs, "
-        f"{done} trained to their last step and {len(full) - done} stopped early.** Generated "
-        f"from W&B on {today:%Y-%m-%d} by "
-        "[full_training_runs.py](../scripts/full_training_runs.py), which stops on any "
-        "full-length run it cannot place: to add new runs, list them there and run it again.",
-        "",
-        f"- **What is here:** every run in W&B `{ENTITY}/nano-ame` and "
-        f"`{ENTITY}/nano-ame-parity` configured for its size's whole token budget, at batch "
-        "512 × 2,048 tokens: h12 3,815 steps (4B tokens), h16 7,630 (8B), h20 15,259 (16B). All "
-        "have seed 123, except S2-N (124).",
-        "- **What is not:** any run configured for fewer steps (smoke and short tests), the MFU "
-        "benchmarks (`nano-mfu-audit`), and `llm-random-test`, which holds other people's runs "
-        "(e.g. Janek's `h16_chinchilla`, at sequence length 1,024) and test runs.",
-        "- **Columns:** LR is 2⁻ⁿ, with AME's banks in brackets when they train faster. *Where* "
-        "is the cluster and GPU count; *Start* the day the run began (CET, 2026); *Hours* the "
-        "W&B runtime. `final_ce` is the held-out loss at the end, rounded through bf16: ±0.008 "
-        "a run.",
-        "- **Eras** ([comparing-runs.md](../concepts/comparing-runs.md#which-runs-pair)):",
-        "  - **A**, 2026-11-06 → 11-22: the experiment runs and standard v1. One init and one "
-        "held-out set; runs pair at equal seed, batch and sequence length.",
-        "  - **B**, 2026-11-26: standard v2, each model part initialized from its own seed. "
-        "Same data and held-out set as A, so `final_ce` compares with A; a paired gap shares "
-        "A's data order but not its init.",
-        "  - **C**, 2026-11-27 on: the spread held-out set (PR #200), which also moved the "
-        "training rows. C pairs with nothing before it, and its `final_ce` scores other "
-        "samples: compare C only with C.",
-        "- **The gaps in the outcomes** are the records' numbers. Mostly they are paired gaps: "
-        "the mean train-loss difference over the last 500 steps of two runs that pair. The bank "
-        "gates use the common evaluator (the unrounded held-out loss). Either can differ from "
-        "the tables' `final_ce` differences by 0.01–0.02. Within 0.022 is a tie (AME h12's "
-        "band; dense has none measured).",
+
+def is_old(full, s):
+    """True when the section's runs were scored on the old held-out set (eras A and B)."""
+    eras = {era(full[i]) for i in s["ids"]}
+    if "C" in eras and len(eras) > 1:
+        sys.exit(f"{s['title']!r} mixes the old and the current held-out set")
+    return "C" not in eras
+
+
+WHAT_IS_HERE = (
+    f"- **What is here:** every run in W&B `{ENTITY}/nano-ame` and `{ENTITY}/nano-ame-parity` "
+    "configured for its size's whole token budget, at batch 512 × 2,048 tokens: h12 3,815 steps "
+    "(4B tokens), h16 7,630 (8B), h20 15,259 (16B)."
+)
+WHAT_IS_NOT = (
+    "- **What is not:** any run configured for fewer steps (smoke and short tests), the MFU "
+    "benchmarks (`nano-mfu-audit`), and `llm-random-test`, which holds other people's runs (e.g. "
+    "Janek's `h16_chinchilla`, at sequence length 1,024) and test runs."
+)
+COLUMNS = (
+    "- **Columns:** LR is 2⁻ⁿ, with AME's banks in brackets when they train faster. *Where* is "
+    "the cluster and GPU count; *Start* the day the run began (CET, 2026); *Hours* the W&B "
+    "runtime. `final_ce` is the held-out loss at the end, rounded through bf16: ±0.008 a run."
+)
+
+
+def render(full, sections, old):
+    runs = [full[i] for s in sections for i in s["ids"]]
+    done = sum(map(completed, runs))
+    first = min(map(created, runs))
+    last = max(map(created, runs))
+    today = datetime.datetime.now(CET)
+    span = f"{first:%Y-%m-%d} → {last:%Y-%m-%d}"
+    counts = (
+        f"{len(runs)} runs, {done} trained to their last step and "
+        f"{len(runs) - done} stopped early"
+    )
+    script = "[full_training_runs.py](../scripts/full_training_runs.py)"
+    if old:
+        out = [
+            "# Full trainings of the dense and AME models: the old held-out set",
+            "",
+            f"**Status: historical, complete for {span}: {counts}.** No run can join: the old "
+            "held-out set left `ame_main` on 2026-11-27 (PR #200). The runs since are in "
+            f"[full_training_runs.md](full_training_runs.md). Generated from W&B on "
+            f"{today:%Y-%m-%d} by {script}.",
+            "",
+            "- **Why a separate file:** these runs were scored on the old held-out set: the "
+            "corpus's last 262,144 rows, a single crawl that is easier than the training text. "
+            "At h12 their `final_ce` sits 0.08 (AME) to 0.10 (dense) below the run's train loss "
+            "over its last 500 steps; on the current set it sits 0.03–0.04 above. So the same "
+            "model reads 0.12 (AME) to 0.13 (dense) lower here. AME's v1 recipe (`zdmv3qci`) and "
+            "AME v4 (`b4jgmwco`) both end training at a train loss of 3.11, with `final_ce` 3.0312 "
+            "here against 3.1445 on the current set. **Compare these runs with the current ones "
+            "by train loss, never by `final_ce`.** Train loss against `final_ce`, old set: AME "
+            "`zdmv3qci`, `6yx46ng1`, `4fknyjba`, dense `chne4w91`, `q2yrtd9t`, `p15ixjnf`; "
+            "current set: AME `b4jgmwco`, `pl7uweqs`, `f61hxi18`, dense `m8iemgcw` (W&B, "
+            "2026-12-18).",
+            WHAT_IS_HERE + " All have seed 123, except S2-N (124).",
+            WHAT_IS_NOT,
+            COLUMNS,
+            "- **Eras** ([comparing-runs.md](../concepts/comparing-runs.md#which-runs-pair)):",
+            "  - **A**, 2026-11-06 → 11-22: the experiment runs and standard v1. One init; runs "
+            "pair at equal seed, batch and sequence length.",
+            "  - **B**, 2026-11-26: standard v2, each model part initialized from its own seed. "
+            "`final_ce` compares with A; a paired gap shares A's data order but not its init.",
+            "- **The gaps in the outcomes** are the records' numbers. Mostly they are paired "
+            "gaps: the mean train-loss difference over the last 500 steps of two runs that pair. "
+            "The bank gates use the common evaluator (the unrounded held-out loss). Either can "
+            "differ from the tables' `final_ce` differences by 0.01–0.02. Within 0.022 is a tie "
+            "(AME h12's band; dense has none measured).",
+        ]
+    else:
+        out = [
+            "# Full trainings of the dense and AME models: the current held-out set",
+            "",
+            f"**Status: complete for {span}: {counts}.** Generated from W&B on "
+            f"{today:%Y-%m-%d} by {script}, which stops on any full-length run it cannot place: "
+            "to add new runs, list them there and run it again.",
+            "",
+            WHAT_IS_HERE
+            + " Every run here is scored on the current held-out set: the end of "
+            "each of FineWeb's 64 equal segments (PR #200, on `ame_main` since 2026-11-27). All "
+            "have seed 123.",
+            "- **The runs before 2026-11-27** are in "
+            "[full_training_runs_old.md](full_training_runs_old.md). They were scored on the old "
+            "held-out set, where the same model's `final_ce` reads 0.12–0.13 lower: compare them "
+            "with these by train loss, never by `final_ce`.",
+            WHAT_IS_NOT,
+            COLUMNS,
+            "- **The gaps in the outcomes** are the records' paired gaps: the mean train-loss "
+            "difference over the last 500 steps of two runs that pair "
+            "([comparing-runs.md](../concepts/comparing-runs.md)). They can differ from the "
+            "tables' `final_ce` differences by 0.01–0.02. Within 0.022 is a tie (AME h12's band; "
+            "dense has none measured).",
+        ]
+    era_col = ["Era"] if old else []
+    out += [
         "",
         "## Experiments",
         "",
-        "| # | Experiment | Era | Models | Sizes | Dates | Runs | Outcome |",
-        "|---:|---|---|---|---|---|---|---|",
+        "| "
+        + " | ".join(["#", "Experiment", *era_col, "Models", "Sizes", "Dates", "Runs"])
+        + " | Outcome |",
+        "|---:|---|" + "---|" * (len(era_col) + 5),
     ]
-    for k, s in enumerate(SECTIONS, 1):
+    for k, s in enumerate(sections, 1):
         rs = [full[i] for i in s["ids"]]
         s["era"] = joined({era(r) for r in rs}, "ABC")
-        s["models"] = joined({model(r).split()[1] for r in rs}, ["dense", "AME"])
-        s["sizes"] = joined({model(r).split()[0] for r in rs}, ["h12", "h16", "h20"])
+        models = joined({model(r).split()[1] for r in rs}, ["dense", "AME"])
+        sizes = joined({model(r).split()[0] for r in rs}, ["h12", "h16", "h20"])
         dates = sorted({f"{created(r):%m-%d}" for r in rs})
         dates = dates[0] if len(dates) == 1 else f"{dates[0]} → {dates[-1]}"
         n_done = sum(map(completed, rs))
@@ -833,12 +901,12 @@ def render(runs):
             if n_done == len(rs)
             else f"{n_done} + {len(rs) - n_done} stopped"
         )
-        out.append(
-            f"| {k} | [{s['title']}](#e{k}) | {s['era']} | {s['models']} | {s['sizes']} | "
-            f"{dates} | {count} | {s['short']} |"
-        )
-    for k, s in enumerate(SECTIONS, 1):
+        cells = [str(k), f"[{s['title']}](#e{k})", *([s["era"]] if old else [])]
+        cells += [models, sizes, dates, count, s["short"]]
+        out.append("| " + " | ".join(cells) + " |")
+    for k, s in enumerate(sections, 1):
         records = ", ".join(f"[{os.path.basename(p)}]({p})" for p in s["record"])
+        setup = f"**Era {s['era']}.**" if old else "**Setup:**"
         out += [
             "",
             f'<a id="e{k}"></a>',
@@ -847,7 +915,7 @@ def render(runs):
             "",
             f"- **Question:** {s['question']}",
             f"- **Outcome:** {s['outcome']}",
-            f"- **Era {s['era']}.** {s['shared']}",
+            f"- {setup} {s['shared']}",
             f"- **Record:** {records}",
             "",
             *HEADER,
@@ -859,12 +927,15 @@ def render(runs):
 def main():
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     parser.add_argument("--cache", help="JSON-lines file of the W&B pull")
-    parser.add_argument("--out", default=OUT)
+    parser.add_argument("--notes-dir", default=NOTES_DIR)
     args = parser.parse_args()
-    text = render(load(args.cache))
-    with open(args.out, "w") as f:
-        f.write(text)
-    print(f"wrote {args.out}")
+    full = place(load(args.cache))
+    for old in (False, True):
+        sections = [s for s in SECTIONS if is_old(full, s) == old]
+        path = os.path.join(args.notes_dir, FILES[old])
+        with open(path, "w") as f:
+            f.write(render(full, sections, old))
+        print(f"wrote {path}")
 
 
 if __name__ == "__main__":
