@@ -1,6 +1,6 @@
 # GDN-2 baseline for AME: plan
 
-**Status (2026-12-18): this plan is done. GDN-2 is built on branch `gdn2_baseline` (`0642aac2`), not merged and not pushed.** The layer, its options, the configs of three layouts and the tests are there ([records](#records)). All five smokes passed ([table D](#validation)): at h12 on one H100, alone and mixed with dense or AME layers, a step takes about 1.4 to 1.6 times as long as a dense step; at h16 on four H100s a whole run would take about 5.5 hours. No learning rate is tuned and no full run has been made; what comes next, each on Maciej's go, is in [after this plan](#after-this-plan).
+**Status (2026-12-18): this plan is done. GDN-2 is built on branch `gdn2_baseline` (`0642aac2`), not merged and not pushed.** The layer, its options, the configs of three layouts and the tests are there ([records](#records)). All five smokes passed ([table D](#validation)), at h12 on one H100 (alone and mixed with dense or AME layers) and at h16 on four. On the same H100s a step takes 1.5 to 1.7 times as long as a dense step, though it needs 12 to 19% fewer FLOPs ([step 9](#records)); a whole h16 run on four H100s would take about 5.5 hours. No learning rate is tuned and no full run has been made; what comes next, each on Maciej's go, is in [after this plan](#after-this-plan).
 
 AME needs a baseline from the sub-quadratic family it competes with. This plan builds Gated DeltaNet-2 (GDN-2; Hatamizadeh, Choi, Kautz, arXiv 2605.22791) as an attention type of the H-balanced model, alone and mixed with dense or AME layers, and tests it on the CPU and on GPUs. The training runs and the comparison come after it ([after this plan](#after-this-plan)).
 
@@ -382,7 +382,17 @@ Ratios as in table A; the last two rows are the largest difference in loss. The 
   | 140–149 | 5.594 | 4.856 | 4.653 | 5.291 | 4.597 |
 
   Dense attention starts slowly here, alone and inside the hybrid. This says nothing about the end of a run: AME leads dense by 0.7 at step 150 and ends 0.07 behind it.
-- **Speed.** An h12 step takes 5.32 s for pure GDN-2, 4.77 s with dense 3:1 and 4.91 s with AME 3:1. On LEM a standard dense step took 3.39 s and an AME step 3.88 s, so pure GDN-2 is about 1.6 times slower than dense at 2048 tokens, with 18.5% fewer FLOPs.
+- **Speed, against the standard runs on the same GPUs** (entropy's h100a, the same micro-batch and `compile_blocks_full`; their median step after step 20, from W&B). The first version of this record compared with LEM's dense step, 3.39 s, which is slower than entropy's, and said 1.6 times.
+
+  | | h12, one H100: s/step | MFU | Peak GiB | h16, four H100s: s/step | MFU | Peak GiB per GPU |
+  |---|---|---|---|---|---|---|
+  | dense: `p15ixjnf`; at h16 `ykvdysy0`, `aomp869g`, `u2ps18mb` | 3.09 | 37.5% | 51.6 | 1.44 | 40 to 41% | 35.7 |
+  | AME v2: `4fknyjba` | 3.35 (1.08×) | 33.4% | 69.3 | | | |
+  | pure GDN-2 | 5.32 (1.72×) | 17.8% | 59.2 | 2.45 (1.70×) | 20.2% | 41.6 |
+  | GDN-2 + dense 3:1 | 4.77 (1.54×) | 21.0% | 57.2 | | | |
+  | GDN-2 + AME 3:1 | 4.91 (1.59×) | 20.3% | 62.5 | 2.30 (1.60×) | 22.4% | 42.8 |
+
+  The dense h12 run is recipe v2; its logged config differs from v3's only in whether the evaluation batches are shuffled. Pure GDN-2 needs 18.5% (h12) and 16.2% (h16) fewer FLOPs than dense and still takes 1.7 times as long, because at 2048 tokens fla's kernel alone takes longer than a whole dense attention layer (12.0 against 6.3 ms, step 8).
 - **Start-up.** Six to seven minutes to the first step: 3.5 to 4 for the model and the dataset, which every run needs, and 2.5 for compiling.
 - **Recompiles.** One or two while the first step compiles, 8 to 11 at the first evaluation, which runs without gradients. None in any later step.
 - The first smoke's scores on the downstream tasks are near chance, as they should be after 150 steps. The scoring took 10 min 14 s.
