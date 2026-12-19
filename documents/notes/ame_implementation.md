@@ -603,8 +603,10 @@ is the repeat, because the first run spiked.
 On Maciej's OK of 2026-12-19, `ame_bank_width`, which holds all of `ame_kv`, was merged into
 `ame_main` as `446ab27f`. Nothing is pushed. `ame_main` gains `gqa`, `gqka` and `bank_dhead`,
 all off by default, their configs in `configs/ame_kv/` and `configs/ame_bank_width/`, and their
-tests. The branches and their worktrees (`~/code/nano-ame-kv`, `~/code/nano-ame-bank-width`)
-are kept.
+tests. Both branches, never pushed, and their worktrees were deleted the same day at Maciej's
+request. `ame_bank_width`'s tip, `f6753a17`, is the merge's second parent; the ten commits
+`ame_kv` had beyond `ame_main` (tip `93e0b7d1`: docs and config headers) are on `ame_main` as
+the same patches.
 
 | Check | Where | Commit | Result |
 |---|---|---|---|
