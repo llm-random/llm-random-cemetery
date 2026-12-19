@@ -6,7 +6,8 @@ trainer:
   checkpoint:
     load:
       rebuild_slopes: true
-      # S2's choice by table 1. 1.0 until then: a `???` here would not override
-      # the schema's default, since OmegaConf's merge keeps a value over a `???`.
+      # S2's pick by table 1 (2026-12-19, over f61hxi18, oqir5gzy, 0tr5d8zk): rebuilt
+      # slopes with tau as trained had the lowest loss at 8k, 3.2154; tau x 1.25,
+      # x 1.5 and x 2 on heads 7-11 cost +0.0067, +0.0261 and +0.0736 (CIs exclude 0).
       far_tau_scale: 1.0
       far_tau_min_horizon: 2048
