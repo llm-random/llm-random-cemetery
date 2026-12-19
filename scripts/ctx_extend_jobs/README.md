@@ -10,3 +10,4 @@ Run from this machine or from LEM as noted; copies of the LEM-side ones live in
 | `s2_f61hxi18_resubmit.sh` | LEM | S2 for `f61hxi18` with LEM's FineWeb as the 2k set (its export names entropy's) |
 | `score_exports.sh <code dir name> <export>...` | LEM | one job per finished run: `eval_settings.py` as the run left the model, with `--holdout2k --probes` |
 | `score_controls.sh <code dir name> "<setting>" <export>...` | LEM | the controls: their own 2k loss as trained, and 8k zero-shot with the family's start setting, with the probes; two jobs per control |
+| `s5b_ame_submit.sh [code dir name]` | LEM | S5b, AME: zero-shot at 8k of the h16 `gqa` and `gqka` start exports, S2's five settings |
