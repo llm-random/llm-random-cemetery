@@ -1,0 +1,35 @@
+# What the GDN-2 smokes on LEM share. A part, not a config to run: each LEM smoke lists it
+# after the cluster (documents/notes/gdn2_baseline_plan.md, "Raising pure GDN-2's MFU").
+#
+# infrastructure.script is configs/_cluster/lem.yaml's list with two lines added at its
+# end. Hydra replaces a list as a whole, so the cluster's lines are restated here;
+# tests/test_gdn2_configs.py checks that they are still the cluster's.
+infrastructure:
+  script:
+    - '${export_env_variables_placeholders:}'
+    - 'export PROJECT_HOME_PATH=/lustre/pd03/plgrid/plgllmefficont3/nano'
+    - 'export HF_HOME=$PROJECT_HOME_PATH/hf_cache'
+    - 'export HYDRA_FULL_ERROR=1'
+    - 'export USER_HOME_PATH=$PROJECT_HOME_PATH/$USER'
+    - 'export HF_DATASETS_CACHE="$USER_HOME_PATH/hf_datasets"'
+    - 'export HF_MODULES_CACHE="$USER_HOME_PATH/hf_modules"'
+    - 'export HF_HUB_CACHE="$USER_HOME_PATH/hf_cache"'
+    - 'export HF_XET_CACHE="$USER_HOME_PATH/hf_xet"'
+    - 'export HF_DATASETS_TRUST_REMOTE_CODE=1'
+    - 'export PIXI_HOME=$USER_HOME_PATH/pixi'
+    - 'export PATH="$HOME/.pixi/bin:$PATH"'
+    - 'export XDG_DATA_HOME="$USER_HOME_PATH/data"'
+    - 'export XDG_CACHE_HOME="$USER_HOME_PATH/cache"'
+    - 'export XDG_STATE_HOME="$USER_HOME_PATH/state"'
+    - 'export RATTLER_CACHE_DIR="$XDG_CACHE_HOME/rattler"'
+    - 'export PIXI_CACHE_DIR="$XDG_CACHE_HOME/pixi"'
+    - 'cd "$PIXI_HOME"'
+    - 'eval "$(pixi shell-hook)"'
+    - 'cd -'
+    # Added: fla-core, whose kernel runs the GDN-2 recurrence, in the folder
+    # scripts/gdn2_pylib.sh builds ($HOME on LEM is over its quota).
+    - 'export PYTHONPATH="$USER_HOME_PATH/gdn2_tools/pylib"'
+    # Added: dynamo logs every recompile, and why.
+    - 'export TORCH_LOGS=recompiles'
+  metric_logger:
+    type: stdout # every metric goes to the job's log, nothing to W&B

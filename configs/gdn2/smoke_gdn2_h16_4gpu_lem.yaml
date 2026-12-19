@@ -1,0 +1,67 @@
+# A smoke of gdn2_h16_4gpu.yaml on LEM: does it train, and how fast. 60 steps on four
+# H100s, as smoke_gdn2_h16_4gpu_entropy.yaml (documents/notes/gdn2_baseline_plan.md,
+# "Raising pure GDN-2's MFU").
+#
+# A copy, flattened, of gdn2_h16_4gpu.yaml. Only these differ:
+#   - _smoke_lem.yaml after the cluster: the kernel on PYTHONPATH, the metrics in the job's
+#     log instead of W&B;
+#   - trainer.n_steps: 60, and trainer.scheduler.warmup_steps: 20, a third of them, where
+#     the default would be 1%;
+#   - trainer.checkpoint and downstream.tasks: no checkpoint and no export, so no
+#     continuation and no downstream tasks;
+#   - the time limit, the run name, job name and tags.
+defaults:
+  - /base_schema
+  - ../_misc@_here_: default
+  - ../_cluster@_here_: lem
+  - _smoke_lem
+  - ../_model/h_balanced@_here_: h16
+  - ../_trainer@_here_: llama
+  - ../_dataset@_here_: fineweb
+  - ../_checkpoints@_here_: none
+  - _self_
+
+common:
+  sequence_length: 2049 # the model sees 2048 = 32 of the kernel's 64-token chunks
+  batch_size: 512 # sequences per optimizer step = 1,048,576 tokens
+  dff: 2912 # matched to dense h16's parameters (the recipe's header)
+  attention:
+    type: gdn2
+
+compile_blocks_full: true
+
+trainer:
+  gradient_accumulation_steps: 8 # micro-batch 16 = 512 / (4 GPUs x 8)
+  mem_parallel_size: null # no banks
+  distributed:
+    fsdp2:
+      modules_to_shard: # _trainer/llama.yaml's list, as the recipe restates it
+        - ${model.embedding._target_}
+        - ${model.encoder.block_fn._target_}
+        - ${model.head._target_}
+      reshard_after_forward: false
+  autocast_bf16: false # bf16 comes from FSDP2's mixed precision
+  n_steps: 60 # the recipe has 7630
+  scheduler:
+    warmup_steps: 20
+  learning_rate: 8 # LR = 2^-8
+  count_token_updates: true
+  checkpoint:
+    requeue: false
+
+infrastructure:
+  slurm:
+    gres: gpu:hopper:4 # one whole LEM node; LEM's gres syntax
+    job-name: smoke_gdn2_h16_4g
+    time: "0-00:40:00"
+    exclude: r16-11 # bad GPU (2026-11-06)
+  metric_logger:
+    project_name: nano-ame
+    name: smoke_gdn2_h16_4gpu_lem
+    tags:
+      - gdn2
+      - h16
+      - gdn2_baseline
+      - smoke
+      - lem
+      - 4gpu

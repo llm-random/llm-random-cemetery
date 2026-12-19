@@ -1,4 +1,4 @@
-"""configs/gdn2: the GDN-2 recipes, their 4-GPU twins and the entropy smokes.
+"""configs/gdn2: the GDN-2 recipes, their 4-GPU twins and the smokes on entropy and LEM.
 
 documents/notes/gdn2_baseline_plan.md. The model widths come from that document's
 tables: the feed-forward of every layout is the multiple of 32 that brings the model
@@ -47,6 +47,14 @@ SMOKES = {
     "smoke_gdn2_ame31_h12_entropy": ("gdn2_ame31_h12", 150, 38),
     "smoke_gdn2_h16_4gpu_entropy": ("gdn2_h16_4gpu", 60, 20),
     "smoke_gdn2_ame31_h16_4gpu_entropy": ("gdn2_ame31_h16_4gpu", 60, 20),
+    "smoke_gdn2_h12_lem": ("gdn2_h12", 150, 38),
+    "smoke_gdn2_h16_4gpu_lem": ("gdn2_h16_4gpu", 60, 20),
+}
+# A smoke's cluster: the end of its name. Its partition, and its kernel's folder.
+PARTITIONS = {"entropy": "h100", "lem": "plgrid-lem-gpu-h100"}
+PYLIBS = {
+    "entropy": "$HOME/gdn2_tools/pylib",
+    "lem": "$USER_HOME_PATH/gdn2_tools/pylib",
 }
 EVERY_CONFIG = [*RECIPES, *FOUR_GPUS, *SMOKES]
 
@@ -165,9 +173,9 @@ def _expected_types(layout, h):
     return [partner if (i + 1) % every == 0 else "GatedDeltaNet2" for i in range(h)]
 
 
-def test_the_directory_holds_these_configs_and_one_part():
+def test_the_directory_holds_these_configs_and_two_parts():
     names = {name[:-5] for name in os.listdir(os.path.join(REPO_ROOT, "configs/gdn2"))}
-    assert names == {*EVERY_CONFIG, "_smoke_entropy"}
+    assert names == {*EVERY_CONFIG, "_smoke_entropy", "_smoke_lem"}
 
 
 @pytest.mark.parametrize("name", EVERY_CONFIG)
@@ -293,6 +301,7 @@ def test_a_4gpu_twin_is_its_recipe_with_the_standard_parallel_settings(name):
 @pytest.mark.parametrize("name", SMOKES)
 def test_a_smoke_is_its_recipe_but_for_its_header(name):
     recipe, steps, warmup = SMOKES[name]
+    cluster = name.rsplit("_", 1)[1]
     a, b = _plain(_compose("gdn2", name)), _plain(_compose("gdn2", recipe))
     different = {
         path
@@ -300,9 +309,9 @@ def test_a_smoke_is_its_recipe_but_for_its_header(name):
         # The cluster's own: its paths, partition, account and shares.
         if not path.startswith(("cluster_switch.", "infrastructure.slurm."))
     }
-    assert different == {
-        "infrastructure.server",
-        "infrastructure.cluster_cemetery_dir",
+    # The recipes are LEM's: a smoke elsewhere has another server and cemetery.
+    moved = {"infrastructure.server", "infrastructure.cluster_cemetery_dir"}
+    assert different == (moved if cluster != "lem" else set()) | {
         "infrastructure.script",
         "infrastructure.metric_logger.type",
         "infrastructure.metric_logger.name",
@@ -318,7 +327,7 @@ def test_a_smoke_is_its_recipe_but_for_its_header(name):
     trainer = a["trainer"]
     assert (trainer["n_steps"], trainer["scheduler"]["warmup_steps"]) == (steps, warmup)
     assert a["infrastructure"]["metric_logger"]["type"] == "stdout"
-    assert a["infrastructure"]["slurm"]["partition"] == "h100"
+    assert a["infrastructure"]["slurm"]["partition"] == PARTITIONS[cluster]
     # Only the first one saves, and it scores its export as every real run does.
     save, tasks = trainer["checkpoint"]["save"], a["downstream"]["tasks"]
     if name == "smoke_gdn2_h12_entropy":
@@ -332,10 +341,11 @@ def test_a_smoke_is_its_recipe_but_for_its_header(name):
 
 def test_the_smokes_run_the_clusters_script_with_the_kernel_on_the_path():
     for name in SMOKES:
+        cluster = name.rsplit("_", 1)[1]
         script = _plain(_compose("gdn2", name))["infrastructure"]["script"]
-        cluster = _plain(_compose("_cluster", "entropy"))["infrastructure"]["script"]
+        base = _plain(_compose("_cluster", cluster))["infrastructure"]["script"]
         assert script == [
-            *cluster,
-            'export PYTHONPATH="$HOME/gdn2_tools/pylib"',
+            *base,
+            f'export PYTHONPATH="{PYLIBS[cluster]}"',
             "export TORCH_LOGS=recompiles",
         ]

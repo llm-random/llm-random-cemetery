@@ -1,0 +1,60 @@
+# A smoke of gdn2_h12.yaml on LEM: does it train, and how fast. 150 steps on one H100, as
+# smoke_gdn2_h12_entropy.yaml (documents/notes/gdn2_baseline_plan.md, "Raising pure
+# GDN-2's MFU").
+#
+# A copy, flattened, of gdn2_h12.yaml. Only these differ:
+#   - _smoke_lem.yaml after the cluster: the kernel on PYTHONPATH, the metrics in the job's
+#     log instead of W&B;
+#   - trainer.n_steps: 150, and trainer.scheduler.warmup_steps: 38, the recipe's own
+#     warmup (1% of 3815), where the default would be 1% of 150;
+#   - trainer.checkpoint and downstream.tasks: no checkpoint and no export, so no
+#     continuation and no downstream tasks;
+#   - the time limit, the run name, job name and tags.
+defaults:
+  - /base_schema
+  - ../_misc@_here_: default
+  - ../_cluster@_here_: lem
+  - _smoke_lem
+  - ../_model/h_balanced@_here_: h12
+  - ../_trainer@_here_: llama
+  - ../_dataset@_here_: fineweb
+  - ../_checkpoints@_here_: none
+  - _self_
+
+common:
+  sequence_length: 2049 # the model sees 2048 = 32 of the kernel's 64-token chunks
+  batch_size: 512 # sequences per optimizer step = 1,048,576 tokens
+  dff: 2144 # matched to dense h12's parameters (the recipe's header)
+  attention:
+    type: gdn2
+
+compile_blocks_full: true
+
+trainer:
+  gradient_accumulation_steps: 16 # micro-batch 32
+  mem_parallel_size: null # no banks
+  distributed: null
+  autocast_bf16: true
+  n_steps: 150 # the recipe has 3815
+  scheduler:
+    warmup_steps: 38
+  learning_rate: 8 # LR = 2^-8
+  count_token_updates: true
+  checkpoint:
+    requeue: false
+
+infrastructure:
+  slurm:
+    gres: gpu:hopper:1 # LEM's gres syntax
+    job-name: smoke_gdn2_h12
+    time: "0-01:00:00"
+    exclude: r16-11 # bad GPU (2026-11-06)
+  metric_logger:
+    project_name: nano-ame
+    name: smoke_gdn2_h12_lem
+    tags:
+      - gdn2
+      - h12
+      - gdn2_baseline
+      - smoke
+      - lem
