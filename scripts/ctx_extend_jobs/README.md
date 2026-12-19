@@ -1,0 +1,11 @@
+# Job scripts of documents/notes/context_extension.md
+
+Run from this machine or from LEM as noted; copies of the LEM-side ones live in
+`<D>/jobs/` (`<D>` = `/lustre/pd03/plgrid/plgllmefficont3/nano/$USER/ctx_extend`).
+
+| Script | Where | What |
+|---|---|---|
+| `submit_ctx.sh <config> [overrides]` | here, from the `ctx_extend` worktree | `run_exp.py` in two halves: the local half pushes the cemetery branch with no secrets in the environment and stops; the cluster half clones it on LEM and runs `sbatch exp.job` with the W&B key read from stdin. `CFG_DIR=standard` for a config outside `configs/ctx_extend/` |
+| `s2_submit.sh` | LEM | S2: zero-shot at 8k of the four h12 start exports, one job per model |
+| `s2_f61hxi18_resubmit.sh` | LEM | S2 for `f61hxi18` with LEM's FineWeb as the 2k set (its export names entropy's) |
+| `score_exports.sh <code dir name> <export>...` | LEM | one job per finished run: `eval_settings.py` as the run left the model, with `--holdout2k --probes` |
