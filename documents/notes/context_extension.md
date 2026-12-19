@@ -418,6 +418,8 @@ LEM GPU-hours, estimated from the 2k step times on LEM:
 | S7 | 4 runs, if triggered | 20 |
 | **Total** | | **67 without the conditional runs; at most about 140** |
 
+**Used, 2026-12-19 12:50:** 77.4 GPU-h. That is `sacct`'s elapsed time × GPUs over this plan's LEM jobs since 00:00, with the running S7 runs counted so far; three `gdn2_bench_*` jobs of another session are left out. By item: S5a 14.5; the h12 extensions 22.9 and the h16 extensions 17.2, the smoke runs and the running edge run included; S2 4.9; S5b 4.2, the start models' downstream included; the controls 2.3; S7 so far 5.0; scoring about 5; the three builds 1.2. Still to come: S7 about 13 more, S5c's last edge run about 3, S5d about 6.5, scoring about 3. That is about 103 in all without S6.
+
 Ask Maciej before the total passes **160 GPU-h**. CPU jobs (the builder, conversions) run on `plgrid-lem-cpu`.
 
 ## Rules for the agent
@@ -574,7 +576,8 @@ Table 1 at h16 (`context_tables.py settings`) picks **slopes rebuilt, τ as trai
 | S5c | | `ext8k_dense_abf_h16_lr8` | `pr5pexa1` | 6639730 | `s6i0dv6j` | 8 | base 500,000 | 2.20 | 2.7764 | done (46 min), scored (6640460) |
 | S5c | | `ext8k_dense_abf_h16_lr9` | `f38czlat` | 6640717 | `s6i0dv6j` | 9 | base 500,000 | 2.21 | 2.7471 | done (46 min), scored (6641017) |
 | S5c | | `ext8k_dense_abf_h16_lr10` (edge) | `4af24vvb` | 6641243 | `s6i0dv6j` | 10 | base 500,000 | 2.21 | 2.7373 | done (46 min; its node took 5 min to configure), scored (6641561) |
-| S5c | | `ext8k_ame_gqa_h16_lr11` (edge) | | 6641502 | `8qox0xs1` | 11 | rebuilt, τ as trained | | | running (started 12:43, after 18 min waiting for a 4-GPU node) |
+| S5c | | `ext8k_ame_gqa_h16_lr11` (edge) | `e5728hqp` | 6641502 | `8qox0xs1` | 11 | rebuilt, τ as trained | | | running (started 12:43, after 18 min waiting for a 4-GPU node) |
+| S5d | | `ctl2k_dense_h16_lr9` | | 6641604 | `s6i0dv6j` | 9 | plain RoPE, rows of 2,049 | | | submitted |
 | S4 | | `ctl2k_dense_h12_lr8` | `ppmc194y` | 6640716 | `mn4us9qy` | 8 | plain RoPE, rows of 2,049 | 3.47 | 3.0283 (2k) | done (1 h 6 min); step 1's loss 3.13, 3.27 at step 40 (the warmup to 2⁻⁸); scored (6641354 at 2k, 6641355 at 8k) |
 | S4 | | `ctl2k_ame_gqa_h12_lr9` | `lcjokehc` | 6640740 | `0tr5d8zk` | 9 | slopes and τ as trained, rows of 2,049 | 3.91 | 3.1289 (2k) | done (1 h 14 min); scored (6641478 at 2k, 6641479 at 8k) |
 | S5c | | `ext8k_ame_gqa_h16_lr9` | `zr5z6305` | 6640741 | `8qox0xs1` | 9 | rebuilt, τ as trained | 2.53 | 2.8799 | done (52 min), scored (6641352) |
@@ -614,10 +617,21 @@ Columns as R4, scored the same way. The start models are in R2 (S5b), with their
 |---|---|---:|---:|---:|---:|---|---:|---|---:|---:|---:|---:|
 | pr5pexa1 (dense ABF, 8) | L8193.rope-asis | 2.6445 [+2.6199, +2.6682] | +0.0758 [+0.0719, +0.0797] | +0.4555 [+0.4335, +0.4776] | 0.0257 | 2.795 / 2.693 / 2.720 / 2.708 / 2.674 | 2.8031 | 0.6327; 0.3241 | 7168 | 7168 | 256 | 8192 |
 | f38czlat (dense ABF, 9) | L8193.rope-asis | 2.6328 [+2.6086, +2.6561] | +0.0746 [+0.0707, +0.0784] | +0.4466 [+0.4251, +0.4684] | 0.0259 | 2.764 / 2.672 / 2.702 / 2.694 / 2.662 | 2.7696 | 0.6383; 0.3254 | 7168 | 7168 | 1024 | 8192 |
+| 4af24vvb (dense ABF, 10) | L8193.rope-asis | 2.6400 [+2.6164, +2.6630] | +0.0738 [+0.0699, +0.0776] | +0.4466 [+0.4253, +0.4684] | 0.0250 | 2.755 / 2.670 / 2.705 / 2.699 / 2.669 | 2.7547 | 0.6408; 0.3297 | 7168 | 7168 | 1024 | 8192 |
 | zr5z6305 (`gqa`, 9) | L8193.slopes-trained | 2.8350 [+2.8097, +2.8590] | +0.0182 [+0.0174, +0.0191] | +0.1188 [+0.1136, +0.1242] | 0.0054 | 2.843 / 2.790 / 2.849 / 2.862 / 2.853 | 2.8878 | 0.5981; 0.1977 | 2048 | 2048 | 256 | none |
 | 9g0f63zl (`gqa`, 10) | L8193.slopes-trained | 2.8340 [+2.8088, +2.8579] | +0.0169 [+0.0161, +0.0176] | +0.1085 [+0.1037, +0.1135] | 0.0050 | 2.823 / 2.778 / 2.840 / 2.857 / 2.850 | 2.8634 | 0.6013; 0.2098 | 2048 | 2048 | 256 | none |
 
 ### R6. 32k (S6)
+
+Table 5's trigger, 2026-12-19 13:15:
+
+| Condition | State | Numbers |
+|---|---|---|
+| (a) at h16, both families' extended models gain from context (CI excludes 0) | holds | dense ABF at 9 (`f38czlat`): +0.0746 [+0.0707, +0.0784]; `gqa` at 9 (`zr5z6305`) +0.0182 [+0.0174, +0.0191], at 10 (`9g0f63zl`) +0.0169 [+0.0161, +0.0176]; every h16 extension scored so far gains |
+| (b) at least 22,400 train windows of 32,769 tokens in one CPU job of at most 24 h | holds | 22,730 windows in 19 min (job 6639953, R0) |
+| (c) at least 100 held-out documents of 32,769 tokens or more | **fails** | 79 (R0) |
+
+Only (c) fails, so the plan asks Maciej whether to add an outside set of long documents for the 32k eval, PG-19's test split being the usual one. Asked on 2026-12-19 at 13:15. Without his yes, S6 is skipped on (c).
 
 ### R7. From scratch (S7)
 
@@ -648,6 +662,8 @@ Triggered at h12 by `gqa`'s R = 0.344 (Decisions log). Configs on `ctx_extend` (
 | 2026-12-19 | S5c | At h16, dense's 9 beats 8 at 8k, so 9 is on the edge of the h16 grid (8, 9), and the edge rule runs dense once more at 10 | `context_tables.py compare` `f38czlat` (9) − `pr5pexa1` (8): loss at 8k −0.0116 [−0.0127, −0.0107], at 2k −0.0335; gain −0.0012 [−0.0015, −0.0010] |
 | 2026-12-19 | S5c | At h16, `gqa`'s 10 has the lower loss at 8k than its 9, by 0.0010 with a CI that just excludes 0, so 10 is on the edge of the h16 grid (9, 10). The edge rule runs `gqa` once more at 11 | `context_tables.py compare` `9g0f63zl` (10) − `zr5z6305` (9): loss at 8k −0.0010 [−0.0019, −0.0001], at 2k −0.0244; gain −0.0014 [−0.0015, −0.0012], far copies −0.0103 |
 | 2026-12-19 | S4 | **h12 verdict (table 4): AME uses little of the 8k context.** `gqa` (9) against dense ABF (8), both extended: R = 0.344 [0.332, 0.355], below 0.5. Its far copies are 0.411 [0.395, 0.425] of dense's. AME's loss gap to dense grows from 0.108 at 2k to 0.193 at 8k, by +0.084 [+0.079, +0.090], which counts: AME falls further behind with context. At 2k neither extension costs beyond the band. AME: +0.0030 [+0.0019, +0.0041] against its start, +0.0048 [+0.0046, +0.0050] against its control. Dense: −0.0024 [−0.0035, −0.0013] against its start, −0.0006 [−0.0008, −0.0004] against its control. Downstream `fast`: AME 0.5513 (start 0.5528, control 0.5543), LAMBADA 0.146 (0.146, 0.153); dense 0.5797 (0.5780, 0.5789), LAMBADA 0.259 (0.242, 0.271). Probes: AME passes P1 to 1,024 and P2a to 2,048, dense both to 7,168; both pass P2b only at 256 and P3 nowhere. The controls show where the gains come from. AME's control (2k rows, scored at 8k with rebuilt slopes) gains 0.0188, 72% of its extension's, and the 8k rows add the rest: +0.0072 [+0.0069, +0.0076]. Dense's control loses 0.285 from context with ABF, so all of dense's gain comes from training on 8k rows | `context_tables.py compare`: A4 − D4; A4 − `lcjokehc` (8k); D4 − `ppmc194y` (8k); the 2k rows paired, by `compare` of code `845d8938` (a control's 2k file alone). Downstream from each export |
+| 2026-12-19 | S5c | **Dense's best LR at h16 is 9**: the edge run at 10 has the higher loss at 8k, so 9 is inside the grid (8, 9, 10), which ends. Dense's h16 LR band (9 and 10): 0.0008 in gain, 0.0000 in far copies. S5d's dense control runs at 9 | `context_tables.py compare` `4af24vvb` (10) − `f38czlat` (9): loss at 8k +0.0072 [+0.0061, +0.0084], at 2k −0.0149; gain −0.0008 [−0.0010, −0.0005]. Loss at 8k: 2.6445 (8), 2.6328 (9), 2.6400 (10) |
+| 2026-12-19 | S6 | S6's trigger: (a) and (b) hold, (c) fails (R6). Table 5 has Maciej decide this case, so he was asked whether to add PG-19's test split as the 32k eval set. Until he says yes, S6 does not start, and nothing in S5, S7 or S8 waits on it | R6 |
 | 2026-12-19 | S1 | K2 passes although its step 1 is 0.447 above `mn4us9qy`'s last loss, over the 0.3 line. The line was there to catch a broken load, which starts near 10. ABF changes every RoPE frequency before step 1, and the 8k rows are new to the model, so a jump is expected. The load is strict, and by step 30 the loss is at 3.06. S2's zero-shot of the base-500,000 model gives the same jump without any training | K2: 3.4375 at step 1, 3.11 at step 15, 3.0625 at step 30; `_strict_except_banks` |
 
 ### Log
@@ -686,4 +702,5 @@ Dated lines: what was submitted, what failed and why, what was re-run.
 - 2026-12-19 12:16: the `gqa` h12 control done (1 h 14 min); scored by 6641478 (2k) and 6641479 (8k). The dense control's two jobs took 5 and 3 min.
 - 2026-12-19 12:25: `zr5z6305` and `9g0f63zl` scored (23 min each). 12:26: S5c `gqa` h16 at 11 (edge), 6641502, from `cfedd862`.
 - 2026-12-19 12:38: the `gqa` h12 control scored (6641478, 6641479: 6 and 13 min). 12:43: dense h16 at 10 (`4af24vvb`) done (46 min), scored by 6641561; `gqa` h16 at 11 (6641502) started on the node it freed. `scripts/context_tables.py`'s `compare` now takes a control's 2k file alone (`845d8938`, shipped to `<D>/code/845d8938` for the tables; the eval jobs keep `a3eaef11`).
+- 2026-12-19 13:06: `4af24vvb` scored (6641561, 10 min after 17 min in the queue). 13:07: S5d: 6641604 (`ctl2k_dense_h16`, 9), from `6500bb62`.
 - 2026-12-19: the local CPU gate runs in the pixi env (torch 2.7.1, as pinned). The conda env first used has torch 2.9.0, under which two bit-for-bit tests fail on every branch, `ame_main` included: `test_ame_gates.py::test_without_gates_the_h4_model_is_the_pre_gate_model_bit_for_bit` and `test_dense_gates.py::…[qk_norm_shift]`.
