@@ -98,6 +98,13 @@ trainer:
       # The analysis export, the fp32 plain model, at export/<job id>/<task id>/.
       export_path: export
 
+# The trained model's scores on downstream tasks, the job's last step
+# (documents/notes/downstream_tasks.md), as in configs/standard. Added on
+# 2026-12-19, when this config reached ame_main: the runs named above ran
+# without it.
+downstream:
+  tasks: fast
+
 infrastructure:
   slurm:
     gres: gpu:hopper:1

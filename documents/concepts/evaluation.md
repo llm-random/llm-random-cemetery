@@ -50,8 +50,8 @@ is in [downstream_tasks.md](../notes/downstream_tasks.md).
   `sciq/0`, `blimp/0`, `arc_easy/5` and `sciq/5`. The number after the slash is how many solved
   examples come before each question. It takes about 3.5 minutes at h12; `downstream.tasks: null`
   turns it off. The twins of the standard configs in `configs/ame_kv/` and `configs/ame_bank_width/`
-  (merged 2026-12-19) were written before this existed and do not score themselves; score their runs
-  on demand.
+  do the same since they were merged (2026-12-19); their runs of 2026-12-16 and 12-17 did not, so
+  score those on demand.
 - **On demand:** any finished run, on all 18 tasks of the suite `full` or on chosen ones, by an
   evaluation job ([next section](#scoring-finished-runs)).
 - **What they can show:** a weakness the loss does not show, such as AME's 12 points behind dense on
