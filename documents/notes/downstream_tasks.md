@@ -36,6 +36,9 @@ python run_exp.py --config-path configs/downstream --config-name evaluate \
   'downstream.models=[ideas_cv/nano-ame/b4jgmwco,ideas_cv/nano-ame/m8iemgcw]'
 ```
 
+- This puts your W&B key into the clone's `exp.job`, which other LEM users can read.
+  [evaluation.md](../concepts/evaluation.md#submitting-without-leaving-your-wb-key-on-the-cluster)
+  submits the same job without it.
 - A model is a W&B run (`entity/project/run_id`, or its URL), or the full path of an export or a
   checkpoint on the cluster. A run that has no export yet gets one first.
 - The job has to run where the checkpoints are: `evaluate` is for LEM, `evaluate_entropy` for entropy.
