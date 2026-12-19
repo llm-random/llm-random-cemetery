@@ -365,7 +365,9 @@ def main():
     p.add_argument("--tree", required=True)
     p.add_argument("--label", required=True)
     p.add_argument("--out", required=True)
-    p.add_argument("--variants", default="all")
+    p.add_argument(
+        "--variants", default="all", help="comma-separated; timed at every shape"
+    )
     p.add_argument("--shapes", default="h12,h16")
     p.add_argument("--iters", type=int, default=30)
     p.add_argument("--rounds", type=int, default=2)
@@ -571,9 +573,11 @@ def main():
             del truth_layer, xt
             torch.compiler.reset()
             all_specs = specs()
+            # Every variant at h12, today's at h16; --variants names the ones to time at
+            # every shape.
             names = list(all_specs) if shape == "h12" else ["current"]
             if wanted:
-                names = [n for n in names if n in wanted]
+                names = [n for n in all_specs if n in wanted]
             for name in names:
                 row(shape, name, all_specs[name], rnd, truth)
             current = result["rows"].get(f"current|{shape}|r1")
