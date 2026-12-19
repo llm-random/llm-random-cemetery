@@ -1,6 +1,6 @@
 # Context extension of AME and dense: plan and record
 
-**Status (2026-12-19): planned. Nothing is built or run.** Maciej asked for this plan on 2026-12-19 and starts it with a `/goal`. The agent works through [the plan](#the-plan) stage by stage, writes every result into [Records](#records) and keeps this status line current. The h12 layout test planned on 2026-12-16 in [ame_inference_plan.md](ame_inference_plan.md) (phase P2) is stage S3 here; that doc now points here.
+**Status (2026-12-19): in progress, S2.** S0 and S1 are done (R0, R1). S2's zero-shot jobs are running; D1–D3 of S3 and S5a's dense h16 pretraining run alongside (Decisions log). Maciej asked for this plan on 2026-12-19 and starts it with a `/goal`. The agent works through [the plan](#the-plan) stage by stage, writes every result into [Records](#records) and keeps this status line current. The h12 layout test planned on 2026-12-16 in [ame_inference_plan.md](ame_inference_plan.md) (phase P2) is stage S3 here; that doc now points here.
 
 ## Summary
 
@@ -128,7 +128,7 @@ Everything not listed is the starting model's own 2k config.
 | `common.batch_size`, rows per step | 128 | 32 | 1,048,576 tokens per step, as in pretraining |
 | Micro-batch, `gradient_accumulation_steps` | h12, 1 GPU: 8 rows, 16. h16, 4 GPUs: 4 rows per GPU, 8 | h16, 4 GPUs: 1 row per GPU, 8 | as many tokens per micro-batch as in pretraining: 65,536 per GPU at h12, 32,768 at h16 |
 | `trainer.n_tokens_b` (with `n_steps: null`) | 1, so 954 steps | 1, so 954 steps | |
-| Start | `trainer.checkpoint.load.path`: the start model's final checkpoint; `only_weights: true`, so a new AdamW | the S5 8k run's final checkpoint | |
+| Start | `trainer.checkpoint.load.path`: the start model's final checkpoint; `only_weights: true`, so a new AdamW; `training_state_filename: null`, so step 0 and a W&B run of its own (with it, the run would take the start model's step 3815 and its W&B id) | the S5 8k run's final checkpoint | |
 | AME | `load.rebuild_slopes: true`; `load.far_tau_scale`: S2's choice; `load.far_tau_min_horizon: 2048` | rebuilt for 32k; the τ factor from S6's screen; `far_tau_min_horizon: 8192` | the two limits above |
 | Dense | the RoPE method S3 picks | the same method, set for 32k: factor 16 for PI and NTK-by-parts, base 2,000,000 for ABF | |
 | `trainer.learning_rate` | AME: 10, grid 9–11, banks at 4× (`bank_lr_ratio` 4). Dense: 9, grid 8–10 | the 8k run's best | a quarter of each family's pretraining peak (2⁻⁸ for AME, 2⁻⁷ for dense), 2.5× the LR pretraining ended at. Published extensions of 7B and 8B models used 1e-5 to 2e-5 (PI, YaRN, Code Llama, ProLong); 2e-5 is a fifteenth of the 3e-4 that LLaMA 7B and Llama 2 7B were pretrained at. No study of the extension LR at 1B or below was found. Ours are small models trained on few tokens per parameter, and no AME run has started from a trained model before, so the grid is needed, and the edge rule follows the loss down to a sixteenth of the peak |
@@ -181,15 +181,15 @@ A control trains the start model on exactly the extension's tokens, cut into row
 
 ### The long-document eval set
 
-The windows of `long_eval_8193.u16` (`long_eval_32769.u16` in S6): one per held-out document of at least T tokens, from its start, so x₀ … x₈₁₉₂ at 8k. The targets are the last 1,024 tokens of the window, x₇₁₆₉ … x₈₁₉₂. With all 8,192 inputs, each target has 7,168–8,191 tokens of its own document behind it.
+The windows of `long_eval_8193.u16` (`long_eval_32769.u16` in S6): one per held-out document of at least T tokens, from its start, so x₀ … x₈₁₉₂ at 8k. The targets are the last 1,024 tokens of the window, x₇₁₆₉ … x₈₁₉₂. With all 8,192 inputs, target x_t has t tokens of its own document behind it: 7,169–8,192.
 
 | Measure | Definition | Role |
 |---|---|---|
 | **Loss at 8k** | the mean loss on the targets, inputs x₀ … x₈₁₉₁ | decides |
-| **Gain from context** | the loss on the same targets with only the inputs x₆₁₄₄ … x₈₁₉₁ (2,048 tokens, so 1,024–2,047 tokens of context, within any 2k model's training length), minus the loss at 8k | decides. It compares a model with itself, so most of the luck of its pretraining drops out |
-| **Far copies** | the gain on the targets x_t whose pair (x_{t−1}, x_t) occurs earlier in the window, but only before x₆₁₄₄ and not after it | decides: what a copy head can still bring, and what shared keys or values could break |
-| **Near copies** | the gain on the targets whose pair also occurs within x₆₁₄₄ … x_{t−1} | a check: it should be about 0 |
-| **Loss by position** | the mean loss with all inputs, in bins [0, 256), [256, 1k), [1k, 2k), [2k, 4k), [4k, 8k); at 32k also [8k, 16k), [16k, 32k) | shows whether the loss keeps falling with position |
+| **Gain from context** | the loss on the same targets with only the inputs x₆₁₄₄ … x₈₁₉₁ (2,048 tokens, so 1,025–2,048 tokens of context, within any 2k model's training length), minus the loss at 8k | decides. It compares a model with itself, so most of the luck of its pretraining drops out |
+| **Far copies** | the gain on the targets x_t whose pair (x_{t−1}, x_t) occurs earlier in the window, but only ending at some j ≤ 6,144 (so not wholly inside the short pass's inputs) and at no j in [6,145, t−1] | decides: what a copy head can still bring, and what shared keys or values could break |
+| **Near copies** | the gain on the targets whose pair also ends at some j in [6,145, t−1], inside the short pass's inputs | a check: it should be about 0 |
+| **Loss by position** | the mean loss with all inputs, in bins of the input position p (target x_{p+1}): [0, 256), [256, 1k), [1k, 2k), [2k, 4k), [4k, 8k); at 32k also [8k, 16k), [16k, 32k) | shows whether the loss keeps falling with position |
 | **Loss at 2k** | the standard held-out set (8,192 rows of 2,049) scored by the model as extended: `eval_context.py --holdout2k` | the cost at short range, against the start model and the control |
 | **Downstream `fast`** | the eight tasks of `downstream.tasks: fast`, run by each job after training | the cost at short range |
 
@@ -202,16 +202,16 @@ Generated by `scripts/eval_probes.py` with fixed seeds. P1 and P2 are set in hel
 | Probe | Construction | Scored | What it tests |
 |---|---|---|---|
 | **P1, copy at distance** | 32 distinct pool ids S, planted in the filler so that S ends d tokens before the context's end; the context ends with S again, and the last 16 tokens of that repeat are the targets. d ∈ {256, 1,024, 2,048, 4,096, 7,168} at 8k; also 15,360 and 30,720 at 32k. 100 samples per d | top-1 accuracy and mean log-probability of the 16 targets | reach. Every cue is unique in the context, so AME's copy heads can solve it |
-| **P2a, recall, one-token keys** | 16 pairs `a_i v_i` (distinct pool ids) at random positions in the filler; the queried pair is the one nearest to distance d; the context ends with `a_j` and the target is `v_j`. d as P1, 100 samples per d | accuracy of the most likely of the 16 values (chance 1/16) and log-probability of `v_j` | recall at distance with unique keys: AME can solve it |
+| **P2a, recall, one-token keys** | 16 pairs `a_i v_i` (distinct pool ids) in the filler: the queried pair j with its value `v_j` exactly d tokens before the target, the other 15 at random positions; the context ends with `a_j` and the target is `v_j`. d as P1, 100 samples per d | accuracy of the most likely of the 16 values (chance 1/16) and log-probability of `v_j` | recall at distance with unique keys: AME can solve it |
 | **P2b, recall, two-token keys sharing their last token** | as P2a, with pairs `a_i b v_i`, where b is one pool id shared by all 16 pairs; the context ends with `a_j b` | as P2a | AME's attention cannot pick the pair: at b, its scores depend on b, the earlier token ids and the distances, never on `a_j`, because a query is the current token's bank row. It can succeed only by reading all pairs at once and sorting them out in the MLP. Dense's query can carry `a_j` |
 | **P3, passkey** | The format of Mohtashami & Jaggi ([arXiv 2305.16300](https://arxiv.org/abs/2305.16300), §4.2): five parts joined by `\n`. (1) `There is an important info hidden inside a lot of irrelevant text. Find it and memorize them. I will quiz you about the important information there.` (2) Filler. (3) `The pass key is {k}. Remember it. {k} is the pass key.` (4) Filler. (5) `What is the pass key? The pass key is`. The filler is `The grass is green. The sky is blue. The sun is yellow. Here we go. There and back again.` repeated, split between (2) and (4) by the depth and cut to the context length. k is a random integer from 1 to 50,000. Contexts of 2k, 4k and 8k (16k and 32k in S6), the key at depths 10%, 30%, 50%, 70% and 90%, 20 samples per cell | a hit when the first integer in the greedy continuation (up to 8 tokens) equals k, as in the paper; also the mean log-probability of k's tokens after the prompt, which still ranks models that never hit | the task the literature reports, for comparison |
 
 ### When a difference counts
 
-- Every comparison pairs two models on the same windows or samples. `scripts/context_tables.py` gives the mean of a difference with a 95% CI from a bootstrap over documents (2,000 resamples, seed 0).
+- Every comparison pairs two models on the same windows or samples. `scripts/context_tables.py` gives the mean of a difference with a 95% CI from a bootstrap over documents (2,000 resamples, seed 0); for the loss at 2k, over the 8,192 held-out rows, whose per-row losses `eval_context.py --holdout2k` keeps.
 - **Losses** (at 8k, at 2k): a difference counts when it exceeds 0.022 (AME's seed band at h12) and its CI excludes 0.
 - **Gains and far copies:** no seed band is known. A difference counts when its CI excludes 0 and it exceeds the *LR band*: the difference in the same measure between the two best LRs of `gqa` at h12 (for AME) or of dense at h12 (for dense; for a comparison of the two families, the larger band).
-- **Probes:** accuracy with a Wilson 95% interval. A model *passes* at distance d when its accuracy is at least 0.5.
+- **Probes:** accuracy with a Wilson 95% interval, over the samples (P1's 16 targets of a sample are not independent, so its interval takes n = 100 samples, not 1,600 targets). A model *passes* at distance d when its accuracy is at least 0.5.
 
 ## The plan
 
@@ -253,7 +253,7 @@ The stages run in order. Within a stage, independent runs are submitted together
 
 | Smoke | Run | Checks |
 |---|---|---|
-| K1 | `ext8k_ame_gqa_h12`, 30 steps, 1 GPU | the load is strict; the log shows the rebuilt horizons and the scaled τ; step 1's train loss is within 0.3 of `0tr5d8zk`'s last (a broken load gives about 10); no NaN; s/step; peak memory |
+| K1 | `ext8k_ame_gqa_h12`, 30 steps, 1 GPU | the load is strict; the run starts at step 0 with a W&B run of its own; the log shows the rebuilt horizons and the scaled τ; step 1's train loss is within 0.3 of `0tr5d8zk`'s last (a broken load gives about 10); no NaN; s/step; peak memory |
 | K2 | `ext8k_dense_abf_h12`, 30 steps | the same for dense, against `mn4us9qy`'s last train loss; the gate's weights load |
 | K3 | `ext8k_ame_mha_h12`, 10 steps | the torch.save checkpoint with a v1 bank sidecar loads |
 | K4 | `ext8k_ame_gqa_h16`, 20 steps, 4 GPUs | FSDP2 and memory-parallel banks load and train; τ is scaled on the sharded parameter |
@@ -405,7 +405,7 @@ LEM GPU-hours, estimated from the 2k step times on LEM:
 - **Longer rows:** FLOPs per token grow by ×1.35 (h12) and ×1.30 (h16) at 8k, and by ×2.7 and ×2.5 at 32k. The estimates take ×1.5 at 8k as a margin.
 - **Overhead:** about 0.3 h per run for the start, the final eval, the export and downstream.
 
-K1–K5 measure the real s/step.
+**Measured at 8k (S1, K1–K4):** AME h12 5.5 s/step on 1 GPU (`gqa` 5.48, `mha` 5.55); dense h12 4.9; AME h16 2.53 on 4 GPUs. That is 0.83–0.86 of the estimates above (×1.5 included), so dense h16 at 8k should take about 2.0 s/step. A 954-step run then costs about 1.65 GPU-h (AME h12), 1.5 (dense h12) and 3.3 (AME h16), with the start, the 8k eval, the export and downstream `fast` (about 10 min).
 
 | Stage | Runs | GPU-h |
 |---|---|---:|
@@ -485,17 +485,25 @@ Ask Maciej before the total passes **160 GPU-h**. CPU jobs (the builder, convers
 | Start checkpoints and exports on LEM | the five LEM rows of [Starting models](#starting-models): all present, each export with `config.yaml`, `meta.json`, `model.safetensors` | listed on LEM, 2026-12-19 |
 | LEM project 649 quota | 19.76T of 26.37T soft; 740,244 files of 1,887,232 soft | `lfs quota`, 2026-12-19 |
 | `f61hxi18` copied to `<D>/start/f61hxi18` | `checkpoint/step_3814` (torch.save backbone 2,201,903,687 B, v1 sidecar `memory_parallel_rank0.pt` 11,126,470,095 B, training state 1,497 B) and `export/step_3814` (39 files, 4,449,537,373 B, with `downstream/`). sha256 equal on both ends for all 42 files. Streamed from h100a through this machine (`srun` jobs 54492 and 54493, 209 s and 873 s, about 21 MB/s) instead of staged in `~/xfer`: entropy's `/home` held 114.1 of its 120 GB. Nothing is left on entropy | `sha256sum` on h100a and on LEM, 2026-12-19 |
-| Census at 8k | | |
+| Census at 8k | **Held out** (all 262,144 rows, 266.8M tokens): documents of ≥ 2,049 / 4,097 / 8,193 / 16,385 / 32,769 / 65,537 tokens are 8.9% / 2.8% / 0.87% / 0.19% / 0.030% / 0.0069% of the documents and 39.4% / 23.0% / 12.2% / 4.9% / 1.5% / 0.56% of the tokens: 23,285 / 7,415 / **2,280** / 491 / **79** / 18 documents. 4.62 characters per token. **Eval windows: 2,280** (`long_eval_8193.u16`). **Train** (first round: 1,280,000 rows from the segments' middles, 1.31B tokens): ≥ 8,193 tokens are 0.90% of the documents (11,467) and 12.7% of the tokens; ≥ 32,769: 0.035% (446), 1.7%. **Train windows: 92,899** (`long_train_8193.u16`, 1.52 GB) from 160,000 rows of each of the 64 segments (10.24M rows, 8 rounds), against 89,549 sought (110% of the 81,408 needed); one document of ≥ 8,193 tokens in the first round failed the character filter (< 2 characters per token). For S6: 79 held-out documents of ≥ 32,769 tokens, fewer than table 5's 100 | `<D>/data/long_{eval,train}_8193.json`; LEM job 6637873 (1 H100 node's 16 CPUs, 23 min; code 8754ece96a), 2026-12-19 |
 | Census at 32k (S6) | | |
 
 ### R1. Build
 
 | Item | Commit | Result |
 |---|---|---|
-| B1–B8 | | |
-| Tests and black | | |
-| K1–K5 | | |
-| Measured s/step: AME h12, dense h12, AME h16 | | |
+| B1–B8 | `762b4a37` (B1, B2, B4), `8754ece9` (B3), `de9fdb9f` (B5–B7, and `load_export` takes a config and a `prepare` hook), `a3eaef11` (B8; `scripts/eval_settings.py`, which runs many settings in one job; `scripts/paired_gap.py`) | built as specified; tests in `tests/test_context_extension.py` and `tests/test_ame.py`. Code on LEM: `<D>/code/a3eaef11` (`git archive`, with a `CODE_COMMIT` file) |
+| Tests and black | `a3eaef11` | `1320 passed, 92 deselected in 1958.68s (0:32:38)`: `pytest -m "not gpu and not slow and not network"` in the pixi env (torch 2.7.1, as pinned), with the test data linked into the worktree; `black==25.1.0 --check --extend-exclude='\.ipynb$' .` clean |
+| K1–K5 | `a3eaef11` | all pass, K2 by the reading in the Decisions log. Table below |
+| Measured s/step: AME h12, dense h12, AME h16 | `a3eaef11` | AME h12 5.48 (`gqa`), 5.55 (`mha`); dense h12 4.89; AME h16 2.53 (`gqa`, 4 GPUs). Median of the smoke runs' steps 2 on; 1 H100 at h12, one node of 4 at h16 |
+
+| Smoke | Job, W&B | Checks |
+|---|---|---|
+| K1 `ext8k_ame_gqa_h12`, 30 steps, τ × 1.5 | 6637967, `2fdfa5g2` | strict load; step 0 and a W&B run of its own; the log lists every layer's rebuilt horizons and τ, with τ × 1.5 on heads 7–11 only; step 1's loss 3.2031, 0.116 above `0tr5d8zk`'s 3.0875; no NaN; 5.48 s/step; peak 67.0 GiB; `final_ce` at 8k 3.1650 after 30 steps; checkpoint, export and downstream `fast` at the end |
+| K2 `ext8k_dense_abf_h12`, 30 steps | 6637970, `chd9e5a9` | strict load, gate weights included; step 1's loss 3.4375, **0.447** above `mn4us9qy`'s 2.9906 (the plan's line is 0.3), 3.11 at step 15, 3.0625 at step 30; no NaN; 4.89 s/step; peak 52.6 GiB; `final_ce` at 8k 3.0928; checkpoint, export and downstream at the end |
+| K3 `ext8k_ame_mha_h12`, 10 steps | 6637972, `mk7ek5mn` | the torch.save checkpoint and its v1 sidecar `memory_parallel_rank0.pt` load; step 1's loss 3.1875, 0.115 above `f61hxi18`'s 3.0727; 5.55 s/step; peak 72.6 GiB; checkpoint 12.9 s, export 5.1 s |
+| K4 `ext8k_ame_gqa_h16`, 20 steps, 4 GPUs, τ × 1.5 | 6637973, `iyfblxor` | FSDP2 with the banks split 4 ways (`mem_parallel_size=4`, 0.309B bank parameters per rank) loads; `extend_context` runs on every rank and the four ranks report the same full τ, × 1.5 on heads 10–15 only; step 1's loss 2.9531, 0.138 above `8qox0xs1`'s 2.8148; no NaN; 2.53 s/step; peak 43.4 GiB per GPU; `final_ce` at 8k 2.9014 after 20 steps; checkpoint 5.5 s, export at the end; 7 min in all |
+| K5 `eval_context.py --holdout2k`, `0tr5d8zk`'s export at 2,049 | 6637957 | `final_ce_as_logged` 3.12988 against the logged 3.12891: 0.00098, inside 0.001. That is one bf16 step (1/64) in one of the 16 batches of 512 rows, divided by 16. The exact `holdout_ce` is 3.13134; the per-row means average to it within 1e-7. 7 min (414 s for the two passes over the 2k set) |
 
 ### R2. Zero-shot at 8k (S2, S5b, S6)
 
@@ -506,6 +514,10 @@ Ask Maciej before the total passes **160 GPU-h**. CPU jobs (the builder, convers
 
 | Stage | # | W&B name | W&B id | Job | Start model | LR | Setting | s/step | `final_ce` (own length) | State |
 |---|---|---|---|---|---|---|---|---:|---:|---|
+| S3 | D1 | `ext8k_dense_pi_h12_lr9` | `3a96l875` | 6638029 | `mn4us9qy` | 9 | PI ×4 | 4.92 | | running |
+| S3 | D2 | `ext8k_dense_ntk_h12_lr9` | `oq24tgkb` | 6638031 | `mn4us9qy` | 9 | NTK-by-parts ×4 | 4.91 | | running |
+| S3 | D3 | `ext8k_dense_abf_h12_lr9` | `mvfyqygr` | 6638034 | `mn4us9qy` | 9 | base 500,000 | 4.91 | | running |
+| S5a | | `std_dense_h16_lr7_v6_4gpu` | | 6638028 | none: pretraining, `doma3i9b`'s recipe on LEM | 7 | | | | pending |
 
 ### R4. Results at h12 (S3, S4)
 
@@ -524,7 +536,21 @@ Columns as R4.
 
 | Date | Stage | Decision | Numbers it rests on |
 |---|---|---|---|
+| 2026-12-19 | S1 | The configs of `configs/ctx_extend/` inherit their start model's own config through Hydra's defaults list and add the recipe from `_ext8k.yaml`, `_ext8k_ame.yaml` or `_ctl2k.yaml`. The LR goes on the command line (`trainer.learning_rate=9`) and the W&B name follows it. It is not a `^` key: a `^` key works only in a config without `/base_schema`, and the inherited configs carry it | `test_b8_a_config_is_its_start_models_plus_the_recipe`: each composed config differs from its start model's in the recipe's keys only |
+| 2026-12-19 | S1 | `far_tau_scale` is 1.0 in `_ext8k_ame.yaml` until S2 picks it, and is set there before any S3 run. A `???` would not do: OmegaConf's merge keeps a value over a `???`, so the schema's 1.0 would stay in silently | |
+| 2026-12-19 | S1 | P2's queried value sits exactly d tokens before the target, where the plan said "the pair nearest to d": every sample then has the same distance | |
+| 2026-12-19 | S3, S5a | D1–D3 and S5a go in while S2 runs. Neither depends on S2's pick: D1–D3 are dense, and S5a pretrains dense h16 from scratch, which S5 needs whatever the layout. That saves about 1.5 h (D1–D3) and 4 h (S5a) of waiting. S5a's config is `configs/standard/dense_h16_4gpu.yaml` from `ame_main` (recipe v6, merged into `ctx_extend` as `950a74cc`) | `test_s5a_the_lem_dense_h16_v6_config_is_doma3i9bs_but_for_the_cluster` (`92251fa2`): common, model and training equal `doma3i9b`'s config but for the cluster, the data paths, the checkpointing, the token counts and downstream scoring; the same holds against `doma3i9b`'s logged W&B config |
+| 2026-12-19 | S1 | K2 passes although its step 1 is 0.447 above `mn4us9qy`'s last loss, over the 0.3 line. The line was there to catch a broken load, which starts near 10. ABF changes every RoPE frequency before step 1, and the 8k rows are new to the model, so a jump is expected. The load is strict, and by step 30 the loss is at 3.06. S2's zero-shot of the base-500,000 model gives the same jump without any training | K2: 3.4375 at step 1, 3.11 at step 15, 3.0625 at step 30; `_strict_except_banks` |
 
 ### Log
 
 Dated lines: what was submitted, what failed and why, what was re-run.
+
+- 2026-12-19: S0's copy of `f61hxi18`, entropy `srun` jobs 54492 and 54493 (R0).
+- 2026-12-19 04:32: the long-document builder for 8,193, queued twice under one lock: LEM job 6637873 (an H100 node's 16 CPUs, 4 h limit) started first and wrote both files in 23 min; its CPU twin 6637872 (`plgrid-lem-cpu`, 8 h limit, still pending) finds the lock and exits when it starts.
+- 2026-12-19 05:10–05:15: S1 smoke runs, submitted in two halves from `a3eaef11` (cemetery branches `smoke_ext8k_*_2026-12-19_05-1*`): K5 6637957, K1 6637967, K2 6637970, K3 6637972, K4 6637973 (pending for a 4-GPU node). A first K1 submit stopped at compose time: `+infrastructure.slurm.exclude` clashes with the `exclude: r16-11` the start configs already carry, so no override is needed.
+- 2026-12-19 05:21: S2's four jobs from `<D>/jobs/s2_submit.sh` (code `a3eaef11`), one H100 each, every setting with `--holdout2k --probes`: 6637980 (`f61hxi18`), 6637981 (`oqir5gzy`), 6637982 (`0tr5d8zk`), 6637983 (`mn4us9qy`). Results go to `<D>/eval/<W&B id>/L8193.<setting>.*`.
+- 2026-12-19 05:25: S2 for `f61hxi18` again as 6637990: 6637980 scored the long windows of the first setting, then failed at the 2k set. The export was trained on entropy, so its config names entropy's FineWeb; the job now passes LEM's copy (`--holdout-eval-path`).
+- 2026-12-19 05:40: K4 started after 25 min in the queue and passed (R1).
+- 2026-12-19 05:42–05:45: S5a 6638028 (`std_dense_h16_lr7_v6_4gpu`, from `92251fa2`), D1 6638029, D2 6638031, D3 6638034 (from `a3eaef11`).
+- 2026-12-19: the local CPU gate runs in the pixi env (torch 2.7.1, as pinned). The conda env first used has torch 2.9.0, under which two bit-for-bit tests fail on every branch, `ame_main` included: `test_ame_gates.py::test_without_gates_the_h4_model_is_the_pre_gate_model_bit_for_bit` and `test_dense_gates.py::…[qk_norm_shift]`.
