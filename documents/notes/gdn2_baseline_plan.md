@@ -1,6 +1,6 @@
 # GDN-2 baseline for AME: plan
 
-**Status (2026-12-18): this plan is done. GDN-2 is built on branch `gdn2_baseline` (`0642aac2`), not merged and not pushed.** The layer, its options, the configs of three layouts and the tests are there ([records](#records)). All five smokes passed ([table D](#validation)), at h12 on one H100 (alone and mixed with dense or AME layers) and at h16 on four. On the same H100s a step takes 1.5 to 1.7 times as long as a dense step, though it needs 12 to 19% fewer FLOPs ([step 9](#records)); a whole h16 run on four H100s would take about 5.5 hours. No learning rate is tuned and no full run has been made; what comes next, each on Maciej's go, is in [after this plan](#after-this-plan).
+**Status (2026-12-18): this plan is done. GDN-2 is built on branch `gdn2_baseline` (`0642aac2`), not merged and not pushed.** The layer, its options, the configs of three layouts and the tests are there ([records](#records)). All five smokes passed ([table D](#validation)), at h12 on one H100 (alone and mixed with dense or AME layers) and at h16 on four. On the same H100s a step takes 1.5 to 1.7 times as long as a dense step, though it needs 12 to 19% fewer FLOPs ([step 9](#records)); a whole h16 run on four H100s would take about 5.5 hours. No learning rate is tuned and no full run has been made; what comes next, each on Maciej's go, is in [after this plan](#after-this-plan). **12-19:** [raising pure GDN-2's MFU](#raising-pure-gdn-2s-mfu) was measured on one LEM H100. Four changes in `gdn2.py` on today's stack would take h12 from 17.8% to 19.8% MFU and h16 from 20.2% to 22.4%; beyond that, the lever is fla's kernel.
 
 AME needs a baseline from the sub-quadratic family it competes with. This plan builds Gated DeltaNet-2 (GDN-2; Hatamizadeh, Choi, Kautz, arXiv 2605.22791) as an attention type of the H-balanced model, alone and mixed with dense or AME layers, and tests it on the CPU and on GPUs. The training runs and the comparison come after it ([after this plan](#after-this-plan)).
 
@@ -469,6 +469,132 @@ Each item needs Maciej's go.
 2. **The runs.** The LR grid at h12 for the three layouts (n = 7, 8, 9, one step further when the best is on an edge), then h16. Which cluster, and whether the partners are rerun there: today dense h12's best (2^-7) is on LEM, gated AME's (2^-8) on entropy, and the standard AME v5 runs have not run. The h12 grid is nine runs of 5 to 6 hours on one GPU, about 50 GPU-hours; one h16 run takes about 5.5 hours on four H100s at the smokes' speed, or about 21 on one (estimated). Each start compiles for about 2.5 minutes, on every GPU of the job. Compiled kernels kept between jobs would save most of that, but they have to be copied into each rank's own folder first, because ranks that share one race (`isolate_triton_cache`).
 3. **The cost model.** GDN-2 rows in `documents/concepts/ame-model.md` and `documents/scripts/h_balanced_flops.ipynb`: decode cost per token is flat in context length.
 4. **The evaluation phases** of `ame_inference_plan.md` (loss by token frequency and position, long context) on GDN-2 exports.
+5. **Raise pure GDN-2's MFU** by [route A](#raising-pure-gdn-2s-mfu): four changes in `gdn2.py`, the GPU tests and one smoke. Done before the runs, it makes the h12 grid about 10% cheaper.
+
+## Raising pure GDN-2's MFU
+
+**Status (2026-12-19): measured on one LEM H100. Nothing in `src/` has changed yet.**
+- **Code only (route A):** four changes to `gdn2.py` on today's stack would take pure GDN-2 from 17.8% to 19.8% MFU at h12, and from 20.2% to 22.4% at h16.
+- **Newest stack (route D):** the newest torch, Triton and fla, with the same changes and fla's Gluon convolution, would reach 21.5% and 24.2%.
+- **JAX kernel swap (route E):** jax-linear-attention's kernel in place of fla's, with nothing else changed, would reach 21.7% and 24.2%.
+
+The kernel is the lever. fla's kernel takes 12.7 ms of the layer's 22.1 ms, while jax-linear-attention computes the same function in 7.4 ms. Maciej, 12-19: "below 20% MFU is quite low"; test every option, precisely, on LEM.
+
+### Routes
+
+Each MFU is projected onto the smokes' measured steps (5.32 s at h12 on one H100, 2.45 s at h16 on four), using the measured change per layer call.
+- "Layer" is the compiled GDN-2 layer, forward and backward, at h12 (h16 after the slash), timed on the same GPU as today's.
+- 1.000 is today's layer: 22.1 ms on LEM's H100, where dense v3's layer takes 6.5 ms.
+
+| | Route | Layer vs today | MFU h12 / h16 | What it takes |
+|---|---|---|---|---|
+| 0 | today: torch 2.7.1, Triton 3.3.1, fla 0.6.1 | 1.000 | 17.8 / 20.2% | – |
+| **A** | **today's stack, four changes in `gdn2.py`**: (1) fla keeps its forward tensors (`disable_recompute`); (2) fla computes the decay from W_f2 W_f1 x itself (`gate_in`); (3) every projection of x as one matmul (`fused_in`); (4) fla's fused RMSNorm and output gate (`normgate`) | **0.855 / 0.855** | **19.8 / 22.4%** | +7.9 GiB per GPU at h12 and +7.0 at h16 (the smokes peaked at 59.2 and 41.6 GiB on 80 GB cards); the GPU tests and one smoke |
+| B | the newest stack (torch 2.16, Triton 3.9, fla 0.6.2), nothing else | 0.926 / 0.929 | 18.8 / 21.2% | a new environment for the whole repo |
+| C | B + A + `l2out`, `fused_qkv`, `max-autotune` (each pays only on B) | 0.832 / – | 20.2% / – | B |
+| D | C + fla's Gluon convolution | 0.755 / 0.764 | 21.5 / 24.2% | B, plus running Gluon despite fla's refusal under `torch.distributed`, which nano always initializes (not tried under torchrun) |
+| E | jax-linear-attention's kernel in place of fla's, nothing else | kernel only: 0.582 / 0.598 | 21.7 / 24.2% | the JAX kernel inside a torch step (DLPack), or a port to Triton; neither tried |
+
+A's set was timed together with two changes that add nothing: causal-conv1d's convolution (`mix`) and `max-autotune`. Taking either out moves it by +0.08 and −0.06 ms.
+
+**Recommendation: route A now.** It needs no environment change and gains 2.0 points at h12 and 2.2 at h16.
+- B to D need the whole repo on torch 2.16 and buy at most 1.7 more points at h12.
+- E alone gains as much as D and touches only the kernel call. With A's two changes outside the kernel (`fused_in`, `normgate`), it would give roughly 22.5% at h12 and 25% at h16 (an estimate, not measured together).
+- Against dense on the same stack, D reaches 0.57 of dense's MFU at h12 and 0.59 at h16, close to jax-linear-attention's 0.60. Most of the gap to its 33.7% is the dense baseline: its dense model runs at about 56% (33.7 / 0.60) at 1.3B, ours at 37.5% (h12) and about 41% (h16).
+
+### Every option
+
+All times are in ms, forward and backward, the median of 30 calls after an L2 flush, at h12 on one LEM H100.
+- **Kernel:** fla's `chunk_gdn2` alone. Today: 12.70.
+- **Layer, alone:** one change to today's layer. Today's stack (t27): 22.14. Newest stack (t216): 20.54.
+- **Adds to the best set:** the best set without the change, minus the best set (t27 best 18.94, t216 best 16.75).
+- The runs used three nodes, and each ratio is taken within one node. On today's path the nodes agree within 0.4%: kernel 12.70 and 12.75 ms, layer 22.14 and 22.19.
+
+| Option | Kernel | Layer alone, t27 / t216 | Adds to the best set, t27 / t216 | Verdict |
+|---|---|---|---|---|
+| fla 0.6.2 instead of 0.6.1 | 12.66 | – | – | no gain |
+| torch 2.16 + Triton 3.9 (fla 0.6.1) | 11.16; with fla 0.6.2, `l2out` and `disable_recompute`: 9.82 | – / 20.54 | – | B. Triton 3.9 compiles fla's two backward kernels faster: `dqkg` 4.13 → 3.60, `bwd_intra` 3.49 → 2.51 |
+| `disable_recompute` | 11.88 | 21.37 / 19.76 | 0.93 / 0.94 | A |
+| `use_gate_in_kernel` | 12.89 † | 21.69 / 20.11 | 0.46 / 0.61 | A |
+| q and k normalized before the call (`l2out`) | 12.17; with `disable_recompute` 11.40 | 22.12 / 20.13 | not in the set / 0.56 | C |
+| `state_v_first` | 12.72 | 22.23 / 20.71 | – | no gain |
+| `safe_gate` (clamps g at −5: another function) | 11.04 | – | – | not usable |
+| `FLA_USE_FAST_OPS=1` | 12.67; t216: 11.15 | – | – | no effect (without it on that GPU: t216 11.08) |
+| `FLA_USE_TMA=1` | 12.71; t216: 11.10 | – | – | no effect |
+| Triton 3.9 with all of fla's 8-warp variants / the two left out as today | 11.08 / 11.11 | – | – | no difference |
+| every projection of x as one matmul (`fused_in`) | – | 20.94 / 19.32 | 0.61 / 0.06 | A |
+| fla's `FusedRMSNormGated` (`normgate`) | – | 21.93 / 20.39 | 0.14 / 0.14 | A |
+| q, k, v as one projection and one convolution (`fused_qkv`) | – | 25.42 / 20.43 | not in the set / 0.75 | C |
+| `max-autotune-no-cudagraphs` | – | 21.54 / 20.18 | −0.06 / 0.20 | C |
+| convolution: fla's Triton | – | 22.31 / 20.41 | – | no gain |
+| convolution: causal-conv1d's CUDA kernels via fla (`cuda`, `mix`) | – | 21.61, 21.51 / – ‡ | 0.08 / – | not worth the package |
+| convolution: fla's Gluon | – | – / 19.70 | – / 1.71 | D |
+| convolution: `F.conv1d` | – | 27.11 / 23.57 | – | slower |
+| the kernel call traced by the compiler | – | 22.15 / 20.53 | – | no gain |
+| jax-linear-attention 0.2.0, normalization in the kernel | 7.39 (h16: 4.98) | – | – | E |
+| cuDNN `gated_delta_net_v2` (frontend 1.35.1) | refused: "requires SM100 / SM103 / SM107 (found 90)" | – | – | Blackwell only |
+
+† With `use_gate_in_kernel` the kernel computes the decay itself. The other kernel rows get g precomputed for free, so it looks slower alone; in the layer it is faster.
+‡ causal-conv1d was installed only for today's stack, from its prebuilt wheel for torch 2.7.
+
+Checks:
+- Every kernel option set matches the token loop of `src/core/gdn2.py` in fp64, as closely as fla's own base set: 2.9e-3 for the fp32 inputs' gradients (`safe_gate`: 3.1e-3) and 3.8e-3 for the bf16 output.
+- Every layer variant matches today's layer on the same input and weights: output, input gradient and weight gradients within 6.9e-3.
+- jax-linear-attention's token loop matches ours to 1.4e-7 in fp64, and its kernel matches that loop to 3.6e-3 (worst gradient 5.7e-3).
+- In the per-kernel profile, a change never moves a kernel it does not touch. `disable_recompute` halves the per-call time of the two forward kernels the backward reruns: `gdn2_fwd_wy` 0.98 → 0.53 and `gdr_fwd_h` 0.65 → 0.32.
+
+### Where a step goes, and what others get
+
+At h12 on one H100 (entropy), a pure GDN-2 step takes 5.32 s and a dense step 3.09 s. The step-8 profile, times the 192 layer calls per step:
+- fla's kernel: 2.30 s (43% of the step), at about 1% MFU;
+- the convolutions: 0.60 s (11%);
+- the projections: 0.84 s (16%), at 35.5%;
+- the rest: 1.58 s (30%), at 39.5%.
+
+| Source | Model, one H100 | MFU | GDN-2 / dense, same stack |
+|---|---|---|---|
+| jax-linear-attention 0.2.0 (JAX, its own Pallas Mosaic GPU kernels) | pure GDN-2 1.3B | 33.7% bf16 | 0.60 |
+| GDN-2 paper, Fig. 2 (its own Triton kernels) | 1:1 hybrid with 2K sliding-window attention, 1.3B | ~30% (my conversion of 38.0K tokens/s) | – |
+| flame (fla's trainer), run by jax-linear-attention | KDA / GDN-1 / transformer, 1.3B | 22.0 / 25.3 / 48.9% | 0.45 / 0.52 / – |
+| ours today | pure GDN-2, h12 / h16 | 17.8 / 20.2% | 0.47 / 0.50 |
+
+Nobody publishes pure GDN-2 trained with PyTorch and fla. cuDNN's GDN-2 and Flash-GDN2 (arXiv 2612.14177) run on Blackwell only.
+
+### Findings beyond the timings
+
+- **fla's Gluon convolution never runs in training.** Its availability check returns False whenever `torch.distributed` is initialized, and `main.py`'s `distributed_setup()` initializes it even on one GPU. fla then falls back to its Triton convolution without a word. fla gives no reason (likely a blanket guard for context parallelism, which we do not use).
+- **With Triton ≥ 3.4, fla writes its autotuning to disk** (`FLA_CACHE_RESULTS`, on by default). The key leaves out batch, length and heads, so a run whose Triton cache already holds a test's tuning reuses it. In the bench, tuning at the check case first made `dqkg` 4.5% slower on the same GPU (4.32 vs 4.13 ms), and the whole kernel 1.0% slower. Triton 3.3.1 (today's) tunes in memory only. On a newer stack, GDN-2 runs should set `FLA_CACHE_RESULTS=0`.
+- **`disable_recompute` keeps six more tensors per layer.** w, u, q·g, k·g and v_new are [B, T, H, 128] in bf16, and the state h is [B, T/64, H, 128, 128]. That is 0.66 GiB per layer and micro-batch at h12: 7.9 GiB over 12 layers, and 7.0 GiB at h16 over 16 layers on four GPUs. nano has no activation checkpointing, so all of it stays until the backward.
+- **LEM's H100 (94 GB, 700 W) is not entropy's (80 GB HBM3).** Today's h12 layer takes 22.1 ms on LEM's and 19.5 on entropy's (step 8); dense v3's takes 6.5 and 6.3. Every comparison here is therefore within one GPU, and projections use ratios. Entropy jobs 54488 and 54489, still queued, would repeat the kernel and layer benches on entropy's H100.
+- **Noise:**
+  - three fresh processes timed today's kernel within ±0.3%;
+  - two rounds in one process: 12.70 and 12.70 ms;
+  - no drift: today's kernel, timed again at the end of the 76-minute kernel job, took 12.75 ms, within 0.6% of the same GPU's earlier runs tuned the same way (12.67-12.71).
+
+### Method
+
+- **Timing:** each call is timed with CUDA events after an L2 flush, taking the median of 30 after warm-up. Every row is timed twice in one process.
+- **Tuning:** fla's kernels are tuned at each shape, as a training process tunes at its first step, and every row records the config each tuned kernel ran with.
+- **The best set:** every change faster alone by more than 0.5% and by twice today's p10-p90 spread, all together. At h12, the set is also timed without each change.
+- **Projection:** the measured step plus calls × entropy's per-call time × (ratio − 1). At h12 that is 192 calls of 19.5 ms per layer (12.0 per kernel). At h16 it is 128 calls per GPU, scaled by the bench's own h16/h12 ratio.
+- **Environments:**
+  - today's: the nano pixi environment;
+  - the newest: a scratch venv with torch 2.16.0+cu132 and Triton 3.9.0;
+  - JAX: JAX 0.11.2 with jax-linear-attention 0.2.0;
+  - fla 0.6.1 and 0.6.2 each in a hash-pinned folder.
+- **Not tested:**
+  - Flash-GDN2 (no code; B200);
+  - fla's intra-card context parallelism (inference);
+  - `FLA_TRIL_PRECISION` and the TileLang backend (not on GDN-2's path);
+  - other chunk sizes (the kernel requires 64);
+  - causal-conv1d on torch 2.16;
+  - Gluon under torchrun;
+  - the JAX kernel inside a torch step.
+- **Jobs:**
+  - LEM 6637792 (kernel), 6637793 (JAX, cuDNN, layers, cross-check) and 6637889 (the follow-up, after the scripts were changed to tune at each shape), on one H100 each: 2.4 H100-hours;
+  - entropy dry runs 54486 (no GPU), 54487 and 54494 (RTX 4090): 0.8 GPU-hours.
+- **Scripts:** `scripts/gdn2_bench_{kernel,layer,jax,cudnn,report}.py` on `gdn2_baseline`. `gdn2_bench_report.py <results folder>` prints every table above, with each row's projection.
+- **Results:** `/lustre/pd03/plgrid/plgllmefficont3/nano/plgmstefaniak/gdn2_bench/`, in `results` (the first two jobs) and `results2` (the follow-up, whose numbers this section quotes for today's stack), each with its step list and logs.
 
 ## The goal command
 
