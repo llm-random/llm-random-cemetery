@@ -11,3 +11,4 @@ Run from this machine or from LEM as noted; copies of the LEM-side ones live in
 | `score_exports.sh <code dir name> <export>...` | LEM | one job per finished run: `eval_settings.py` as the run left the model, with `--holdout2k --probes` |
 | `score_controls.sh <code dir name> "<setting>" <export>...` | LEM | the controls: their own 2k loss as trained, and 8k zero-shot with the family's start setting, with the probes; two jobs per control |
 | `s5b_ame_submit.sh [code dir name]` | LEM | S5b, AME: zero-shot at 8k of the h16 `gqa` and `gqka` start exports, S2's five settings |
+| `s5b_dense_submit.sh [code dir name]` | LEM | S5b, dense: zero-shot at 8k of S5a's `s6i0dv6j`, plain RoPE and ABF |
