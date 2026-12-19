@@ -484,7 +484,7 @@ Ask Maciej before the total passes **160 GPU-h**. CPU jobs (the builder, convers
 |---|---|---|
 | Start checkpoints and exports on LEM | the five LEM rows of [Starting models](#starting-models): all present, each export with `config.yaml`, `meta.json`, `model.safetensors` | listed on LEM, 2026-12-19 |
 | LEM project 649 quota | 19.76T of 26.37T soft; 740,244 files of 1,887,232 soft | `lfs quota`, 2026-12-19 |
-| `f61hxi18` copied to `<D>/start/f61hxi18` | | |
+| `f61hxi18` copied to `<D>/start/f61hxi18` | `checkpoint/step_3814` (torch.save backbone 2,201,903,687 B, v1 sidecar `memory_parallel_rank0.pt` 11,126,470,095 B, training state 1,497 B) and `export/step_3814` (39 files, 4,449,537,373 B, with `downstream/`). sha256 equal on both ends for all 42 files. Streamed from h100a through this machine (`srun` jobs 54492 and 54493, 209 s and 873 s, about 21 MB/s) instead of staged in `~/xfer`: entropy's `/home` held 114.1 of its 120 GB. Nothing is left on entropy | `sha256sum` on h100a and on LEM, 2026-12-19 |
 | Census at 8k | | |
 | Census at 32k (S6) | | |
 
