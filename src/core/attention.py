@@ -69,6 +69,7 @@ def _rope_attention(
     rope_scale_freqs,
     init_scale,
     rope=True,
+    rope_scaling=None,
     qk_norm=False,
     shift=False,
     read_gate="none",
@@ -87,6 +88,7 @@ def _rope_attention(
         seq_len=seq_len,
         rope_base=rope_base,
         rope_scale_freqs=rope_scale_freqs,
+        rope_scaling=rope_scaling,
         rope=rope,
         qk_norm=qk_norm,
         shift=shift,
@@ -114,6 +116,7 @@ def _build_mha(dmodel, q_heads, kv_heads, *, qk_norm=None, shift=None, **kwargs)
         q_heads,
         q_heads,
         **_rope_kwargs(kwargs),
+        rope_scaling=kwargs.get("rope_scaling"),
         qk_norm=bool(qk_norm),
         shift=bool(shift),
     )
@@ -126,6 +129,7 @@ def _build_mqa(dmodel, q_heads, kv_heads, *, qk_norm=None, shift=None, **kwargs)
         q_heads,
         1,
         **_rope_kwargs(kwargs),
+        rope_scaling=kwargs.get("rope_scaling"),
         qk_norm=bool(qk_norm),
         shift=bool(shift),
     )
@@ -160,6 +164,7 @@ def _build_gqa(
         kv_heads,
         **_rope_kwargs(kwargs),
         rope=bool(options.get("rope", True)),
+        rope_scaling=kwargs.get("rope_scaling"),
         qk_norm=bool(qk_norm),
         shift=bool(shift),
         read_gate=options.get("read_gate", "none"),
@@ -426,6 +431,7 @@ def build_attention(
     vocab_size=None,
     rope_base=10000,
     rope_scale_freqs=False,
+    rope_scaling=None,
     init_scale=1,
 ):
     """The `attention_fn` a TransformerBlock calls with its block id.
@@ -438,7 +444,10 @@ def build_attention(
     built, base or mix.
 
     `vocab_size` is only consumed by types whose parameters are indexed by token
-    id (ame); the projection-based types ignore it.
+    id (ame); the projection-based types ignore it. `rope_scaling` adapts the
+    rotary types' frequencies to a longer context (src.core.model.
+    resolve_rope_scaling); ame, which has no rotary encoding, ignores it as it
+    ignores rope_base.
     """
     unknown = set(attention) - {"type", "mix", *_SWITCHES} - set(_TYPE_OPTIONS)
     if unknown:
@@ -459,6 +468,7 @@ def build_attention(
         seq_len=seq_len,
         rope_base=rope_base,
         rope_scale_freqs=rope_scale_freqs,
+        rope_scaling=rope_scaling,
         init_scale=init_scale,
         vocab_size=vocab_size,
         options=attention.get(name),

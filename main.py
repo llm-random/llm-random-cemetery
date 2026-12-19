@@ -23,6 +23,7 @@ from src.core.memory_parallel import (
     MemoryParallelController,
     get_controller,
 )
+from src.core.ame import extend_context
 from src.core.metric_loggers import WandbLogger, get_metric_logger
 from src.core.model import Residual, parameter_groups
 
@@ -401,6 +402,39 @@ def prepare_resume(cfg) -> Optional[str]:
     return folder
 
 
+def _extend_context_after_load(load, model, resume_folder):
+    """AME's start at a longer context (src.core.ame.extend_context;
+    documents/notes/context_extension.md, B1): right after a weights-only load,
+    never on a continuation, whose checkpoint already holds the extended slopes and
+    tau."""
+    rebuild = bool(load.get("rebuild_slopes", False))
+    scale = float(load.get("far_tau_scale", 1.0))
+    if not rebuild and scale == 1.0:
+        return
+    if resume_folder is not None:
+        logger.info(
+            "Continuing: the checkpoint holds the extended slopes and tau, so "
+            "rebuild_slopes and far_tau_scale are not applied again"
+        )
+        return
+    if load.get("path") is None or not load.get("only_weights"):
+        raise ValueError(
+            "trainer.checkpoint.load.rebuild_slopes and far_tau_scale apply to a "
+            "weights-only start (load.path set, load.only_weights: true)"
+        )
+    report = extend_context(
+        model,
+        rebuild_slopes=rebuild,
+        far_tau_scale=scale,
+        far_tau_min_horizon=load.get("far_tau_min_horizon"),
+    )
+    for row in report:
+        logger.info(
+            f"extend_context, AME layer {row['layer']}: horizons {row['horizons']}, "
+            f"tau {row['tau']}"
+        )
+
+
 def initialize_training_components(cfg: RootSchema, metric_logger=None):
     resume_folder = prepare_resume(cfg)
     training_state = load_training_state(cfg.trainer.checkpoint.load)
@@ -476,6 +510,7 @@ def initialize_training_components(cfg: RootSchema, metric_logger=None):
         load_checkpoint_from_file(
             cfg.trainer.checkpoint.load, model, optimizer, scheduler
         )
+        _extend_context_after_load(cfg.trainer.checkpoint.load, model, resume_folder)
         if cfg.trainer.checkpoint.load.only_weights:
             optimizer = torch.optim.AdamW(
                 # Same grouping as the fresh-start path above. This branch

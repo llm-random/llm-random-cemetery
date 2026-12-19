@@ -273,6 +273,13 @@ class AbstractDataset(IterableDataset):
         skipped = 0 if self.max_samples is not None else self._skipped_items()
         stride = self.world_size if self.world_size_independent else 1
         stream = self.sample_packer(skip=skipped * stride)
+        if self.long_rows is not None or self.split_rows is not None:
+            if skipped:
+                raise NotImplementedError(
+                    "long_rows and split_rows do not continue a run: start it "
+                    "again (trainer.checkpoint.resume: null)"
+                )
+            stream = self._reshape_rows(stream)
         if self.max_samples is not None:
             stream = itertools.islice(stream, self.max_samples)
         if self.world_size_independent:
@@ -291,6 +298,73 @@ class AbstractDataset(IterableDataset):
             f"({self._cached_samples.nbytes / 2**20:.1f} MiB)"
         )
         return (sample.tolist() for sample in self._cached_samples)
+
+    # Context extension (documents/notes/context_extension.md, "Data: the long
+    # rows"): rows taken inside long documents, mixed into the packed stream, and
+    # rows cut into shorter ones for the controls. Both unset: today's stream.
+    long_rows = None
+    split_rows = None
+    row_length = None
+
+    def _reshape_rows(self, packed):
+        rows = packed
+        if self.long_rows is not None:
+            rows = self._interleave_long_rows(rows)
+        if self.split_rows is not None:
+            rows = self._split(rows)
+        return rows
+
+    def _long_windows(self):
+        """The long windows, `[windows, sequence_length]` uint16, memory-mapped.
+
+        Opened in the worker that reads them: a memmap pickled into a DataLoader
+        worker would travel as a full in-memory copy.
+        """
+        path = self.long_rows["path"]
+        windows = np.memmap(path, dtype=np.uint16, mode="r")
+        if windows.size % self.sequence_length:
+            raise ValueError(
+                f"long_rows {path}: {windows.size} tokens are not whole rows of "
+                f"{self.sequence_length}"
+            )
+        return windows.reshape(-1, self.sequence_length)
+
+    def _interleave_long_rows(self, packed):
+        """Row r of this worker's stream is a long window when pattern[r % len],
+        otherwise the packer's next row. Worker w of W takes the windows w, w + W,
+        w + 2W, ... in file order, so every rank's copy of worker w yields the same
+        rows and the per-GPU stride after this keeps a step's rows at any GPU count.
+        """
+        windows = self._long_windows()
+        pattern = [bool(p) for p in self.long_rows["pattern"]]
+        worker = torch.utils.data.get_worker_info()
+        worker_id, workers = (worker.id, worker.num_workers) if worker else (0, 1)
+        index = worker_id
+        for row in itertools.count():
+            if not pattern[row % len(pattern)]:
+                yield next(packed)
+                continue
+            if index >= len(windows):
+                raise RuntimeError(
+                    f"long_rows: worker {worker_id} of {workers} has used every one "
+                    f"of its windows in {self.long_rows['path']} ({len(windows)} in "
+                    f"all); build more"
+                )
+            yield windows[index].astype(np.int64).tolist()
+            index += workers
+
+    def _split(self, rows):
+        """Each row of k*(L-1)+1 tokens as k rows of L, overlapping by one token so
+        that every target of the long row is a target of exactly one short row."""
+        length, k = self.row_length, self.split_rows
+        step = length - 1
+        for row in rows:
+            if len(row) != k * step + 1:
+                raise ValueError(
+                    f"split_rows={k} cuts rows of {k * step + 1} tokens, got {len(row)}"
+                )
+            for i in range(k):
+                yield row[i * step : i * step + length]
 
     def _check_the_cap_can_be_honoured(self):
         """`max_samples` is a budget for the whole job, and two settings silently break
@@ -342,6 +416,8 @@ class FineWebEduDataset(AbstractDataset):
         max_samples: Optional[int] = None,
         holdout: Optional[str] = None,
         holdout_rows: int = 262144,
+        long_rows: Optional[dict] = None,
+        split_rows: Optional[int] = None,
     ):
         """holdout carves a disjoint evaluation slice out of a single directory.
 
@@ -360,9 +436,43 @@ class FineWebEduDataset(AbstractDataset):
         it is measured on the same data, and a fraction of a changing dataset is not.
 
         holdout=None uses every row, for callers that genuinely want the whole dataset.
+
+        Two options for a context extension (documents/notes/context_extension.md,
+        "Data: the long rows"); unset, the stream is today's, bit for bit:
+
+        - long_rows={path, pattern}: windows from long documents
+          (scripts/build_long_docs.py), a uint16 file of rows of the packer's length,
+          mixed into the packed rows by `pattern`, e.g. [true, true, false];
+        - split_rows=k: the packer and the long windows make rows of
+          k*(sequence_length-1)+1 tokens, and each is cut into k rows of
+          sequence_length -- the same tokens in shorter rows, for the controls.
         """
         self.holdout = holdout
         self.holdout_rows = holdout_rows
+        self.row_length = sequence_length
+        if split_rows is not None:
+            if type(split_rows) is not int or split_rows < 2:
+                raise ValueError(
+                    f"split_rows must be an integer >= 2, got {split_rows!r}"
+                )
+            # The packer's rows: k short rows' worth of targets plus one token.
+            sequence_length = split_rows * (sequence_length - 1) + 1
+        if long_rows is not None:
+            long_rows = dict(long_rows)
+            if set(long_rows) != {"path", "pattern"} or not any(long_rows["pattern"]):
+                raise ValueError(
+                    "long_rows takes {path, pattern}, with at least one true in the "
+                    f"pattern; got {long_rows}"
+                )
+        if (
+            long_rows is not None or split_rows is not None
+        ) and max_samples is not None:
+            raise ValueError(
+                "long_rows and split_rows are for training streams, not for a capped "
+                "eval set (max_samples)"
+            )
+        self.long_rows = long_rows
+        self.split_rows = split_rows
         super().__init__(
             sequence_length,
             tokenize_fn,

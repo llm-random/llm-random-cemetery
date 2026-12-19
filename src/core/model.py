@@ -175,6 +175,7 @@ class RoPE(nn.Module):
         low_freq_factor,
         high_freq_factor,
         original_max_position_embeddings,
+        linear_factor=1.0,
     ):
         super().__init__()
         self.dhead = dhead
@@ -185,6 +186,9 @@ class RoPE(nn.Module):
         self.low_freq_factor = low_freq_factor
         self.high_freq_factor = high_freq_factor
         self.original_max_position_embeddings = original_max_position_embeddings
+        # Position interpolation (Chen et al. 2023, arXiv 2306.15595): every
+        # frequency divided by the factor, so position s*p rotates as p did.
+        self.linear_factor = linear_factor
         self.register_freqs()
 
     def register_freqs(self):
@@ -194,6 +198,8 @@ class RoPE(nn.Module):
         angles = 1.0 / torch.pow(self.base, angle_exponents).reshape(1, -1)
         if self.apply_freq_scaling:
             angles = self.scale_freqs(angles)
+        if self.linear_factor != 1.0:
+            angles = angles / self.linear_factor
 
         angle_per_token = angles * torch.arange(0, self.length).reshape(-1, 1)
         self.register_buffer(
@@ -235,6 +241,73 @@ class RoPE(nn.Module):
         return x * cos_scaler + x_rotated * sin_scaler
 
 
+ROPE_SCALING_KEYS = {
+    "linear": ("factor",),
+    "llama3": (
+        "factor",
+        "original_max_position_embeddings",
+        "low_freq_factor",
+        "high_freq_factor",
+    ),
+}
+
+
+def resolve_rope_scaling(
+    rope_scaling,
+    rope_scale_freqs,
+    rope=True,
+    *,
+    factor,
+    low_freq_factor,
+    high_freq_factor,
+    original_max_position_embeddings,
+):
+    """RoPE's frequency settings, from the two config keys that can set them.
+
+    `rope_scale_freqs: true` is Llama 3.1's rule with the class defaults, as it has
+    always been. `rope_scaling` names a method and its numbers, for a model taken to
+    a longer context (documents/notes/context_extension.md, B2):
+
+    - `{type: linear, factor: s}`: position interpolation, every frequency / s;
+    - `{type: llama3, factor, original_max_position_embeddings, low_freq_factor,
+      high_freq_factor}`: Llama 3.1's NTK-by-parts rule with these numbers.
+
+    Null keeps today's tables. The two keys together are an error.
+    """
+    settings = {
+        "apply_freq_scaling": bool(rope_scale_freqs),
+        "factor": factor,
+        "low_freq_factor": low_freq_factor,
+        "high_freq_factor": high_freq_factor,
+        "original_max_position_embeddings": original_max_position_embeddings,
+        "linear_factor": 1.0,
+    }
+    if rope_scaling is None:
+        return settings
+    if rope_scale_freqs:
+        raise ValueError("set one of rope_scale_freqs and rope_scaling, not both")
+    if not rope:
+        raise ValueError("rope_scaling needs the rotary encoding (rope: true)")
+    scaling = dict(rope_scaling)
+    kind = scaling.pop("type", None)
+    if kind not in ROPE_SCALING_KEYS:
+        raise ValueError(
+            f"rope_scaling type must be one of {sorted(ROPE_SCALING_KEYS)}, got {kind!r}"
+        )
+    if set(scaling) != set(ROPE_SCALING_KEYS[kind]):
+        raise ValueError(
+            f"rope_scaling type {kind} takes exactly {list(ROPE_SCALING_KEYS[kind])}, "
+            f"got {sorted(scaling)}"
+        )
+    if float(scaling["factor"]) <= 0:
+        raise ValueError(f"rope_scaling factor must be positive, got {scaling}")
+    if kind == "linear":
+        settings["linear_factor"] = float(scaling["factor"])
+        return settings
+    settings.update(scaling, apply_freq_scaling=True)
+    return settings
+
+
 class RoPEAttention(nn.Module, AttentionGates):
     # QK-norm's temperature and the KV-shift coefficients are scales, not
     # weights: decoupled decay would move them whatever their gradient says --
@@ -268,6 +341,7 @@ class RoPEAttention(nn.Module, AttentionGates):
         low_freq_factor=1,
         high_freq_factor=4,
         original_max_position_embeddings=8192,
+        rope_scaling: Optional[dict] = None,
         rope: bool = True,
         qk_norm: bool = False,
         shift: bool = False,
@@ -304,17 +378,17 @@ class RoPEAttention(nn.Module, AttentionGates):
         # signal left is the causal mask (Haviv et al. 2022). RoPE holds no
         # parameters and its buffers are not persistent, so the state dict is the
         # same either way.
+        scaling = resolve_rope_scaling(
+            rope_scaling,
+            rope_scale_freqs,
+            rope,
+            factor=factor,
+            low_freq_factor=low_freq_factor,
+            high_freq_factor=high_freq_factor,
+            original_max_position_embeddings=original_max_position_embeddings,
+        )
         self.rope = (
-            RoPE(
-                dhead=self.dhead,
-                length=seq_len,
-                base=rope_base,
-                apply_freq_scaling=rope_scale_freqs,
-                factor=factor,
-                low_freq_factor=low_freq_factor,
-                high_freq_factor=high_freq_factor,
-                original_max_position_embeddings=original_max_position_embeddings,
-            )
+            RoPE(dhead=self.dhead, length=seq_len, base=rope_base, **scaling)
             if rope
             else None
         )

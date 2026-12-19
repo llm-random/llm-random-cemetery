@@ -116,6 +116,14 @@ class CheckpointLoadSchema:
     model_checkpoint_filename: str = MISSING
     training_state_filename: Optional[str] = MISSING
     only_weights: bool = MISSING
+    # A start at a longer context than the checkpoint's (src.core.ame.extend_context;
+    # documents/notes/context_extension.md): applied right after a weights-only load,
+    # never on a continuation. `rebuild_slopes` gives every AME layer its ladder for
+    # this run's sequence_length; `far_tau_scale` multiplies tau on the heads whose
+    # horizon in that ladder is at least `far_tau_min_horizon` tokens.
+    rebuild_slopes: bool = False
+    far_tau_scale: float = 1.0
+    far_tau_min_horizon: Optional[float] = None
 
 
 @dataclass

@@ -307,6 +307,84 @@ def horizon_ladder(n_heads, tau, seq_len, min_horizon, horizon_factor):
     return tau / torch.pow(2.0, exponents)
 
 
+def _scale_per_head(parameter, factors):
+    """`parameter *= factors` for a per-head vector, sharded by FSDP2 or not.
+
+    Under FSDP2 the parameter is a DTensor holding this rank's slice of the heads;
+    the factors are cut the same way, so every rank scales its own slice.
+    """
+    factors = factors.to(device=parameter.device, dtype=parameter.dtype)
+    if hasattr(parameter, "device_mesh"):
+        from torch.distributed.tensor import distribute_tensor
+
+        factors = distribute_tensor(
+            factors, parameter.device_mesh, parameter.placements
+        )
+    parameter.mul_(factors)
+
+
+@torch.no_grad()
+def extend_context(
+    model, *, rebuild_slopes=False, far_tau_scale=1.0, far_tau_min_horizon=None
+):
+    """Prepare AME layers trained at a shorter context for this model's context.
+
+    documents/notes/context_extension.md, B1. Two things limit how far a trained
+    AME layer reaches at a longer context:
+
+    - its slopes are a persistent buffer, so a model built for 8k that loads 2k
+      weights gets the 2k ladder back. `rebuild_slopes` sets every layer's slopes
+      to its own ladder for the length it was built with (`seq_len`).
+    - tau moves little in a short extension. `far_tau_scale` multiplies tau on the
+      heads whose horizon in that ladder (`min_horizon` ... `horizon_factor *
+      seq_len`, before tau is learned) is at least `far_tau_min_horizon`.
+
+    Scores stay a function of token ids and distance: only the slopes and tau
+    change. Call it after the weights are loaded, on every rank (tau may be
+    sharded). Returns one row per layer: the horizons tau / m and tau, per head.
+    """
+    layers = [m for m in model.modules() if isinstance(m, AMEAttention)]
+    if not layers:
+        raise ValueError("extend_context needs AME layers; this model has none")
+    if far_tau_scale <= 0:
+        raise ValueError(f"far_tau_scale must be positive, got {far_tau_scale}")
+    if far_tau_scale != 1.0 and far_tau_min_horizon is None:
+        raise ValueError(
+            "far_tau_scale needs far_tau_min_horizon: the heads it applies to"
+        )
+    report = []
+    for index, layer in enumerate(layers):
+        if layer.learnable_slopes or not layer.slopes_from_ladder:
+            raise ValueError(
+                "extend_context rebuilds the default ladder; a layer with "
+                "`slopes` or `learnable_slopes` set has none to rebuild"
+            )
+        if far_tau_scale != 1.0 and not layer.qk_norm:
+            raise ValueError("far_tau_scale needs qk_norm: without it tau is fixed")
+        ladder_tau = math.sqrt(layer.dhead) if layer.qk_norm else 1.0
+        ladder = horizon_ladder(
+            layer.q_heads,
+            ladder_tau,
+            layer.seq_len,
+            layer.min_horizon,
+            layer.horizon_factor,
+        )
+        if rebuild_slopes:
+            layer.slopes.copy_(ladder.to(layer.slopes.device, layer.slopes.dtype))
+        if far_tau_scale != 1.0:
+            far = (ladder_tau / ladder) >= far_tau_min_horizon
+            factors = torch.where(far, far_tau_scale, 1.0).float()
+            _scale_per_head(layer.tau, factors)
+        report.append(
+            {
+                "layer": index,
+                "horizons": [round(h, 1) for h in layer.horizons().tolist()],
+                "tau": [round(t, 4) for t in _full(layer.tau).float().cpu().tolist()],
+            }
+        )
+    return report
+
+
 class AMEAttention(nn.Module, AttentionGates):
     """One AME attention layer: id-indexed Q/K banks, ordinary values.
 
@@ -578,6 +656,12 @@ class AMEAttention(nn.Module, AttentionGates):
             self.slopes = nn.Parameter(ladder)
         else:
             self.register_buffer("slopes", ladder, persistent=True)
+        # What extend_context needs to rebuild the ladder for another length:
+        # plain attributes, so the state dict and every init stay as they were.
+        self.min_horizon = min_horizon
+        self.horizon_factor = horizon_factor
+        self.slopes_from_ladder = slopes is None
+        self.learnable_slopes = bool(learnable_slopes)
 
         # A position-independent learned sink key, so a head that learns
         # alpha_1 -> 0 (a fully shifted head, logit 0 at position 0) has
