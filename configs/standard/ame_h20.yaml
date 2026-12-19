@@ -84,10 +84,12 @@ common:
   sequence_length: 2049 # the model sees 2048 = 16 x 128, so flex blocks align
   batch_size: 512 # sequences per optimizer step = 1,048,576 tokens
   # Recipe v5: 32 * round((26 - 2k) * H / 3) with k = 1 elementwise gate, i.e.
-  # 256H = 5120, dense h20's own dff: the gate's dmodel^2 weights per layer take
-  # the dmodel/3 of FF width that v4 added (5536). AME then has dense h20's
-  # active parameters (a token reads one row of each bank) to +103,200, +0.02%,
-  # and its training FLOPs per token to +0.01%.
+  # 256H = 5120, the ungated dense h20 model's dff: the gate's dmodel^2 weights
+  # per layer take the dmodel/3 of FF width that v4 added (5536). AME then has
+  # dense h20's active parameters (a token reads one row of each bank) to
+  # +103,200, +0.02%, and its training FLOPs per token to +0.01%. Dense recipe v6
+  # (2026-12-19) has the same gate, paid for with its own FF (dff 4704), and
+  # 819,200 more weights: against it AME is -716,000, -0.12% (FLOPs -0.12%).
   dff: 5120
   # shift: true learns (alpha_1, alpha_2) and (beta_1, beta_2) per head and
   # layer. slopes is unset, so AME uses its ALiBi ladder: horizons from 16 to

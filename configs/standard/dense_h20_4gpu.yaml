@@ -36,12 +36,14 @@ infrastructure:
     job-name: std_dense_h20_4g
     time: "1-00:00:00" # about 11 h on LEM (smoke 2.52 s/step), plus margin
   metric_logger:
-    name: std_dense_h20_lr9_v3_4gpu
+    name: std_dense_h20_lr9_v6_4gpu
     tags:
       - dense
       - h20
       - standard
-      - standard_v3
+      - standard_v6
       - qk_norm
       - kv_shift
+      - dff_matched
+      - gate_Aelem_sig
       - 4gpu

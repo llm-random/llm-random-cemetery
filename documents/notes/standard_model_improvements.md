@@ -2,8 +2,11 @@
 
 **Status:** decided by Maciej on 2026-11-21, and merged into `ame_main` on 2026-11-22. The
 [implementation plan](#implementation-plan) at the end gathered the approved features on
-branch `standard_models`. One change came later: the read gate `Aelem_sig` joined the standard
+branch `standard_models`. Two changes came later. The read gate `Aelem_sig` joined the standard
 AME model (Maciej, 2026-12-01; on `ame_main` since 2026-12-07, PR #207; the [AME table](#ame) below).
+On 2026-12-19 it joined the standard dense model too, with the LR at 2⁻⁷ at h12 and h16
+(Maciej: dense runs at its best and carries AME's gate; dense recipe v6, `090fe378`, the
+[Dense table](#dense) below).
 
 **Implementation (2026-11-22): merged** as `7597f382`. Steps 7–9 pass: the CPU and GPU
 tests, 60-step smokes of all six configs, and both h12 reproductions. The first AME
@@ -35,11 +38,13 @@ row says otherwise. Negative is better. For AME, a change under 0.022 is a tie
 
 | Change | Decision | Effect on loss | Cost |
 |---|---|---|---|
-| RoPE; LR 2⁻⁸ at h12, 2⁻⁹ at h16 and h20 | **Keep** (already standard) | Without RoPE +0.28; 2⁻⁸ at h16 is unstable | — |
+| RoPE; LR 2⁻⁸ at h12, 2⁻⁹ at h16 and h20 | **Keep** (already standard); the LR moved to 2⁻⁷ at h12 and h16 with recipe v6 (below) | Without RoPE +0.28; 2⁻⁸ at h16 is unstable (without QK-norm) | — |
 | KV shift | **Apply** | −0.022 alone, −0.040 on top of QK-norm; no loss spikes | +2.7% s/step, 2.3 GiB |
 | QK-norm | **Apply**, for stability (Maciej, 2026-11-20) | A tie: +0.013 alone, −0.006 on top of the shift | +1.8–2.4% s/step, 4 GiB |
 | Document mask | **Rejected** (Maciej, 2026-11-21), as for AME | −0.020 to −0.022 | +12% s/step |
 | New init bundle | **Rejected**: no gain | +1.27 (the Xavier embedding alone +1.00); h16 +0.21 | — |
+| Attention read gate `Aelem_sig`, AME's since v5 (`common.attention.gqa`), paid for with `dmodel/3` of FF width: `dff` 2816, 3744 and 4704 at h12, h16 and h20, the ungated model's active parameters to 0, −0.15% and +0.13% | **Apply** (Maciej, 2026-12-19): dense recipe v6 (`090fe378`), so that the two standard models stay alike. [ame_attention_gate.md](ame_attention_gate.md) | At 2⁻⁷: −0.018 at h12 (`mn4us9qy` against `pc13v40d`, LEM) and −0.0145 at h16 (`doma3i9b` against `ykvdysy0`, entropy, 4 GPUs); paired over the last 500 steps, one seed each | +2.1% / +2.7% s/step |
+| LR 2⁻⁷ at h12 and h16 | **Apply** (2026-12-19, recipe v6): the best LR of the gated model and of the ungated one ([the LR checks](ame_attention_gate.md#the-ungated-dense-model-at-the-gated-models-lrs-maciej-2026-12-05), 12-02 to 12-06). h20 stays at 2⁻⁹: no LR check there with QK-norm and the shift | Gated, against 2⁻⁷: 2⁻⁸ +0.031 (h12), +0.018 (h16); 2⁻⁶ blew up at both. Gate and LR together against v3: −0.037 (h12), −0.058 (h16) | — |
 
 ### The AME − dense gap
 

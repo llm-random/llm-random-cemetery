@@ -163,7 +163,7 @@
 
 ## 8. AME KV-cache variants: half of dense's cache
 
-- **Question:** Can AME cache half of what dense caches? Branch `ame_kv`, not merged.
+- **Question:** Can AME cache half of what dense caches? Options `gqa` and `gqka`, on `ame_main` since 2026-12-19.
 - **Outcome:** Half the cache costs about 0.02: `gqa` +0.017 and `gqka` +0.018 on average against AME v5; only `gqka` at h12 (+0.029) is outside the tie band. Separate keys (`gqka`) buy nothing over `gqa`.
 - **Setup:** AME v5 (`Aelem_sig`) with H/2 value heads; `dff` re-matched. References: `f61hxi18` and `apwaw6a9`, from gate screens A and B.
 - **Record:** [ame_implementation.md](ame_implementation.md)
@@ -179,7 +179,7 @@
 
 ## 9. AME bank width: the length of the query and key vectors
 
-- **Question:** How much does the banks' size move the loss? Branch `ame_bank_width`, not merged.
+- **Question:** How much does the banks' size move the loss? Option `bank_dhead`, on `ame_main` since 2026-12-19.
 - **Outcome:** Four times the width (256) gains −0.019 (h12) and −0.023 (h16) against 64, for about twice the training time. Twice the width ties; half costs 0.013–0.016.
 - **Setup:** AME v5 (`Aelem_sig`), `dff` unchanged, the LR not re-tuned for the width. Width 64 is `f61hxi18` and `apwaw6a9`, from gate screens A and B.
 - **Record:** [ame_implementation.md](ame_implementation.md)

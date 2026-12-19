@@ -14,6 +14,10 @@ with a matched `dff`, ran at h12 and h16 from 12-02: at 2⁻⁷, the best LR of 
 and the ungated dense model, it leads by only −0.018 (h12) and −0.0145 (h16), inside the tie
 band, so it adds nothing. Every LR grid is closed (12-06)
 ([the ungated runs](#the-ungated-dense-model-at-the-gated-models-lrs-maciej-2026-12-05)).
+**On 2026-12-19 Maciej made the gate standard on dense too:** dense recipe v6
+(`configs/standard/dense_h*.yaml`, `090fe378`) is the gated model with the matched `dff` (2816, 3744,
+4704) at 2⁻⁷ (h20 stays at 2⁻⁹), so both standard models carry `Aelem_sig`
+([standard_model_improvements.md](standard_model_improvements.md#dense)).
 
 Implemented on `ame_gate` at `7d9af3f3` (2026-11-27), CPU- and GPU-tested. CPU gate: 672
 passed, 0 skipped, 0 failed (baseline: 580 passed, 0 skipped, 0 failed). Slow CPU tests: 9

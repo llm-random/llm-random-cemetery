@@ -589,7 +589,9 @@ def test_the_mfu_count_rises_by_exactly_the_gate_weights(options, per_layer):
 # Matching (the doc's Matching table): with k elementwise gates the FF gives up
 # k * dmodel/3 of width, dff = 32 * round((26 - 2k) * H / 3), and AME matches the
 # dense model of its H in active parameters (a bank counts the one row a token
-# reads).
+# reads). The dense model is the ungated one, recipe v3's, which the table was drawn
+# against: since recipe v6 (2026-12-19) the standard dense config has the read gate
+# too, paid for with its own FF (_ungated_dense takes it out again).
 
 MATCHED_DFF = {
     0: {12: 3328, 16: 4448, 20: 5536},
@@ -619,6 +621,12 @@ def _standard(name, overrides=()):
         return cfg, instantiate(cfg.model, _convert_="all")
 
 
+def _ungated_dense(h):
+    """Overrides that make configs/standard/dense_h<h> the dense model of recipe v3:
+    no read gate, and the FF at h_balanced's width, 256H."""
+    return [f"common.dff={256 * h}", "common.attention.gqa=null"]
+
+
 def _active_parameters(model):
     banks = {
         id(p)
@@ -630,7 +638,7 @@ def _active_parameters(model):
 
 @pytest.mark.parametrize("h", [12, 16, 20])
 def test_matched_gated_ame_has_the_dense_models_active_parameters(h):
-    _, dense = _standard(f"dense_h{h}")
+    _, dense = _standard(f"dense_h{h}", _ungated_dense(h))
     dense_active = _active_parameters(dense)
     found = {}
     for (read_gate, output_gate), (k, percent) in MATCHING_TABLE.items():
@@ -660,14 +668,17 @@ def test_matched_gated_ame_has_the_dense_models_active_parameters(h):
 
 def test_the_shipped_v5_config_reproduces_its_own_accounting():
     """The anchors the table reproduces: v5's comment in ame_h16.yaml, +66,048
-    (A elementwise under sigmoid, k = 1), and v4's before it, +590,336 (no gate,
-    k = 0)."""
+    against the ungated dense model (A elementwise under sigmoid, k = 1), and v4's
+    before it, +590,336 (no gate, k = 0). Against dense recipe v6, gated with dff
+    3744, v5 is +590,336 too: both dense FFs gave up the same 352 of width."""
     cfg, ame = _standard("ame_h16")
-    _, dense = _standard("dense_h16")
+    _, dense = _standard("dense_h16", _ungated_dense(16))
     assert cfg.common.dff == MATCHED_DFF[1][16]
     gates = {(m.read_gate, m.output_gate, m.gate_activation) for m in _ame_layers(ame)}
     assert gates == {("elementwise", "none", "sigmoid")}
     assert _active_parameters(ame) - _active_parameters(dense) == 66_048
+    _, dense_v6 = _standard("dense_h16")
+    assert _active_parameters(ame) - _active_parameters(dense_v6) == 590_336
     v4 = [
         f"common.dff={MATCHED_DFF[0][16]}",
         "common.attention.ame.read_gate=none",
