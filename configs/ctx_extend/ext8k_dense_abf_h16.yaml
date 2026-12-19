@@ -1,0 +1,42 @@
+# S5c of documents/notes/context_extension.md: s6i0dv6j (dense v6 h16, pretrained on
+# LEM in S5a, doma3i9b's recipe), extended from 2k to 8k by the recipe in _ext8k.yaml
+# with ABF, table 2's pick at h12 (RoPE base 10,000 -> 500,000). As in pretraining:
+# FSDP2 over 4 GPUs and 8 micro-steps, now of 4 rows of 8,192 per GPU (32,768 tokens,
+# as 16 rows of 2,048). One submit = one run; the LR is the command line's (S5c: h12's
+# best and one step lower), and the W&B name follows it.
+defaults:
+  - ../standard@_here_: dense_h16_4gpu
+  - _ext8k
+  - _self_
+
+model:
+  encoder:
+    block_fn:
+      attention_fn:
+        rope_base: 500000 # ABF: base 10,000 -> 500,000
+
+trainer:
+  learning_rate: 9 # LR = 2^-9 until S5c sets it
+  checkpoint:
+    load:
+      path: /lustre/pd03/plgrid/plgllmefficont3/nano/${oc.env:USER}/llmrandom_cemetery/std_dense_h16_lr7_v6_4gpu_2026-12-19_05-42-40/checkpoint/6638028/0/step_7629
+
+infrastructure:
+  slurm:
+    job-name: ext8k_dense_abf_h16
+    time: "0-02:00:00" # about twice the 3.6 GPU-h estimate, over 4 GPUs
+  metric_logger:
+    name: ext8k_dense_abf_h16_lr${eval:'int(${trainer.learning_rate})'}
+    tags:
+      - dense
+      - h16
+      - standard
+      - standard_v6
+      - qk_norm
+      - kv_shift
+      - dff_matched
+      - gate_Aelem_sig
+      - 4gpu
+      - ctx_extend
+      - ext8k
+      - rope_abf

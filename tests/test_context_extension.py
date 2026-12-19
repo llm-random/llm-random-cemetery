@@ -1467,15 +1467,19 @@ def leaf_differences(a, b, path=""):
 def test_b8_the_configs_are_the_ones_the_plan_names():
     assert ctx_configs() == [
         "ctl2k_ame_gqa_h12",
+        "ctl2k_ame_gqa_h16",
         "ctl2k_ame_gqka_h12",
+        "ctl2k_ame_gqka_h16",
         "ctl2k_ame_mha_h12",
         "ctl2k_dense_h12",
+        "ctl2k_dense_h16",
         "ext8k_ame_gqa_h12",
         "ext8k_ame_gqa_h16",
         "ext8k_ame_gqka_h12",
         "ext8k_ame_gqka_h16",
         "ext8k_ame_mha_h12",
         "ext8k_dense_abf_h12",
+        "ext8k_dense_abf_h16",
         "ext8k_dense_ntk_h12",
         "ext8k_dense_pi_h12",
     ]

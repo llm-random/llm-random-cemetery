@@ -1,0 +1,33 @@
+# S5d of documents/notes/context_extension.md: the control of ext8k_ame_gqka_h16 --
+# v9310pxn (AME gqka h16, LEM, 4 GPUs), trained on that run's tokens in rows of 2k
+# (_ctl2k.yaml). Its LR is the extension's best, given on the command line.
+defaults:
+  - ../ame_kv@_here_: ame_gqka_h16_4gpu
+  - _ctl2k
+  - _self_
+
+trainer:
+  learning_rate: 10
+  checkpoint:
+    load:
+      path: /lustre/pd03/plgrid/plgllmefficont3/nano/${oc.env:USER}/llmrandom_cemetery/kv_ame_gqka_h16_lr8_v5_4gpu_2026-12-15_20-32-45/checkpoint/6609555/0/step_7629
+
+infrastructure:
+  slurm:
+    job-name: ctl2k_ame_gqka_h16
+    time: "0-02:30:00" # about twice the 3.4 GPU-h estimate, over 4 GPUs
+  metric_logger:
+    name: ctl2k_ame_gqka_h16_lr${eval:'int(${trainer.learning_rate})'}
+    tags:
+      - ame
+      - h16
+      - ame_kv
+      - gqka
+      - standard_v5
+      - bank_lr4
+      - bank_std1e4
+      - dff_matched
+      - gate_Aelem_sig
+      - 4gpu
+      - ctx_extend
+      - ctl2k

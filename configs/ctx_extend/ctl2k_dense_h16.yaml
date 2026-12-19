@@ -1,0 +1,33 @@
+# S5d of documents/notes/context_extension.md: the control of the dense h16
+# extensions -- s6i0dv6j (dense v6 h16, S5a, LEM) trained on an extension's tokens in
+# rows of 2k (_ctl2k.yaml), with its plain RoPE. Its LR is the extensions' best,
+# given on the command line.
+defaults:
+  - ../standard@_here_: dense_h16_4gpu
+  - _ctl2k
+  - _self_
+
+trainer:
+  learning_rate: 9
+  checkpoint:
+    load:
+      path: /lustre/pd03/plgrid/plgllmefficont3/nano/${oc.env:USER}/llmrandom_cemetery/std_dense_h16_lr7_v6_4gpu_2026-12-19_05-42-40/checkpoint/6638028/0/step_7629
+
+infrastructure:
+  slurm:
+    job-name: ctl2k_dense_h16
+    time: "0-02:00:00" # about twice the 2.9 GPU-h estimate, over 4 GPUs
+  metric_logger:
+    name: ctl2k_dense_h16_lr${eval:'int(${trainer.learning_rate})'}
+    tags:
+      - dense
+      - h16
+      - standard
+      - standard_v6
+      - qk_norm
+      - kv_shift
+      - dff_matched
+      - gate_Aelem_sig
+      - 4gpu
+      - ctx_extend
+      - ctl2k
