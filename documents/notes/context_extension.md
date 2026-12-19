@@ -1,0 +1,530 @@
+# Context extension of AME and dense: plan and record
+
+**Status (2026-12-19): planned. Nothing is built or run.** Maciej asked for this plan on 2026-12-19 and starts it with a `/goal`. The agent works through [the plan](#the-plan) stage by stage, writes every result into [Records](#records) and keeps this status line current. The h12 layout test planned on 2026-12-16 in [ame_inference_plan.md](ame_inference_plan.md) (phase P2) is stage S3 here; that doc now points here.
+
+## Summary
+
+Filled in S8. Every number carries its source: a W&B id, a job id or an export path.
+
+| Question | Answer | Evidence |
+|---|---|---|
+| Q1. After an extension, does AME use the context beyond 2k as well as dense does? | | |
+| Q2. Which AME layout extends best? | | |
+| Q3. What does the extension cost at 2k? | | |
+| Q4. What can AME's attention not do at long range that dense can? | | |
+| Q5. Does the picture hold at h16, and from 8k to 32k? | | |
+
+## The question
+
+- **Maciej, 2026-12-15:** extend the context of the AME and dense models, compare how their attention handles it, then evaluate them on long-context and attention-demanding tasks. The AME layout (`mha`, `gqka` or `gqa`) is still open.
+- **Maciej, 2026-12-19:** an extensive plan that an agent follows to the end, keeping its notes here. More training, or training from scratch, is fine where the extension needs it.
+
+| | Question | Answered by |
+|---|---|---|
+| Q1 | After an extension, does AME use the context beyond 2k as well as dense does? | gain from context, far copies, loss by position (S3–S5) |
+| Q2 | Which AME layout extends best: `mha`, `gqka` or `gqa`? | S3–S4 at h12; S5 at h16 when the h12 result needs it |
+| Q3 | What does the extension cost at short range? | held-out loss at 2k and downstream `fast`, against controls trained on the same tokens in rows of 2k (S4, S5) |
+| Q4 | What can AME's attention not do at long range that dense can? | the probes (S2, S4, S5) |
+| Q5 | Does the picture hold at h16, and from 8k to 32k? | S5; S6 if its trigger holds |
+
+## Decisions already taken
+
+The agent does not reopen these.
+
+| Decision | Why, source |
+|---|---|
+| Start from the best models already trained at 2k ([below](#starting-models)). Pretraining happens only where a stage says so: S5a, S7 | Maciej, 2026-12-19 |
+| The AME candidates are `mha` (recipe v5, the standard), `gqka` and `gqa`. On a tie, `gqa` | `gqa` has the same cache as `gqka`, half its K bank, and 2% (h12) to 6% (h16) less time per step (plan of 2026-12-16) |
+| Dense is recipe v6: the read gate Aelem_sig that AME has had since v5, the FF narrowed to pay for it (dff 2816 at h12, 3744 at h16), LR 2⁻⁷ | Maciej, 2026-12-19: dense runs the gate too, so that the two standard models stay alike (`configs/standard/dense_h12.yaml`, "Recipe v6"). The v6 recipe is that of `mn4us9qy` (h12) and `doma3i9b` (h16) |
+| All training and evaluation run on LEM. Entropy is used only to copy files out | paper numbers come from one cluster; entropy's lifetime GPU budget had about 836 GPU-h left on 2026-12-15 |
+| Every extension trains on 1B tokens: 954 steps of 1,048,576 tokens, at every size and length | a quarter of h12's pretraining. In a study of 26 dense 7–8B models, the gaps between architectures stayed about the same from 1B to 50B tokens of extension ([arXiv 2608.10296](https://arxiv.org/abs/2608.10296)) |
+| LR n means 2⁻ⁿ. A grid is n±1 around its centre; a best LR on the grid's edge gets one more step past it | the LR convention |
+| No document mask | rejected 2026-11-21 |
+| Out of scope: h20 (there is no v5 or best-LR model, and a 16B-token pretraining costs about 50 GPU-h per model); the 4× wide banks (`bank_dhead` 256: twice the step time, not the standard); dense v3 without the gate (`pc13v40d`, `ykvdysy0`), which v6 replaced | this plan |
+
+## The models
+
+### Starting models
+
+All were trained at 2k (`sequence_length` 2049) with seed 123 and scored on the current held-out set. `<C>` is LEM's cemetery, `/lustre/pd03/plgrid/plgllmefficont3/nano/$USER/llmrandom_cemetery`. The paths come from W&B (`full_save_checkpoints_path`); the LEM ones were listed on LEM on 2026-12-19.
+
+| Size | Model | W&B | Trained on | LR | `final_ce` | Final checkpoint (format) | Export |
+|---|---|---|---|---|---:|---|---|
+| h12 | AME `mha` (v5) | `f61hxi18` | entropy, 1 GPU | 2⁻⁸ | 3.1211 | h100a `/storage_nvme_3/mstefaniak/ame_gate_h12/Aelem_sig/47297/0/step_3814` (torch.save, v1 bank sidecar) | h100a `/storage_nvme_3/mstefaniak/ame_gate_h12/Aelem_sig/export/47297/0/step_3814` |
+| h12 | AME `gqka` | `oqir5gzy` | LEM, 1 GPU | 2⁻⁸ | 3.1465 | `<C>/kv_ame_gqka_h12_lr8_v5_2026-12-15_20-32-10/checkpoint/6609553/0/step_3814` (DCP, v2 sidecar) | the same run folder, `export/6609553/0/step_3814` |
+| h12 | AME `gqa` | `0tr5d8zk` | LEM, 1 GPU | 2⁻⁸ | 3.1289 | `<C>/kv_ame_gqa_h12_lr8_v5_2026-12-15_20-31-11/checkpoint/6609552/0/step_3814` (DCP, v2 sidecar) | `export/6609552/0/step_3814` |
+| h12 | dense v6 (gated) | `mn4us9qy` | LEM, 1 GPU | 2⁻⁷ | 3.0283 | `<C>/gate_dense_h12_Aelem_sig_lr7_v3_2026-12-02_21-41-16/checkpoint/6493100/0/step_3814` (torch.save) | `export/6493100/0/step_3814`, with its downstream scores |
+| h16 | AME `mha` (v5) | `apwaw6a9` | entropy, 4 GPUs | 2⁻⁸ | 2.8516 | h100a `/storage_nvme_3/mstefaniak/ame_gate_h16/Aelem_sig/47395/0/step_7629` | h100a `/storage_nvme_3/mstefaniak/ame_gate_h16/Aelem_sig/export/47395/0/step_7629` |
+| h16 | AME `gqka` | `v9310pxn` | LEM, 4 GPUs | 2⁻⁸ | 2.8594 | `<C>/kv_ame_gqka_h16_lr8_v5_4gpu_2026-12-15_20-32-45/checkpoint/6609555/0/step_7629` (DCP ×4, v2 sidecars) | `export/6609555/0/step_7629` |
+| h16 | AME `gqa` | `8qox0xs1` | LEM, 4 GPUs | 2⁻⁸ | 2.8750 | `<C>/kv_ame_gqa_h16_lr8_v5_4gpu_2026-12-15_20-31-34/checkpoint/6609554/0/step_7629` (DCP ×4, v2 sidecars) | `export/6609554/0/step_7629` |
+| h16 | dense v6 (gated) | `doma3i9b` | entropy, 4 GPUs | 2⁻⁷ | 2.7891 | h100a `/storage_nvme_3/mstefaniak/ame_gate_dense_h16/lr7/51237/0/step_7629` | not copied: S5a trains its twin on LEM |
+
+- **At 2k, AME v5 trails dense v6 by `final_ce`:** +0.093 at h12 (`f61hxi18` − `mn4us9qy`) and +0.063 at h16 (`apwaw6a9` − `doma3i9b`). On the eight downstream question tasks the two are level; on LAMBADA AME is 9.5 points behind at h12, and 10.8 at h16 against ungated dense until `doma3i9b` is scored ([downstream_tasks.md](downstream_tasks.md), 2026-12-19).
+- **h12** runs on the four models above. `f61hxi18`'s checkpoint and export are copied to LEM in S0. Every h12 model but `f61hxi18` was trained on LEM.
+- **h16:** the AME–dense pair must also be pretrained on one cluster. Dense v6 at h16 exists only on entropy, so S5a trains it again on LEM. If `mha` is the layout chosen, S5a also trains `mha` again on LEM, at h16 and at h12. `apwaw6a9` and `doma3i9b` are not copied.
+
+### What a longer context changes
+
+**AME** scores a pair of positions by token ids and distance alone:
+`s_ij = τ_h·(α₁·q[t_i]·k[t_j] + α₂·q[t_i]·k[t_{j−1}]) − m_h·(i − j)`. There is no position embedding to stretch. Two things limit how far it reaches:
+
+1. **The slopes come back from the checkpoint.** The layer builds its slopes `m_h` from `common.sequence_length`: horizons τ_init/m from 16 tokens to 4× the context, geometric, with τ_init = 8 (`horizon_ladder` in `src/core/ame.py`). They are a persistent buffer, so an 8k model that loads 2k weights silently gets the 2k slopes back, and its farthest heads fade out beyond 2k.
+
+   | Ladder | Horizons of the heads, in tokens | Heads reaching 2,048 or more | 8,192 or more |
+   |---|---|---|---|
+   | h12, 2k | 16, 28, 50, 88, 155, 273, 481, 848, 1,495, 2,636, 4,648, 8,196 | 9–11 | 11 |
+   | h12, 8k | 16, 32, 64, 128, 256, 512, 1,024, 2,048, 4,096, 8,193, 16,386, 32,772 | 7–11 | 9–11 |
+   | h12, 32k | 16, 36, 82, 187, 424, 961, 2,181, 4,948, 11,226, 25,468, 57,778, 131,076 | 6–11 | 8–11 |
+   | h16, 2k | 16, 24, 37, 56, 84, 128, 194, 294, 446, 676, 1,024, 1,553, 2,353, 3,567, 5,407, 8,196 | 12–15 | 15 |
+   | h16, 8k | 16, 27, 44, 74, 122, 203, 338, 562, 934, 1,552, 2,581, 4,290, 7,132, 11,857, 19,713, 32,772 | 10–15 | 13–15 |
+   | h16, 32k | 16, 29, 53, 97, 177, 323, 588, 1,072, 1,956, 3,566, 6,502, 11,856, 21,619, 39,422, 71,884, 131,076 | 9–15 | 11–15 |
+
+2. **τ cannot grow enough during the extension.** τ is learned at the backbone LR, without weight decay. Adam moves a parameter by about one LR per step, and at 2⁻¹⁰ the LRs of 954 steps (50 of warmup, cosine to 10%) add up to about 0.5. τ is initialized at 8, so the whole extension can move it by about a sixteenth of that. A copy head reaches further when τ is larger, so the extension raises τ at the start.
+
+**How far a copy head reaches.** A copy head finds where the current token occurred before and reads the token that followed it there. It is the main way we know for AME to use something far back. The table shows how much of its attention a copy head gives the right place (the position after the only earlier occurrence of the token) in 8k of context. It covers one far copy head each from the h16 and h12 AME v4 baselines, on 12 books, computed from token ids and distances with no training (2026-12-16):
+
+| Slopes and τ | h16: 1–2k back | 2–4k | 4–8k | h12: 1–2k back | 2–4k | 4–8k |
+|---|---:|---:|---:|---:|---:|---:|
+| as trained at 2k | 21% | 7% | 0.6% | 5% | 0.6% | 0.0% |
+| slopes rebuilt for 8k | 20% | 15% | 9% | 9% | 5% | 1.2% |
+| rebuilt, τ × 1.25 | 47% | 39% | 26% | 19% | 12% | 3.7% |
+| rebuilt, τ × 1.5 | 66% | 60% | 47% | 30% | 21% | 8.2% |
+
+**The three h12 AME models**, read from their exports on a CPU (2026-12-16):
+
+| h12 | `mha` | `gqka` | `gqa` |
+|---|---|---|---|
+| Key heads / value heads | 12 / 12 | 12 / 6 | 6 / 6 |
+| Cache per token, bf16 (dense: 18 KiB) | 18 KiB | 9 KiB | 9 KiB |
+| K bank, bf16 | 0.93 GB | 0.93 GB | 0.46 GB |
+| Paired loss gap to `mha` at 2k, h12 / h16 | | +0.029 / +0.007 | +0.014 / +0.021 |
+| Copy heads reaching 2k or more, with 2k slopes / 8k slopes | 1 / 5 | 2 / 3 | 1 / 4 |
+| Match score of the strongest one that reaches 2k now | 5.5 | 8.4 | 7.0 |
+
+- A head counts as a copy head when |α₂| > |α₁| and its match score, τ·α₂·cos(q[t], k[t]), is above 2.5 in size, averaged over 256 frequent token ids or over 256 rarer ones.
+- A stronger match carries further: the h16 head of the reach table scores 7.5, the h12 head 4.6.
+
+**Dense** uses RoPE with base 10,000 and no frequency scaling (`rope_scale_freqs: false`, `configs/_model/h_balanced/base.yaml`). Its sin/cos tables are non-persistent buffers built from `sequence_length`, so an 8k model loading 2k weights gets tables for 8k. Past position 2,047, though, it meets rotation angles it never saw. The three standard ways to adapt RoPE each have one knob, set here for 2k → 8k:
+
+| Method | What it does | Setting |
+|---|---|---|
+| Position interpolation (PI) | divides every frequency by s | `rope_scaling: {type: linear, factor: 4}` |
+| NTK-by-parts (Llama 3.1's rule; YaRN without its temperature) | divides the low frequencies (wavelength above 2,048) by s, keeps the high ones (below 512), with a smooth ramp between | `rope_scaling: {type: llama3, factor: 4, original_max_position_embeddings: 2048, low_freq_factor: 1, high_freq_factor: 4}` |
+| ABF, a larger base | base 10,000 → 500,000 | `rope_base: 500000` |
+
+- **The two ramps differ.** Llama 3.1's keeps the wavelengths below L/4 (512 here) and divides those above L (`high_freq_factor` 4, `low_freq_factor` 1). YaRN's keeps only those below L/32 (β = 32) and divides those above L (α = 1) ([arXiv 2309.00071](https://arxiv.org/abs/2309.00071)). The plan tests Llama 3.1's, whose four numbers are a standard config.
+- **YaRN also sharpens attention,** multiplying the logits by (0.1 ln s + 1)², 1.30 at s = 4. The dense model has a QK-norm with a learned τ, so this is left to training.
+- **The gate does not interact with any of them.** Dense v6's read gate multiplies the attention output by sigmoid(W_A x), which carries no position.
+
+## The recipe
+
+### Extension runs
+
+Everything not listed is the starting model's own 2k config.
+
+| Setting | 8k (S3, S5) | 32k (S6) | Why |
+|---|---|---|---|
+| `common.sequence_length` | 8193 | 32769 | the model sees 8,192 or 32,768 tokens |
+| `common.batch_size`, rows per step | 128 | 32 | 1,048,576 tokens per step, as in pretraining |
+| Micro-batch, `gradient_accumulation_steps` | h12, 1 GPU: 8 rows, 16. h16, 4 GPUs: 4 rows per GPU, 8 | h16, 4 GPUs: 1 row per GPU, 8 | as many tokens per micro-batch as in pretraining: 65,536 per GPU at h12, 32,768 at h16 |
+| `trainer.n_tokens_b` (with `n_steps: null`) | 1, so 954 steps | 1, so 954 steps | |
+| Start | `trainer.checkpoint.load.path`: the start model's final checkpoint; `only_weights: true`, so a new AdamW | the S5 8k run's final checkpoint | |
+| AME | `load.rebuild_slopes: true`; `load.far_tau_scale`: S2's choice; `load.far_tau_min_horizon: 2048` | rebuilt for 32k; the τ factor from S6's screen; `far_tau_min_horizon: 8192` | the two limits above |
+| Dense | the RoPE method S3 picks | the same method, set for 32k: factor 16 for PI and NTK-by-parts, base 2,000,000 for ABF | |
+| `trainer.learning_rate` | AME: 10, grid 9–11, banks at 4× (`bank_lr_ratio` 4). Dense: 9, grid 8–10 | the 8k run's best | a quarter of each family's pretraining peak (2⁻⁸ for AME, 2⁻⁷ for dense), 2.5× the LR pretraining ended at. Published extensions of 7B and 8B models used 1e-5 to 2e-5 (PI, YaRN, Code Llama, ProLong); 2e-5 is a fifteenth of the 3e-4 that LLaMA 7B and Llama 2 7B were pretrained at. No study of the extension LR at 1B or below was found. Ours are small models trained on few tokens per parameter, and no AME run has started from a trained model before, so the grid is needed, and the edge rule follows the loss down to a sixteenth of the peak |
+| Schedule | `trainer.scheduler.warmup_steps: 50`, then cosine to 10% | the same | |
+| Weight decay, clipping | 0.1 (banks and τ exempt), 1.0 | the same | as in pretraining |
+| Training rows | the pattern long, long, packed: 2/3 windows inside one document of 8,193 tokens or more, 1/3 packed as in pretraining ([Data](#data-the-long-rows)) | the same, with documents of 32,769 or more | |
+| `train_dataloader.dataset.seed` | 124 | 125 | other rows than the pretraining's, the same in every run of a stage, so the runs pair |
+| `eval_dataloader.dataset.max_samples` | 2048 (16.8M tokens) | 512 (16.8M tokens) | this `final_ce` is on packed rows of 8k or 32k and does not compare with a 2k one |
+| Checkpoints | `save.path: checkpoint`, `export_path: export`, `interval: -1`; `resume: null`, `requeue: false` | the same | a run lasts 1–3 h; one that fails starts again |
+| `downstream.tasks` | `fast` | `fast` | the short-context cost; LAMBADA is where AME trails dense most |
+| GPUs | h12: 1. h16: 4, with FSDP2 and `mem_parallel_size` 4 for AME, as in pretraining | h16: 4 | the pretraining's precision path |
+| Slurm `time` | twice the estimate in [Budget](#budget) | | |
+| W&B | project `nano-ame`; name `ext8k_<family>_<variant>_h<H>_lr<n>`, e.g. `ext8k_ame_gqa_h12_lr10`, `ext8k_dense_abf_h12_lr9`; tags `ctx_extend`, `ext8k`, plus the start model's tags | `ext32k_…`, tag `ext32k` | |
+
+### Controls: the same tokens in rows of 2k
+
+A control trains the start model on exactly the extension's tokens, cut into rows of 2k. It tells what comes from more training on long documents and what from the longer rows.
+
+| Setting | Value |
+|---|---|
+| `common.sequence_length`, `common.batch_size` | 2049, 512 (1,048,576 tokens per step) |
+| Rows | the extension's own stream of 8,193-token rows, each cut into four rows of 2,049 tokens (`[0:2049]`, `[2048:4097]`, `[4096:6145]`, `[6144:8193]`): dataset option `split_rows: 4` |
+| Start, LR, schedule, seed, steps | as in the extension run it controls; AME keeps its 2k slopes and τ (no `rebuild_slopes`, no `far_tau_scale`); dense keeps plain RoPE |
+| W&B name, tags | `ctl2k_<family>_<variant>_h<H>_lr<n>`; `ctx_extend`, `ctl2k` |
+
+## Data: the long rows
+
+- **Why:** FineWeb-Edu's documents are short. With pretraining's packing, 11% of the positions in an 8k row have more than 2k tokens of their own document behind them; with 2/3 of the rows taken inside long documents, 54% (simulated 2026-12-16). In a sample of 45,103 documents, those of 8,193 tokens or more were 0.9% of the documents and held 12% of the tokens. The long documents are taken from FineWeb-Edu itself, so the mix of domains stays the pretraining's.
+- **The literature agrees on both choices:** keep the mix of domains, and upsample long documents within it, without training on them alone.
+  - ProLong ([arXiv 2410.02660](https://arxiv.org/abs/2410.02660), §3.2) did best with 60% long and 40% short data, and found that "training only on long data hurts long-context performance".
+  - Fu et al. ([arXiv 2402.10171](https://arxiv.org/abs/2402.10171)) raised the share of sequences longer than 4K from about 30% to about 70% within each domain, keeping the domains' shares; upsampling one domain alone hurt the others. They found "500 million to 5 billion tokens are enough".
+  - Our 2/3 long rows and 1B tokens are within both.
+- **The builder, `scripts/build_long_docs.py`,** runs as a CPU job on LEM (`plgrid-lem-cpu`). For a length T (8,193; 32,769 in S6):
+  - **Train windows.** It reads the rows of the train split (holdout `train`, the same cut as the trainer's), R rows from each of the 64 segments, with R set so that 110% of the windows needed are found. Each segment's scan starts at the middle of its train rows. The pretraining loader reads its shards from their start, and 4–8B tokens are a small fraction of one shard per loader worker, so no pretraining run reached the middle. A cheap filter on characters comes first (keep a document of at least 2T characters; FineWeb-Edu has about 4.5 characters per token), then exact tokenization as in training: GPT-NeoX, the text plus `<|endoftext|>`. Every document of T tokens or more gives one window of T tokens at a random offset (seed 124), and the windows are shuffled (seed 124). Needed: 954 × 128 × 2/3 = 81,408 windows at 8k; 954 × 32 × 2/3 = 20,352 at 32k.
+  - **Eval windows.** All 262,144 held-out rows (holdout `eval`): every document of T tokens or more gives one window, from the document's start. About 2,300 are expected at 8k.
+  - **Output** in `<D>/data/` (`<D>` = `/lustre/pd03/plgrid/plgllmefficont3/nano/$USER/ctx_extend`): `long_train_<T>.u16` and `long_eval_<T>.u16`, row-major `uint16` arrays of shape `[windows, T]` (the vocabulary's largest id is 50,276), each with a `.json` beside it: rows scanned per segment, documents and windows found, the seeds, the code commit and the census below.
+  - **Census,** recorded in R0: of the documents scanned, the share and the token share of those with at least 2,049, 4,097, 8,193, 16,385, 32,769 and 65,537 tokens.
+- **Mixing them in:** two options of `FineWebEduDataset`.
+  - `long_rows: {path: <long_train file>, pattern: [true, true, false]}`. Row r of a worker's stream, before the per-GPU stride, is a long row when `pattern[r % 3]`, otherwise the packer's next row. Worker w of W takes the long windows w, w + W, w + 2W, … in file order.
+  - `split_rows: k`, for the controls: every row of k·(L−1)+1 tokens, long or packed, becomes k rows of L tokens.
+  - Unset, the stream is today's, bit for bit.
+- **The invariants, each a test:**
+  - no long window is used twice in a run;
+  - a step's rows are the same at 1 and 4 GPUs, with `num_workers` 2 as always;
+  - every step has 2/3 long rows, to within one row;
+  - `split_rows: 4` gives the 8k stream's tokens, in order, in rows of 2,049;
+  - with neither option set, the stream equals today's (a pinned hash).
+
+## Measures
+
+### The long-document eval set
+
+The windows of `long_eval_8193.u16` (`long_eval_32769.u16` in S6): one per held-out document of at least T tokens, from its start, so x₀ … x₈₁₉₂ at 8k. The targets are the last 1,024 tokens of the window, x₇₁₆₉ … x₈₁₉₂. With all 8,192 inputs, each target has 7,168–8,191 tokens of its own document behind it.
+
+| Measure | Definition | Role |
+|---|---|---|
+| **Loss at 8k** | the mean loss on the targets, inputs x₀ … x₈₁₉₁ | decides |
+| **Gain from context** | the loss on the same targets with only the inputs x₆₁₄₄ … x₈₁₉₁ (2,048 tokens, so 1,024–2,047 tokens of context, within any 2k model's training length), minus the loss at 8k | decides. It compares a model with itself, so most of the luck of its pretraining drops out |
+| **Far copies** | the gain on the targets x_t whose pair (x_{t−1}, x_t) occurs earlier in the window, but only before x₆₁₄₄ and not after it | decides: what a copy head can still bring, and what shared keys or values could break |
+| **Near copies** | the gain on the targets whose pair also occurs within x₆₁₄₄ … x_{t−1} | a check: it should be about 0 |
+| **Loss by position** | the mean loss with all inputs, in bins [0, 256), [256, 1k), [1k, 2k), [2k, 4k), [4k, 8k); at 32k also [8k, 16k), [16k, 32k) | shows whether the loss keeps falling with position |
+| **Loss at 2k** | the standard held-out set (8,192 rows of 2,049) scored by the model as extended: `eval_context.py --holdout2k` | the cost at short range, against the start model and the control |
+| **Downstream `fast`** | the eight tasks of `downstream.tasks: fast`, run by each job after training | the cost at short range |
+
+At 32k the same with the targets x₃₁₇₄₅ … x₃₂₇₆₈: inputs from x₃₀₇₂₀ for the gain over 2k, from x₂₄₅₇₆ for the gain over 8k, and far copies counted before x₂₄₅₇₆.
+
+### The probes
+
+Generated by `scripts/eval_probes.py` with fixed seeds. P1 and P2 are set in held-out text: their filler is taken from the long eval windows. P3 uses the published filler. The **cue pool** is the token ids seen at least 10,000 times in pretraining, by `0tr5d8zk`'s `token_counts.pt` (every h12 run saw the same data). A probe sample uses only pool ids that do not occur anywhere in its filler.
+
+| Probe | Construction | Scored | What it tests |
+|---|---|---|---|
+| **P1, copy at distance** | 32 distinct pool ids S, planted in the filler so that S ends d tokens before the context's end; the context ends with S again, and the last 16 tokens of that repeat are the targets. d ∈ {256, 1,024, 2,048, 4,096, 7,168} at 8k; also 15,360 and 30,720 at 32k. 100 samples per d | top-1 accuracy and mean log-probability of the 16 targets | reach. Every cue is unique in the context, so AME's copy heads can solve it |
+| **P2a, recall, one-token keys** | 16 pairs `a_i v_i` (distinct pool ids) at random positions in the filler; the queried pair is the one nearest to distance d; the context ends with `a_j` and the target is `v_j`. d as P1, 100 samples per d | accuracy of the most likely of the 16 values (chance 1/16) and log-probability of `v_j` | recall at distance with unique keys: AME can solve it |
+| **P2b, recall, two-token keys sharing their last token** | as P2a, with pairs `a_i b v_i`, where b is one pool id shared by all 16 pairs; the context ends with `a_j b` | as P2a | AME's attention cannot pick the pair: at b, its scores depend on b, the earlier token ids and the distances, never on `a_j`, because a query is the current token's bank row. It can succeed only by reading all pairs at once and sorting them out in the MLP. Dense's query can carry `a_j` |
+| **P3, passkey** | The format of Mohtashami & Jaggi ([arXiv 2305.16300](https://arxiv.org/abs/2305.16300), §4.2): five parts joined by `\n`. (1) `There is an important info hidden inside a lot of irrelevant text. Find it and memorize them. I will quiz you about the important information there.` (2) Filler. (3) `The pass key is {k}. Remember it. {k} is the pass key.` (4) Filler. (5) `What is the pass key? The pass key is`. The filler is `The grass is green. The sky is blue. The sun is yellow. Here we go. There and back again.` repeated, split between (2) and (4) by the depth and cut to the context length. k is a random integer from 1 to 50,000. Contexts of 2k, 4k and 8k (16k and 32k in S6), the key at depths 10%, 30%, 50%, 70% and 90%, 20 samples per cell | a hit when the first integer in the greedy continuation (up to 8 tokens) equals k, as in the paper; also the mean log-probability of k's tokens after the prompt, which still ranks models that never hit | the task the literature reports, for comparison |
+
+### When a difference counts
+
+- Every comparison pairs two models on the same windows or samples. `scripts/context_tables.py` gives the mean of a difference with a 95% CI from a bootstrap over documents (2,000 resamples, seed 0).
+- **Losses** (at 8k, at 2k): a difference counts when it exceeds 0.022 (AME's seed band at h12) and its CI excludes 0.
+- **Gains and far copies:** no seed band is known. A difference counts when its CI excludes 0 and it exceeds the *LR band*: the difference in the same measure between the two best LRs of `gqa` at h12 (for AME) or of dense at h12 (for dense; for a comparison of the two families, the larger band).
+- **Probes:** accuracy with a Wilson 95% interval. A model *passes* at distance d when its accuracy is at least 0.5.
+
+## The plan
+
+The stages run in order. Within a stage, independent runs are submitted together. A stage's records are written, and the doc committed, before the next stage starts.
+
+### S0. Inventory and copies (no GPU)
+
+1. Make the worktree: `git -C /home/maciej/code/nano worktree add /home/maciej/code/nano-ctx-extend -b ctx_extend ame_main`.
+2. Copy `f61hxi18`'s final checkpoint and its export to LEM, to `<D>/start/f61hxi18/checkpoint` and `<D>/start/f61hxi18/export`:
+   - on entropy, a CPU-only job on h100a (no `--gres`; `/storage_nvme_3` is mounted only there) copies both folders into `~/xfer/f61hxi18`. Check `/home`'s quota first: 120 GB, about 86 GB used on 11-28; the two folders are about 17 GB;
+   - stream them through this machine in one session: `ssh entropy 'tar -C ~/xfer -cf - f61hxi18' | ssh lem 'tar -C <D>/start -xf -'`;
+   - compare `sha256sum` of every file on both ends, then delete `~/xfer/f61hxi18`.
+3. Record in R0 the copies (sizes, hashes) and LEM's quota (`lfs quota -h -p 649 /lustre/pd03`).
+
+### S1. Build, on branch `ctx_extend`
+
+| # | What | Where |
+|---|---|---|
+| B1 | **AME's start options**, typed, in `CheckpointLoadSchema`: `rebuild_slopes: bool = False`, `far_tau_scale: float = 1.0`, `far_tau_min_horizon: Optional[float] = None`. Applied right after a weights-only load, and never on a continuation. `rebuild_slopes` sets every `AMEAttention`'s `slopes` back to the layer's own ladder for this run's `sequence_length`. `far_tau_scale` multiplies τ on the heads whose horizon in that ladder is at least `far_tau_min_horizon`. Both raise on a model without AME layers, or with `slopes` or `learnable_slopes` set. The code logs every layer's new horizons and τ. One helper in `src/core/ame.py` serves the trainer and the eval scripts. It must work under FSDP2 (τ is a sharded parameter there). Scores stay a function of token ids and distance | `src/definitions.py`, `main.py`, `src/core/ame.py` |
+| B2 | **Dense RoPE scaling:** `rope_scaling` beside `rope_base` (`model.encoder.block_fn.attention_fn.rope_scaling`), through `build_attention` and `RoPEAttention` to `RoPE`. Types: `linear` (`factor`) and `llama3` (`factor`, `original_max_position_embeddings`, `low_freq_factor`, `high_freq_factor`); null is today's. `rope_scale_freqs: true` keeps its meaning (`llama3` with 32, 8192, 1, 4); setting both is an error. ABF needs no code: `rope_base` | `src/core/attention.py`, `src/core/model.py` |
+| B3 | **The long-document builder** and its CPU job ([Data](#data-the-long-rows)) | `scripts/build_long_docs.py` |
+| B4 | **`long_rows` and `split_rows`** in `FineWebEduDataset` ([Data](#data-the-long-rows)) | `src/core/datasets.py` |
+| B5 | **`scripts/eval_context.py`:** given an export, the context T, the AME transform (`--slopes trained\|rebuilt`, `--tau-scale`, `--tau-min-horizon`) or dense's RoPE setting (`--rope-scaling`, `--rope-base`), it builds the model at T (the export's config with `common.sequence_length` and the attention's `seq_len` set to T+1), loads the weights strictly, and gives every [measure](#the-long-document-eval-set) with `numerics` `as_trained`. It writes `<D>/eval/<W&B id>/<tag>.json`, plus `<tag>.npz` with the per-window losses for the bootstrap. `--holdout2k` scores the standard 2k held-out set | `scripts/` |
+| B6 | **`scripts/eval_probes.py`:** P1, P2a, P2b and P3 for an export and a setting as in B5; the same output layout | `scripts/` |
+| B7 | **`scripts/context_tables.py`:** reads `<D>/eval` and prints the R tables, with the paired bootstrap CIs | `scripts/` |
+| B8 | **Configs** in `configs/ctx_extend/`: one per (start model, stage), each composed from the LEM config of the start model's recipe plus the [recipe](#the-recipe); the LR and RoPE grids as `^` keys. The bases: AME `mha` `configs/standard/ame_h12.yaml` (`f61hxi18`'s recipe; `_4gpu` at h16); `gqka` and `gqa` `configs/ame_kv/ame_<layout>_h12.yaml` and `…_h16_4gpu.yaml`; dense h12 `configs/ame_gate/dense_h12_Aelem_sig_lr7.yaml` (`mn4us9qy`'s); dense h16 S5a's config. Also S5a's pretraining configs. Also `scripts/paired_gap.py` from branch `bank_sigma_grid`, for paired train-loss gaps between runs of a stage | `configs/ctx_extend/` |
+
+**Tests (CPU),** in `tests/`, each named after its item:
+
+- **B1:** after a weights-only load of a 2k AME checkpoint into an 8k model, every layer's `slopes` equals `horizon_ladder(…, 8193, …)`; without the option they equal the checkpoint's. Exactly the heads whose new horizon is at least the threshold get τ × f. A continuation applies neither. Under FSDP2 (the existing 2-process CPU harness), the full τ equals the 1-process result.
+- **B2:** `rope_scaling: null` gives today's tables bit for bit, and `llama3` (32, 8192, 1, 4) gives `rope_scale_freqs: true`'s. `linear` with factor s gives at position s·p the unscaled table's values at p. An 8k dense model loads a 2k checkpoint strictly.
+- **B4:** the five [invariants](#data-the-long-rows).
+- **B5:** on a 2k export, `--holdout2k` with `--slopes trained` equals `eval_holdout.py`'s `holdout_ce` to 1e-6. The far-copy and near-copy masks are right on a hand-made sequence.
+- **B6:** samples are identical for one seed, and every cue is unique in its context.
+
+**Gate:** `black --check` clean and the CPU tests green on `ctx_extend`, with the pytest summary line quoted in R1.
+
+**Smoke on LEM** (about 2 GPU-h). Each run is a config of B8 with `n_steps` set:
+
+| Smoke | Run | Checks |
+|---|---|---|
+| K1 | `ext8k_ame_gqa_h12`, 30 steps, 1 GPU | the load is strict; the log shows the rebuilt horizons and the scaled τ; step 1's train loss is within 0.3 of `0tr5d8zk`'s last (a broken load gives about 10); no NaN; s/step; peak memory |
+| K2 | `ext8k_dense_abf_h12`, 30 steps | the same for dense, against `mn4us9qy`'s last train loss; the gate's weights load |
+| K3 | `ext8k_ame_mha_h12`, 10 steps | the torch.save checkpoint with a v1 bank sidecar loads |
+| K4 | `ext8k_ame_gqa_h16`, 20 steps, 4 GPUs | FSDP2 and memory-parallel banks load and train; τ is scaled on the sharded parameter |
+| K5 | `eval_context.py --holdout2k` on `0tr5d8zk`'s export | equals its logged `final_ce` within 0.001 (`final_ce_as_logged`) |
+
+The measured s/step replace the estimates in [Budget](#budget).
+
+### S2. Zero-shot at 8k (no training)
+
+- `eval_context.py` and `eval_probes.py` at 8k on the four h12 start exports:
+  - each of the three AME models with five settings: slopes as trained; rebuilt; rebuilt with τ × 1.25, × 1.5 and × 2 on the heads whose new horizon is at least 2,048 (heads 7–11);
+  - dense with four: plain RoPE, PI ×4, NTK-by-parts ×4, base 500,000.
+- One or a few 1-GPU jobs on LEM, about 2 GPU-h: plain `sbatch` scripts run in a LEM clone of `ctx_extend`, with the environment activated as `configs/_cluster/lem.yaml` does it.
+- **Decide the AME start setting** by [table 1](#1-the-ame-start-setting-s2); it starts every 8k AME run.
+- Dense's method is not picked here: methods that do poorly without training, such as PI, do well after it.
+  - PI was made to be fine-tuned: 1,000 steps at LR 2e-5 took LLaMA 7B from 2k to 32k, and its passkey reach covered the 32,768 tokens after 200 steps ([arXiv 2306.15595](https://arxiv.org/abs/2306.15595)).
+  - In continued pretraining, the larger base (ABF, 10,000 → 500,000) did slightly better than PI and was the only variant that kept first-sentence retrieval up to 32,768 tokens ([arXiv 2309.16039](https://arxiv.org/abs/2309.16039)).
+- These are also the "before" numbers of the h12 models (R2).
+
+### S3. The h12 extensions
+
+| # | Run | Start | LR | AME start / dense RoPE | Est. GPU-h |
+|---|---|---|---|---|---:|
+| A1 | `ext8k_ame_mha_h12_lr10` | `f61hxi18` (copied in S0) | 10 | S2's setting | 2.0 |
+| A2 | `ext8k_ame_gqka_h12_lr10` | `oqir5gzy` | 10 | S2's setting | 2.0 |
+| A3 | `ext8k_ame_gqa_h12_lr10` | `0tr5d8zk` | 10 | S2's setting | 2.0 |
+| A4 | `ext8k_ame_gqa_h12_lr9` | `0tr5d8zk` | 9 | S2's setting | 2.0 |
+| A5 | `ext8k_ame_gqa_h12_lr11` | `0tr5d8zk` | 11 | S2's setting | 2.0 |
+| D1 | `ext8k_dense_pi_h12_lr9` | `mn4us9qy` | 9 | PI ×4 | 1.75 |
+| D2 | `ext8k_dense_ntk_h12_lr9` | `mn4us9qy` | 9 | NTK-by-parts ×4 | 1.75 |
+| D3 | `ext8k_dense_abf_h12_lr9` | `mn4us9qy` | 9 | base 500,000 | 1.75 |
+| D4, D5 | `ext8k_dense_<method>_h12_lr8`, `…_lr10` | `mn4us9qy` | 8, 10 | the method of [table 2](#2-denses-rope-method-s3) | 3.5 |
+
+- A1–A5 and D1–D3 go in together; D4 and D5 follow once D1–D3 are scored.
+- **Edges:** if `gqa`'s best LR is 9 or 11, it runs once more at 8 or 12; the same for dense at 7 or 11.
+- **Reruns:** if `gqa`'s best LR is not 10, `mha` and `gqka` run again at it (A6, A7).
+- **Every finished run is scored:** `eval_context.py` at 8k as the run left the model (its slopes and τ are in the export), `--holdout2k`, and `eval_probes.py`. Downstream `fast` is in the job.
+- Records: R3 (the runs) and R4 (the results).
+
+### S4. The layout, and the h12 controls
+
+1. **Decide the layout** by [table 3](#3-the-ame-layout-s4), and write the decision with its numbers in the Decisions log.
+2. **Controls:** `ctl2k_ame_<layout>_h12_lr<best>` from the chosen layout's start model and `ctl2k_dense_h12_lr<best>` from `mn4us9qy`, each at its family's best LR (about 1.5 and 1.3 GPU-h).
+3. **Score the controls** at 2k (`--holdout2k`) and at 8k, zero-shot, with the start setting their extensions used.
+4. **Write the h12 verdict** by [table 4](#4-ame-against-dense-s4-at-h12-s5-at-h16), and decide on S7 by [its trigger](#5-the-triggers).
+
+### S5. h16
+
+a. **The pair on one cluster:** pretrain dense v6 at h16 on LEM as `std_dense_h16_lr7_v6_4gpu`, the recipe of `doma3i9b` (about 15 GPU-h). Its config: `configs/standard/dense_h16_4gpu.yaml` if recipe v6 is committed on `ame_main` by then (merge `ame_main` into `ctx_extend` to get it); otherwise `configs/ctx_extend/std_dense_h16_lr7_v6_4gpu.yaml`, which is `configs/ame_gate/dense_h16_Aelem_sig_4gpu.yaml` (LEM, 4 GPUs) with `trainer.learning_rate: 7` and the v6 name and tags. Either composes to `doma3i9b`'s model, data and training but for the cluster: check that with a test before submitting. If the layout is `mha`, also `std_ame_h16_lr8_v5_4gpu` (`configs/standard/ame_h16_4gpu.yaml`; about 19 GPU-h) and `std_ame_h12_lr8_v5` (`configs/standard/ame_h12.yaml`; about 5 GPU-h), and S3's `mha` run is repeated from the LEM h12 model at the best LR. Each new model is compared with its entropy twin by `final_ce`: expect them within about 0.02.
+
+b. **Zero-shot at 8k** of the h16 start models: the chosen AME layout with S2's five settings, dense with its method. If another AME setting is better at h16 by [table 1](#1-the-ame-start-setting-s2), the h16 runs use it.
+
+c. **Extensions,** from LEM-trained start models only (`8qox0xs1` or `v9310pxn`, or S5a's models): the chosen AME layout at h12's best LR and one step lower; dense likewise (four runs, about 4.3 and 3.6 GPU-h each). The edge rule applies. If the layout came from row 3 of table 3, `gqka` and `gqa` both run at the best LR (one more run).
+
+d. **Controls:** `ctl2k_` for both families at their best h16 LR (about 3.4 and 2.9 GPU-h).
+
+e. **Score** as in S3, and **write the h16 verdict** (table 4). It answers Q1, Q3 and Q4; h12 supports it.
+
+### S6. 32k (only if its trigger holds)
+
+- **Trigger:** see [table 5](#5-the-triggers). If it fails, record which condition failed and skip to S8.
+- **Data:** `scripts/build_long_docs.py` for T = 32,769.
+- **Zero-shot screen at 32k,** from the S5 8k models at their best LR:
+  - AME: slopes rebuilt for 32k, τ × 1, 1.25 and 1.5 on the heads whose new horizon is at least 8,192;
+  - dense: its method set for 32k.
+  - Pick the AME setting by table 1.
+- **Runs:** `ext32k_ame_<layout>_h16_lr<n>` and `ext32k_dense_<method>_h16_lr<n>`, at their 8k best LR (about 7 and 5.5 GPU-h).
+- **Score** at 32k: the gain over 2k and over 8k, far copies before x₂₄₅₇₆, loss by position, and the probes up to d = 30,720.
+
+### S7. From scratch (only if its trigger holds)
+
+- **Trigger:** see [table 5](#5-the-triggers). If it fails, record it and skip.
+- **Runs, at h12:**
+
+| # | Run | What | Est. GPU-h |
+|---|---|---|---:|
+| F1 | `pre_ame_<layout>_h12_hf16_lr8` | AME pretrained at 2k, 4B tokens, with `common.attention.ame.horizon_factor: 16`: its ladder is then already the 8k ladder (16 … 32,784 tokens) | 5 |
+| F2 | `ext8k_ame_<layout>_h12_hf16_lr<best>` | F1 extended as in S3, with `rebuild_slopes: false` and `far_tau_scale: 1`: its slopes and τ were trained for 8k already | 2 |
+| F3 | `pre8k_ame_<layout>_h12_lr8` | AME pretrained at 8k from step 0: 4B tokens, 3,815 steps of 128 × 8,193, with the long-row mix throughout (it needs about 325,000 train windows; build them) | 7 |
+| F4 | `pre8k_dense_h12_lr7` | the same for dense, with plain RoPE (base 10,000) | 6 |
+
+- **Read them:**
+  - if F3's gain from context reaches at least 0.8 of F4's, AME's attention can use 8k at this size, and the problem is the extension, which F2 tests;
+  - if not, AME's attention is the limit at this size.
+- Write the conclusion into Q1.
+
+### S8. The report
+
+1. Fill the [Summary](#summary) and the Decisions log.
+2. In [ame_inference_plan.md](ame_inference_plan.md), keep P2's pointer to this doc current.
+3. Set the status line to complete.
+4. Update the memory note `project_ame_context_extension.md`.
+5. Commit the doc on `ame_main` (only its own hunks) and on `ctx_extend`. Push nothing. Merge nothing.
+
+## Decision tables
+
+### 1. The AME start setting (S2)
+
+| Step | Rule |
+|---|---|
+| 1 | The lowest loss at 8k, averaged over the three h12 AME models (each model's windows weighted equally) |
+| 2 | If another setting's difference to it has a CI that includes 0, the one of the two with the larger far-copy gain |
+| 3 | Still level: the smaller τ factor |
+
+At h16 (S5b) and 32k (S6) the same rule, over the models of that stage.
+
+### 2. Dense's RoPE method (S3)
+
+| Step | Rule |
+|---|---|
+| 1 | Of D1–D3, the lowest loss at 8k |
+| 2 | Level (by [the rule](#when-a-difference-counts)): the larger gain from context |
+| 3 | Still level: ABF, the one with a single number to set |
+
+### 3. The AME layout (S4)
+
+The first row that holds decides.
+
+| What the h12 runs show at 8k | Decision |
+|---|---|
+| 1. No layout gains from the longer context: every layout's gain has a CI that includes 0, or is below 0.01 nats | not a question of layout. Run S7 before any h16 AME run |
+| 2. `gqka` and `gqa` both fall further behind `mha`: in loss at 8k by 0.022 more than at 2k, or in gain by more than the LR band | sharing values hurts at length. Then `mha`, whose cache is as large as dense's. The other option is a grouped model whose far heads share their values with near heads, the `slopes` option in another order. That needs a new 2k pretraining, because a trained head cannot take over another's slope, so ask Maciej before choosing it |
+| 3. `gqka` is better than `gqa`, in loss at 8k or in gain | `gqka`, once h16 shows the same (S5c runs both) |
+| 4. Otherwise | `gqa` |
+
+### 4. AME against dense (S4 at h12, S5 at h16)
+
+| Measure | Reading |
+|---|---|
+| R = AME's gain from context / dense's, both extended, with its CI | R ≥ 0.8: AME uses the long context about as well as dense. 0.5 ≤ R < 0.8: it uses less of it. R < 0.5: little of it |
+| The same ratio for far copies | how much of that is copying |
+| The loss gap AME − dense at 8k, minus the same gap at 2k (both extended) | if it counts and is positive, AME falls further behind with context |
+| The 2k loss and downstream `fast` of each extended model, against its start model and its control | the cost at short range, and how much of it the longer rows cause |
+| P1, P2a, P2b, P3: the largest distance each model passes | what each attention can and cannot retrieve |
+
+### 5. The triggers
+
+| Stage | Runs when | Otherwise |
+|---|---|---|
+| S6, 32k | (a) at h16, both families' extended models gain from context (CI excludes 0); (b) the builder finds at least 22,400 train windows of 32,769 tokens in one CPU job of at most 24 h; (c) there are at least 100 held-out documents of 32,769 tokens or more | skipped, with the reason recorded. If only (c) fails, ask Maciej whether to add an outside set of long documents for the 32k eval (PG-19's test split is the usual one) |
+| S7, from scratch | at h12, row 1 of table 3 holds, or the chosen AME layout's R is below 0.5 | skipped, with the reason recorded |
+
+## Budget
+
+LEM GPU-hours, estimated from the 2k step times on LEM:
+
+- **AME:** h12 4.4 s/step on 1 GPU; h16 2.0 s/step on 4 GPUs.
+- **Dense:** h12 3.8 s/step; h16 1.6 s/step.
+- **Longer rows:** FLOPs per token grow by ×1.35 (h12) and ×1.30 (h16) at 8k, and by ×2.7 and ×2.5 at 32k. The estimates take ×1.5 at 8k as a margin.
+- **Overhead:** about 0.3 h per run for the start, the final eval, the export and downstream.
+
+K1–K5 measure the real s/step.
+
+| Stage | Runs | GPU-h |
+|---|---|---:|
+| S1 | smoke K1–K5 | 2 |
+| S2 | 19 zero-shot settings and probes | 2 |
+| S3 | 10 runs, plus up to 4 edge or rerun runs | 19 (+8) |
+| S4 | 2 controls, scoring | 4 |
+| S5 | dense h16 pretraining on LEM (15), 4–5 extensions, 2 controls, scoring | 40 (+4); +24 if `mha` |
+| S6 | 2 runs and the screen, if triggered | 14 |
+| S7 | 4 runs, if triggered | 20 |
+| **Total** | | **67 without the conditional runs; at most about 140** |
+
+Ask Maciej before the total passes **160 GPU-h**. CPU jobs (the builder, conversions) run on `plgrid-lem-cpu`.
+
+## Rules for the agent
+
+**Where things go**
+
+- **This doc is the record.** After each stage, fill its R tables and commit the doc. Commit on `ame_main` in `/home/maciej/code/nano`, staging only this doc's hunks, and on `ctx_extend`. Other sessions keep uncommitted changes in the main checkout; on 12-19: the dense v6 configs in `configs/standard/` and `tests/test_ame_gates.py`, `tests/test_ame_gqa.py`, `tests/test_dense_gates.py`, `documents/notes/ame_async.md`, `scripts/free_gpus.sh`, `documents/presentations/` and `documents/scripts/ame_async.ipynb`. Never stage them: `git add` this doc by its path, and check `git diff --cached --stat` before committing.
+- **Code only on `ctx_extend`,** in `/home/maciej/code/nano-ctx-extend`, reached by absolute path and `git -C`. Never change the session's working directory, never switch the main checkout's branch.
+- **Never push, never merge into `ame_main`, never delete a branch.** Merging is Maciej's decision at the end.
+
+**Submitting and secrets**
+
+- **Submit from the worktree,** with everything committed (`run_exp.py` pushes untracked files too), using `run_exp.py`'s steps in two halves (documents/concepts/evaluation.md, "Submitting without leaving your W&B key on the cluster"). The W&B key stays in the environment and reaches LEM on stdin only: never in an argument list, a file, a commit or memory.
+- **LEM:**
+  - every job excludes node r16-11;
+  - nothing over 1 GB runs on the login node;
+  - batch ssh commands into few sessions; a hung `ssh lem` is fixed with `ssh -O exit lem`;
+  - check the file and space quota before large writes;
+  - steps 4–7× slower with the GPU idle between steps is Lustre, not the code: record it and let the run go on.
+- **Entropy** is only for S0's copy, from `mstefaniak`, one ssh session at a time.
+
+**Watching runs**
+
+- Know each run's expected s/step and range of loss before it starts.
+- Check about 2 minutes after a run starts (job state, the first steps, the first W&B row), then wake at the runs' expected end. No checks in between unless a job dies or a loss is NaN.
+- End every turn with `⏳ WAITING — <what runs> · wake trigger: <…>` or `✅ DONE — <…>`.
+
+**Deciding and asking**
+
+- **Decide by the tables above,** pick the recommended option, write one line on why in the Decisions log, and go on.
+- **Ask Maciej only for:**
+  - a change of scope, target or success criteria;
+  - the second option of table 3, row 2;
+  - more than 160 GPU-h;
+  - cancelling a job (first name its job id and config);
+  - anything outward-facing.
+- Never message other sessions.
+
+**Numbers and records**
+
+- A number in this doc carries its W&B id, job id or export path.
+- A run that failed or was cancelled is listed in R3 as "ignore", with the reason.
+- `final_ce` is rounded through bf16 (±0.008); the eval scripts' float64 numbers decide.
+- Never write to a W&B run that is still going.
+
+## What can mislead
+
+- **One pretraining run per layout.** Which heads learn to copy is partly luck: `gqka` starts from `mha`'s banks, yet only one of the nine copy heads each of them ends with is the same. A `gqka` win has to repeat at h16.
+- **`f61hxi18` is a favourable reference.** It is the best of nine gate variants and was trained on entropy, whose FineWeb is another copy. That can widen the loss gaps to the grouped models, but much less the gains.
+- **Far heads share in the grouped models.** With 8k slopes, the five far heads of a grouped h12 model read three value heads. In the 26-model study above, halving the key-value heads did not hurt a dense model, but four query heads per key-value head together with sliding windows cost 9 points on a long-context benchmark (HELMET). AME's slopes act somewhat like a soft window (an analogy, not a measurement).
+- **The QK-norm** was the most harmful choice in that study. All our models use it, so it cannot decide anything here, but it may hold all of them back. Raising τ is the counter-measure for AME; dense learns its τ.
+- **Dense's method is chosen at h12 and one LR,** then kept at h16 and 32k.
+- **A lower loss at 8k does not show that far context is used.** AME's distance term is ALiBi's linear penalty, with its own ladder of slopes, and ALiBi's long contexts act as a window: under sliding-window evaluation it "cannot improve perplexity" beyond its training length (Press et al., [arXiv 2108.12409](https://arxiv.org/abs/2108.12409), App. B.2), and for distant tokens it is "highly similar to windowed attention" (Chi et al., [arXiv 2212.10356](https://arxiv.org/abs/2212.10356)). Hence the gain from context and the far copies, which compare a model with itself on a 2k window.
+- **The 8k `final_ce`** is measured on packed rows, mostly short documents. The long-document set decides, not it.
+- **The eval documents** are FineWeb-Edu's long documents only. Books or code may behave otherwise.
+- **The extension changes the data too:** more long documents. The controls separate that from the longer rows.
+- **Models this small** score low on any long-context task. Read the probes relative to each other, not against published numbers for 7B models.
+
+## Records
+
+### R0. Inventory
+
+| Item | Value | Source, date |
+|---|---|---|
+| Start checkpoints and exports on LEM | the five LEM rows of [Starting models](#starting-models): all present, each export with `config.yaml`, `meta.json`, `model.safetensors` | listed on LEM, 2026-12-19 |
+| LEM project 649 quota | 19.76T of 26.37T soft; 740,244 files of 1,887,232 soft | `lfs quota`, 2026-12-19 |
+| `f61hxi18` copied to `<D>/start/f61hxi18` | | |
+| Census at 8k | | |
+| Census at 32k (S6) | | |
+
+### R1. Build
+
+| Item | Commit | Result |
+|---|---|---|
+| B1–B8 | | |
+| Tests and black | | |
+| K1–K5 | | |
+| Measured s/step: AME h12, dense h12, AME h16 | | |
+
+### R2. Zero-shot at 8k (S2, S5b, S6)
+
+| Model | Setting | Loss at 8k | Gain from context | Far copies | Loss at 2k | P1 largest d passed | P2a | P2b | P3 |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+
+### R3. Runs
+
+| Stage | # | W&B name | W&B id | Job | Start model | LR | Setting | s/step | `final_ce` (own length) | State |
+|---|---|---|---|---|---|---|---|---:|---:|---|
+
+### R4. Results at h12 (S3, S4)
+
+| Model | Loss at 8k | Gain from context | Far copies | Loss by position (5 bins) | Loss at 2k | Downstream `fast` (mean; LAMBADA) | P1 | P2a | P2b | P3 |
+|---|---:|---:|---:|---|---:|---|---|---|---|---|
+
+### R5. Results at h16 (S5)
+
+Columns as R4.
+
+### R6. 32k (S6)
+
+### R7. From scratch (S7)
+
+### Decisions log
+
+| Date | Stage | Decision | Numbers it rests on |
+|---|---|---|---|
+
+### Log
+
+Dated lines: what was submitted, what failed and why, what was re-run.
