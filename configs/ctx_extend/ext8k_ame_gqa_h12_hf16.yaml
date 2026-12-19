@@ -1,0 +1,38 @@
+# S7 of documents/notes/context_extension.md, F2: F1 (pre_ame_gqa_h12_hf16.yaml),
+# extended from 2k to 8k by the recipe in _ext8k.yaml, with its slopes and tau as
+# trained: F1 trained the 8k ladder already, so nothing is rebuilt or scaled. The
+# start checkpoint is F1's final one, given on the command line:
+#   trainer.checkpoint.load.path='/lustre/.../<F1 run>/checkpoint/<job>/0/step_3814'
+# The LR is gqa's best at h12 (S3: 2^-9).
+defaults:
+  - pre_ame_gqa_h12_hf16
+  - _ext8k
+  - _self_
+
+trainer:
+  learning_rate: 9
+  checkpoint:
+    load:
+      path: ??? # F1's final checkpoint, on the command line
+      rebuild_slopes: false
+      far_tau_scale: 1.0
+
+infrastructure:
+  slurm:
+    job-name: ext8k_ame_gqa_h12_hf16
+    time: "0-04:00:00" # twice the 2.0 GPU-h estimate, as the S3 runs
+  metric_logger:
+    name: ext8k_ame_gqa_h12_hf16_lr${eval:'int(${trainer.learning_rate})'}
+    tags:
+      - ame
+      - h12
+      - ame_kv
+      - gqa
+      - standard_v5
+      - bank_lr4
+      - bank_std1e4
+      - dff_matched
+      - gate_Aelem_sig
+      - ctx_extend
+      - ext8k
+      - pre_hf16

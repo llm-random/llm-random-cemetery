@@ -1427,11 +1427,23 @@ ROPE_KEYS = {
 }
 
 
+# S7's runs, from scratch (tested below, by test_s7_*): F1-F4.
+S7_CONFIGS = {
+    "pre_ame_gqa_h12_hf16": ("ame_kv", "ame_gqa_h12"),
+    "ext8k_ame_gqa_h12_hf16": ("ctx_extend", "ext8k_ame_gqa_h12"),
+    "pre8k_ame_gqa_h12": ("ame_kv", "ame_gqa_h12"),
+    "pre8k_dense_h12": ("ame_gate", "dense_h12_Aelem_sig_lr7"),
+}
+
+
 def ctx_configs():
+    """The extensions and controls of S3-S5 (B8)."""
     return sorted(
         name[: -len(".yaml")]
         for name in os.listdir(CTX_CONFIGS)
-        if name.endswith(".yaml") and not name.startswith("_")
+        if name.endswith(".yaml")
+        and not name.startswith("_")
+        and name[: -len(".yaml")] not in S7_CONFIGS
     )
 
 
@@ -1565,6 +1577,142 @@ def test_b8_every_config_passes_the_submit_check(name):
     checked = check_point(config)
     assert checked.trainer.n_steps == 954
     assert config["infrastructure"]["metric_logger"]["name"].endswith("_lr9")
+
+
+def test_s7_the_configs_are_the_ones_on_disk():
+    on_disk = {
+        name[: -len(".yaml")]
+        for name in os.listdir(CTX_CONFIGS)
+        if name.endswith(".yaml") and not name.startswith("_")
+    }
+    assert set(S7_CONFIGS) <= on_disk
+    assert on_disk - set(S7_CONFIGS) == set(ctx_configs())
+
+
+F1_PATH = "/lustre/x/pre_ame_gqa_h12_hf16_lr8/checkpoint/1/0/step_3814"
+S7_NAME_KEYS = {
+    "infrastructure.metric_logger.name",
+    "infrastructure.metric_logger.tags",
+    "infrastructure.slurm.job-name",
+    "infrastructure.slurm.time",
+}
+LENGTH_KEYS = {
+    "common.batch_size",
+    "common.sequence_length",
+    "model.encoder.block_fn.attention_fn.seq_len",
+    "trainer.eval_dataloader.dataset.max_samples",
+    "trainer.eval_dataloader.dataset.sequence_length",
+    "trainer.eval_dataloader.total_batch_size",
+    "trainer.train_dataloader.dataset.long_rows",
+    "trainer.train_dataloader.dataset.sequence_length",
+    "trainer.train_dataloader.total_batch_size",
+}
+
+
+def s7_config(name):
+    overrides = [f"trainer.checkpoint.load.path={F1_PATH}"] if "ext8k" in name else []
+    return composed_config("ctx_extend", name, overrides)
+
+
+@pytest.mark.parametrize("name", sorted(S7_CONFIGS))
+def test_s7_a_config_is_its_start_recipe_plus_what_s7_changes(name):
+    """F1 changes the ladder's top alone; F3 and F4 the length and the rows (F4 also
+    how it checkpoints and scores); F2 is an S3 extension of F1 that keeps F1's
+    slopes and tau."""
+    config = s7_config(name)
+    base = composed_config(*S7_CONFIGS[name])
+    changed = leaf_differences(config, base) - S7_NAME_KEYS
+    ame = config["common"]["attention"].get("ame", {})
+    trainer = config["trainer"]
+    dataset = trainer["train_dataloader"]["dataset"]
+    tags = config["infrastructure"]["metric_logger"]["tags"]
+    lr = int(trainer["learning_rate"])
+    assert config["infrastructure"]["metric_logger"]["name"] == f"{name}_lr{lr}"
+    assert "ctx_extend" in tags
+    assert config["infrastructure"]["slurm"]["exclude"] == "r16-11"
+    attention = config["model"]["encoder"]["block_fn"]["attention_fn"]
+
+    # common.attention reaches the layers as the model's attention_fn.attention.
+    hf16 = {
+        "common.attention.ame.horizon_factor",
+        "model.encoder.block_fn.attention_fn.attention.ame.horizon_factor",
+    }
+    if "hf16" in name:
+        assert attention["attention"]["ame"]["horizon_factor"] == 16
+
+    if name == "pre_ame_gqa_h12_hf16":
+        assert changed == hf16
+        assert ame["horizon_factor"] == 16 and lr == 8
+        assert config["common"]["sequence_length"] == 2049
+        assert attention["seq_len"] == 2049  # the ladder: 16 ... 16 x 2,049
+    elif name == "ext8k_ame_gqa_h12_hf16":
+        # The S3 extension of gqa, but from F1 and with F1's slopes and tau kept.
+        assert changed == hf16 | {
+            "trainer.learning_rate",
+            "trainer.checkpoint.load.path",
+            "trainer.checkpoint.load.rebuild_slopes",
+            "trainer.checkpoint.load.far_tau_min_horizon",
+        }
+        load = trainer["checkpoint"]["load"]
+        assert load["path"] == F1_PATH and load["only_weights"] is True
+        assert load["rebuild_slopes"] is False and load["far_tau_scale"] == 1.0
+        assert ame["horizon_factor"] == 16 and lr == 9
+        assert "ext8k" in tags
+    else:
+        allowed = set(LENGTH_KEYS)
+        if name == "pre8k_dense_h12":
+            allowed |= {
+                "downstream.tasks",
+                "trainer.checkpoint.requeue",
+                "trainer.checkpoint.resume",
+                "trainer.checkpoint.save.export_path",
+                "trainer.checkpoint.save.interval",
+                "trainer.checkpoint.save.keep_last",
+            }
+        assert changed <= allowed, sorted(changed - allowed)
+        assert config["common"]["sequence_length"] == 8193
+        assert config["common"]["batch_size"] == 128
+        assert trainer["gradient_accumulation_steps"] == 16  # 8 rows of 8,192
+        assert trainer["n_steps"] == 3815 and trainer["n_tokens_b"] is None
+        assert dataset["seed"] == 123  # pretraining's rows
+        assert dataset["long_rows"]["pattern"] == [True, True, False]
+        assert dataset["long_rows"]["path"].endswith(
+            "/ctx_extend/data/pre8k/long_train_8193.u16"
+        )
+        assert trainer["eval_dataloader"]["dataset"]["max_samples"] == 2048
+        assert trainer["checkpoint"]["resume"] == "auto"
+        assert trainer["checkpoint"]["requeue"] is True
+        assert trainer["checkpoint"]["save"]["export_path"] == "export"
+        assert config["downstream"]["tasks"] == "fast"
+        assert "pre8k" in tags
+        if name == "pre8k_ame_gqa_h12":
+            assert "horizon_factor" not in ame and lr == 8
+        else:
+            assert lr == 7 and attention["rope_base"] == 10000
+            assert "rope_scaling" not in attention
+
+
+@pytest.mark.parametrize("name", sorted(S7_CONFIGS))
+def test_s7_every_config_passes_the_submit_check(name):
+    """run_exp.py's check of a grid point: the schema, and the run's steps."""
+    from src.definitions import check_point
+
+    checked = check_point(s7_config(name))
+    assert checked.trainer.n_steps == (954 if "ext8k" in name else 3815)
+
+
+def test_s7_f1s_ladder_reaches_16_contexts():
+    """horizon_factor 16 at 2,049 tokens gives the ladder a model built for 8,193
+    with the default factor 4 has: the same 16-token bottom, a top within 0.04%."""
+    from src.core.ame import DEFAULT_HORIZON_FACTOR, horizon_ladder
+
+    tau = 1.0
+    f1 = horizon_ladder(12, tau, 2049, 16, 16)
+    at_8k = horizon_ladder(12, tau, 8193, 16, DEFAULT_HORIZON_FACTOR)
+    assert DEFAULT_HORIZON_FACTOR == 4
+    torch.testing.assert_close(tau / f1[0], torch.tensor(16.0))
+    torch.testing.assert_close(tau / f1[-1], torch.tensor(16.0 * 2049))
+    torch.testing.assert_close(f1, at_8k, rtol=4e-4, atol=0)
 
 
 def test_s5a_the_lem_dense_h16_v6_config_is_doma3i9bs_but_for_the_cluster():

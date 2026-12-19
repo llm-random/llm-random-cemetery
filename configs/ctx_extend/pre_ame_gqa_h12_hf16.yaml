@@ -1,0 +1,33 @@
+# S7 of documents/notes/context_extension.md, F1: AME gqa h12 pretrained at 2k as
+# 0tr5d8zk was (configs/ame_kv/ame_gqa_h12.yaml: LEM, 1 GPU, 2^-8, 3,815 steps of
+# 1,048,576 tokens, seed 123), with the top of the ALiBi ladder at 16 x 2,049 tokens
+# instead of 4 x: the ladder runs from 16 to 32,784 tokens, the ladder an 8k model
+# has. F2 (ext8k_ame_gqa_h12_hf16.yaml) extends it to 8k with its slopes and tau as
+# trained. The slopes are computed, not drawn, so every weight inits as 0tr5d8zk's.
+defaults:
+  - ../ame_kv@_here_: ame_gqa_h12
+  - _self_
+
+common:
+  attention:
+    ame:
+      horizon_factor: 16 # the ladder's top at 16 x seq_len (default 4)
+
+infrastructure:
+  slurm:
+    job-name: pre_ame_gqa_h12_hf16
+    time: "0-10:00:00" # twice the 5 GPU-h estimate of the plan's S7
+  metric_logger:
+    name: pre_ame_gqa_h12_hf16_lr${eval:'int(${trainer.learning_rate})'}
+    tags:
+      - ame
+      - h12
+      - ame_kv
+      - gqa
+      - standard_v5
+      - bank_lr4
+      - bank_std1e4
+      - dff_matched
+      - gate_Aelem_sig
+      - ctx_extend
+      - pre_hf16

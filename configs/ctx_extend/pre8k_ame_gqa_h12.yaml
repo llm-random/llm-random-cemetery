@@ -1,0 +1,45 @@
+# S7 of documents/notes/context_extension.md, F3: AME gqa h12 pretrained at 8k from
+# step 0. 0tr5d8zk's recipe (configs/ame_kv/ame_gqa_h12.yaml: LEM, 1 GPU, 2^-8, 3,815
+# steps of 1,048,576 tokens, seed 123) with rows of 8,193 tokens, and the
+# extensions' long-row mix throughout: two rows in three are windows inside one
+# held-in document of 8,193 tokens or more, from S7's own build (363,865 windows,
+# LEM job 6640533; a run uses 325,547). The ALiBi ladder is built for 8,193 at init:
+# 16 to 4 x 8,193 tokens, the ladder an extension rebuilds.
+defaults:
+  - ../ame_kv@_here_: ame_gqa_h12
+  - _self_
+
+common:
+  sequence_length: 8193 # the model sees 8,192 = 64 x 128 tokens: flex blocks align
+  batch_size: 128 # rows per step: 1,048,576 tokens, as in pretraining at 2k
+
+trainer:
+  # gradient_accumulation_steps stays 16: micro-batches of 8 rows of 8,192 tokens,
+  # 65,536 tokens, as pretraining's 32 rows of 2,048.
+  train_dataloader:
+    dataset:
+      long_rows:
+        path: /lustre/pd03/plgrid/plgllmefficont3/nano/${oc.env:USER}/ctx_extend/data/pre8k/long_train_8193.u16
+        pattern: [true, true, false]
+  eval_dataloader:
+    dataset:
+      max_samples: 2048 # 2,048 rows of 8,192 = 16.8M tokens, as the 2k set's
+
+infrastructure:
+  slurm:
+    job-name: pre8k_ame_gqa_h12
+    time: "0-14:00:00" # twice the 7 GPU-h estimate of the plan's S7
+  metric_logger:
+    name: pre8k_ame_gqa_h12_lr${eval:'int(${trainer.learning_rate})'}
+    tags:
+      - ame
+      - h12
+      - ame_kv
+      - gqa
+      - standard_v5
+      - bank_lr4
+      - bank_std1e4
+      - dff_matched
+      - gate_Aelem_sig
+      - ctx_extend
+      - pre8k
