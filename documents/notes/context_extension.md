@@ -1,6 +1,6 @@
 # Context extension of AME and dense: plan and record
 
-**Status (2026-12-19): in progress, S2.** S0 and S1 are done (R0, R1). S2's zero-shot jobs are running; D1–D3 of S3 and S5a's dense h16 pretraining run alongside (Decisions log). Maciej asked for this plan on 2026-12-19 and starts it with a `/goal`. The agent works through [the plan](#the-plan) stage by stage, writes every result into [Records](#records) and keeps this status line current. The h12 layout test planned on 2026-12-16 in [ame_inference_plan.md](ame_inference_plan.md) (phase P2) is stage S3 here; that doc now points here.
+**Status (2026-12-19): in progress, S3.** S0–S2 are done (R0–R2); AME starts every 8k run with its slopes rebuilt and τ as trained (Decisions log). S3's runs A1–A5 and D1–D3 are training, and S5a's dense h16 pretraining runs alongside. Maciej asked for this plan on 2026-12-19 and starts it with a `/goal`. The agent works through [the plan](#the-plan) stage by stage, writes every result into [Records](#records) and keeps this status line current. The h12 layout test planned on 2026-12-16 in [ame_inference_plan.md](ame_inference_plan.md) (phase P2) is stage S3 here; that doc now points here.
 
 ## Summary
 
@@ -507,8 +507,31 @@ Ask Maciej before the total passes **160 GPU-h**. CPU jobs (the builder, convers
 
 ### R2. Zero-shot at 8k (S2, S5b, S6)
 
-| Model | Setting | Loss at 8k | Gain from context | Far copies | Loss at 2k | P1 largest d passed | P2a | P2b | P3 |
-|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+S2, 2026-12-19: jobs 6637990 (`f61hxi18`), 6637981 (`oqir5gzy`), 6637982 (`0tr5d8zk`), 6637983 (`mn4us9qy`), code `a3eaef11`; files `<D>/eval/<W&B id>/<setting>.{json,npz,probes.json,probes.npz}`; table by `scripts/context_tables.py rows`. Loss at 8k: the last 1,024 targets of the 2,280 held-out windows, with a 95% bootstrap CI over windows. Gain: the same targets with only the last 2,048 tokens as context, minus with all 8,192. Loss by position: input positions 0–256 / 256–1k / 1k–2k / 2k–4k / 4k–8k. Loss at 2k: `holdout_ce` on the 2k set with the setting applied. P1–P3: the largest distance (P1, P2a, P2b) or context (P3) passed, accuracy ≥ 0.5 over 100 samples (P3: 20 per depth). Downstream: the start export's own `fast` scores (`oqir5gzy` and `0tr5d8zk` have none: trained before 12-16).
+
+With the setting as trained (slopes trained, plain RoPE), each model's 2k score reproduces its logged `final_ce` through `final_ce_as_logged`: `f61hxi18` 3.12109 (logged 3.12109), `oqir5gzy` 3.14648 (3.14648), `mn4us9qy` 3.02832 (3.02832); `0tr5d8zk` 3.12988 against 3.12891, one bf16 step in one batch (as K5). `f61hxi18` was trained on entropy: its 2k set, read from LEM's FineWeb copy, reproduces entropy's number, so the held-out rows are the same.
+
+| Run | Setting | Loss at 8k | Gain from context | Far copies | Near copies | Loss by position | Loss at 2k | Downstream fast (mean; LAMBADA) | P1 | P2a | P2b | P3 |
+|---|---|---:|---:|---:|---:|---|---:|---|---:|---:|---:|---:|
+| 0tr5d8zk | L8193.slopes-rebuilt | 3.2110 [+3.1874, +3.2346] | +0.0163 [+0.0154, +0.0171] | +0.1531 [+0.1480, +0.1583] | -0.0096 | 3.161 / 3.123 / 3.202 / 3.228 / 3.223 | 3.1517 |  | 1024 | 1024 | 256 | none |
+| 0tr5d8zk | L8193.slopes-rebuilt.tau1.25-h2048 | 3.2182 [+3.1945, +3.2416] | +0.0187 [+0.0176, +0.0198] | +0.2056 [+0.1989, +0.2127] | -0.0050 | 3.168 / 3.131 / 3.211 / 3.238 / 3.232 | 3.1568 |  | 1024 | 2048 | 256 | none |
+| 0tr5d8zk | L8193.slopes-rebuilt.tau1.5-h2048 | 3.2399 [+3.2163, +3.2633] | +0.0164 [+0.0152, +0.0177] | +0.2311 [+0.2236, +0.2389] | -0.0024 | 3.180 / 3.147 / 3.230 / 3.259 / 3.254 | 3.1704 |  | 1024 | 4096 | 256 | none |
+| 0tr5d8zk | L8193.slopes-rebuilt.tau2-h2048 | 3.2925 [+3.2696, +3.3155] | +0.0094 [+0.0081, +0.0107] | +0.2477 [+0.2395, +0.2560] | -0.0020 | 3.206 / 3.185 / 3.275 / 3.310 / 3.307 | 3.2054 |  | 1024 | 4096 | 256 | none |
+| 0tr5d8zk | L8193.slopes-trained | 3.2145 [+3.1904, +3.2385] | +0.0049 [+0.0046, +0.0051] | +0.0320 [+0.0305, +0.0335] | 0.0015 | 3.152 / 3.112 / 3.194 / 3.225 / 3.225 | 3.1313 |  | 256 | 256 | 256 | none |
+| f61hxi18 | L8193.slopes-rebuilt | 3.2023 [+3.1781, +3.2260] | +0.0119 [+0.0111, +0.0126] | +0.1190 [+0.1148, +0.1234] | -0.0057 | 3.143 / 3.109 / 3.187 / 3.215 / 3.213 | 3.1387 | 0.5605; 0.1467 | 1024 | 1024 | 256 | none |
+| f61hxi18 | L8193.slopes-rebuilt.tau1.25-h2048 | 3.2084 [+3.1840, +3.2318] | +0.0142 [+0.0133, +0.0151] | +0.1649 [+0.1593, +0.1706] | -0.0026 | 3.149 / 3.116 / 3.195 / 3.224 / 3.220 | 3.1437 | 0.5605; 0.1467 | 1024 | 1024 | 256 | none |
+| f61hxi18 | L8193.slopes-rebuilt.tau1.5-h2048 | 3.2258 [+3.2013, +3.2493] | +0.0130 [+0.0120, +0.0141] | +0.1963 [+0.1898, +0.2032] | -0.0011 | 3.158 / 3.130 / 3.211 / 3.242 / 3.238 | 3.1553 | 0.5605; 0.1467 | 1024 | 2048 | 256 | none |
+| f61hxi18 | L8193.slopes-rebuilt.tau2-h2048 | 3.2678 [+3.2434, +3.2912] | +0.0082 [+0.0070, +0.0094] | +0.2268 [+0.2191, +0.2346] | -0.0012 | 3.179 / 3.161 / 3.248 / 3.283 / 3.281 | 3.1852 | 0.5605; 0.1467 | 1024 | 4096 | 256 | none |
+| f61hxi18 | L8193.slopes-trained | 3.2054 [+3.1809, +3.2295] | +0.0027 [+0.0025, +0.0028] | +0.0161 [+0.0152, +0.0170] | 0.0019 | 3.134 / 3.099 / 3.181 / 3.215 / 3.216 | 3.1192 | 0.5605; 0.1467 | 256 | 256 | none | none |
+| mn4us9qy | L8193.base500000 | 3.9548 [+3.9363, +3.9744] | -0.2773 [-0.2822, -0.2722] | +0.1647 [+0.1526, +0.1771] | -0.2793 | 3.299 / 3.451 / 3.678 / 3.818 / 3.930 | 3.5428 | 0.5780; 0.2420 | none | 256 | none | none |
+| mn4us9qy | L8193.rope-asis | 3.3527 [+3.3337, +3.3725] | -0.2702 [-0.2760, -0.2646] | -0.1508 [-0.1555, -0.1460] | -0.2969 | 3.094 / 3.011 / 3.067 / 3.165 / 3.289 | 3.0287 | 0.5780; 0.2420 | none | none | none | none |
+| mn4us9qy | L8193.rope-linearx4 | 3.8856 [+3.8654, +3.9062] | -0.0142 [-0.0168, -0.0115] | +0.3783 [+0.3655, +0.3911] | -0.0443 | 3.695 / 3.785 / 3.890 / 3.920 / 3.910 | 3.7968 | 0.5780; 0.2420 | 256 | 4096 | none | none |
+| mn4us9qy | L8193.rope-llama3x4 | 3.2478 [+3.2264, +3.2690] | -0.0567 [-0.0592, -0.0540] | +0.2743 [+0.2623, +0.2861] | -0.0951 | 3.100 / 3.062 / 3.171 / 3.233 / 3.258 | 3.0848 | 0.5780; 0.2420 | 4096 | 4096 | none | none |
+| oqir5gzy | L8193.slopes-rebuilt | 3.2329 [+3.2090, +3.2564] | +0.0136 [+0.0128, +0.0144] | +0.1293 [+0.1241, +0.1346] | -0.0020 | 3.175 / 3.142 / 3.220 / 3.247 / 3.244 | 3.1693 |  | 1024 | 2048 | none | none |
+| oqir5gzy | L8193.slopes-rebuilt.tau1.25-h2048 | 3.2398 [+3.2156, +3.2631] | +0.0149 [+0.0138, +0.0159] | +0.1762 [+0.1694, +0.1832] | 0.0031 | 3.181 / 3.148 / 3.227 / 3.256 / 3.251 | 3.1748 |  | 2048 | 4096 | 256 | none |
+| oqir5gzy | L8193.slopes-rebuilt.tau1.5-h2048 | 3.2589 [+3.2350, +3.2824] | +0.0131 [+0.0119, +0.0143] | +0.2059 [+0.1981, +0.2139] | 0.0060 | 3.193 / 3.163 / 3.244 / 3.275 / 3.271 | 3.1879 |  | 2048 | 4096 | 256 | none |
+| oqir5gzy | L8193.slopes-rebuilt.tau2-h2048 | 3.3066 [+3.2838, +3.3296] | +0.0090 [+0.0077, +0.0104] | +0.2327 [+0.2242, +0.2414] | 0.0076 | 3.222 / 3.202 / 3.286 / 3.320 / 3.319 | 3.2221 |  | 4096 | 7168 | none | none |
+| oqir5gzy | L8193.slopes-trained | 3.2347 [+3.2102, +3.2588] | +0.0021 [+0.0020, +0.0023] | +0.0137 [+0.0128, +0.0147] | 0.0023 | 3.165 / 3.128 / 3.211 / 3.245 / 3.245 | 3.1471 |  | 256 | 1024 | 256 | none |
 
 ### R3. Runs
 
@@ -539,6 +562,7 @@ Columns as R4.
 | 2026-12-19 | S1 | The configs of `configs/ctx_extend/` inherit their start model's own config through Hydra's defaults list and add the recipe from `_ext8k.yaml`, `_ext8k_ame.yaml` or `_ctl2k.yaml`. The LR goes on the command line (`trainer.learning_rate=9`) and the W&B name follows it. It is not a `^` key: a `^` key works only in a config without `/base_schema`, and the inherited configs carry it | `test_b8_a_config_is_its_start_models_plus_the_recipe`: each composed config differs from its start model's in the recipe's keys only |
 | 2026-12-19 | S1 | `far_tau_scale` is 1.0 in `_ext8k_ame.yaml` until S2 picks it, and is set there before any S3 run. A `???` would not do: OmegaConf's merge keeps a value over a `???`, so the schema's 1.0 would stay in silently | |
 | 2026-12-19 | S1 | P2's queried value sits exactly d tokens before the target, where the plan said "the pair nearest to d": every sample then has the same distance | |
+| 2026-12-19 | S2 | **AME start setting: slopes rebuilt for 8,193, τ as trained** (`rebuild_slopes: true`, `far_tau_scale: 1.0`; `2507c98b`). Table 1, step 1: it has the lowest loss at 8k, averaged over the three h12 models' windows, and every other setting is worse with a CI that excludes 0. Steps 2 and 3 do not come into play. Scaling τ on heads 7–11 copies more from far back but costs loss everywhere, the 2k set included | `context_tables.py settings`: loss at 8k 3.2154 (rebuilt); trained +0.0028 [+0.0014, +0.0042]; τ × 1.25 +0.0067 [+0.0063, +0.0071]; × 1.5 +0.0261; × 2 +0.0736. Far-copy gain 0.134 (rebuilt), 0.021 (trained), 0.182 / 0.211 / 0.236 (τ × 1.25 / 1.5 / 2) |
 | 2026-12-19 | S3, S5a | D1–D3 and S5a go in while S2 runs. Neither depends on S2's pick: D1–D3 are dense, and S5a pretrains dense h16 from scratch, which S5 needs whatever the layout. That saves about 1.5 h (D1–D3) and 4 h (S5a) of waiting. S5a's config is `configs/standard/dense_h16_4gpu.yaml` from `ame_main` (recipe v6, merged into `ctx_extend` as `950a74cc`) | `test_s5a_the_lem_dense_h16_v6_config_is_doma3i9bs_but_for_the_cluster` (`92251fa2`): common, model and training equal `doma3i9b`'s config but for the cluster, the data paths, the checkpointing, the token counts and downstream scoring; the same holds against `doma3i9b`'s logged W&B config |
 | 2026-12-19 | S1 | K2 passes although its step 1 is 0.447 above `mn4us9qy`'s last loss, over the 0.3 line. The line was there to catch a broken load, which starts near 10. ABF changes every RoPE frequency before step 1, and the 8k rows are new to the model, so a jump is expected. The load is strict, and by step 30 the loss is at 3.06. S2's zero-shot of the base-500,000 model gives the same jump without any training | K2: 3.4375 at step 1, 3.11 at step 15, 3.0625 at step 30; `_strict_except_banks` |
 
@@ -552,5 +576,7 @@ Dated lines: what was submitted, what failed and why, what was re-run.
 - 2026-12-19 05:21: S2's four jobs from `<D>/jobs/s2_submit.sh` (code `a3eaef11`), one H100 each, every setting with `--holdout2k --probes`: 6637980 (`f61hxi18`), 6637981 (`oqir5gzy`), 6637982 (`0tr5d8zk`), 6637983 (`mn4us9qy`). Results go to `<D>/eval/<W&B id>/L8193.<setting>.*`.
 - 2026-12-19 05:25: S2 for `f61hxi18` again as 6637990: 6637980 scored the long windows of the first setting, then failed at the 2k set. The export was trained on entropy, so its config names entropy's FineWeb; the job now passes LEM's copy (`--holdout-eval-path`).
 - 2026-12-19 05:40: K4 started after 25 min in the queue and passed (R1).
+- 2026-12-19 06:52: S2 done: AME jobs 1 h 27 min each (5 settings; about 18 min a setting, 10 of them P3), dense 30 min (4 settings), so about 5 GPU-h in all, not 2.
+- 2026-12-19 06:53–06:55: A1 6638414, A2 6638418, A3 6638419, A4 6638423, A5 6638424, from `2507c98b`.
 - 2026-12-19 05:42–05:45: S5a 6638028 (`std_dense_h16_lr7_v6_4gpu`, from `92251fa2`), D1 6638029, D2 6638031, D3 6638034 (from `a3eaef11`).
 - 2026-12-19: the local CPU gate runs in the pixi env (torch 2.7.1, as pinned). The conda env first used has torch 2.9.0, under which two bit-for-bit tests fail on every branch, `ame_main` included: `test_ame_gates.py::test_without_gates_the_h4_model_is_the_pre_gate_model_bit_for_bit` and `test_dense_gates.py::…[qk_norm_shift]`.
