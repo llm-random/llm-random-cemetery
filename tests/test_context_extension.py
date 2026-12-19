@@ -1563,6 +1563,40 @@ def test_b8_every_config_passes_the_submit_check(name):
     assert config["infrastructure"]["metric_logger"]["name"].endswith("_lr9")
 
 
+def test_s5a_the_lem_dense_h16_v6_config_is_doma3i9bs_but_for_the_cluster():
+    """S5a pretrains dense v6 at h16 on LEM (configs/standard/dense_h16_4gpu.yaml) to
+    pair with doma3i9b, trained on entropy from
+    configs/ame_gate/dense_h16_Aelem_sig_4gpu_entropy_lr7.yaml. Model, data and
+    training are the same: only where the run goes, the paths it reads the same data
+    from, how it checkpoints, what it counts and what it scores afterwards differ."""
+    from src.definitions import check_point
+
+    lem = composed_config("standard", "dense_h16_4gpu")
+    entropy = composed_config("ame_gate", "dense_h16_Aelem_sig_4gpu_entropy_lr7")
+    assert lem["common"] == entropy["common"]
+    assert lem["model"] == entropy["model"]
+    differences = leaf_differences(lem, entropy)
+    where = {
+        d for d in differences if d.startswith(("infrastructure.", "cluster_switch."))
+    }
+    assert differences - where == {
+        "downstream.tasks",
+        "trainer.checkpoint.requeue",
+        "trainer.checkpoint.resume",
+        "trainer.checkpoint.save.export_path",
+        "trainer.checkpoint.save.interval",
+        "trainer.checkpoint.save.path",
+        "trainer.count_token_updates",  # writes token_counts.pt, nothing else
+        "trainer.eval_dataloader.dataset.path",
+        "trainer.train_dataloader.dataset.path",
+    }
+    assert lem["trainer"]["learning_rate"] == entropy["trainer"]["learning_rate"] == 7
+    assert lem["infrastructure"]["server"] == "lem"
+    assert lem["infrastructure"]["slurm"]["exclude"] == "r16-11"
+    assert lem["infrastructure"]["metric_logger"]["name"] == "std_dense_h16_lr7_v6_4gpu"
+    assert check_point(lem).trainer.n_steps == entropy["trainer"]["n_steps"] == 7630
+
+
 def test_b6_eval_settings_runs_each_setting_through_both_scripts(
     tiny_exports, pool_file, tmp_path
 ):
