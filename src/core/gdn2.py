@@ -28,6 +28,9 @@ The recurrence exists twice (`gdn2_recurrence`):
 - the kernel: `chunk_gdn2` of fla-core 0.6.1 (flash-linear-attention, MIT), in Triton. It
   works on chunks of 64 tokens and runs on CUDA only. fla is not in our environment: its
   folder, built by scripts/gdn2_pylib.sh, goes on PYTHONPATH.
+
+Four options of the layer make the kernel path faster without changing what it computes
+(`GatedDeltaNet2`); documents/notes/gdn2_baseline_plan.md, "Raising pure GDN-2's MFU".
 """
 
 import math
@@ -124,22 +127,71 @@ def _autotuner(kernel):
     return kernel
 
 
+def gdn2_log_decay(raw, A_log, dt_bias):
+    """g = -exp(A_log) * softplus(raw + dt_bias), from the pre-activation raw = W_f2 W_f1 x
+    in heads, `[B, T, heads, n]`; A_log has one value per head, dt_bias one per channel.
+    In fp32, or better if raw is: a rate of 0.001 per token acts over a thousand tokens.
+    """
+    raw = raw.to(torch.promote_types(raw.dtype, torch.float32))
+    step = F.softplus(raw + dt_bias.view(raw.shape[-2:]))
+    return -A_log.to(raw.dtype).exp()[:, None] * step
+
+
+def _uses_kernel(x, backend):
+    return backend == "kernel" or (backend == "auto" and x.is_cuda)
+
+
 @torch.compiler.disable
-def gdn2_recurrence(q, k, v, g, b, w, backend="auto"):
+def gdn2_recurrence(
+    q, k, v, g, b, w, backend="auto", *, A_log=None, dt_bias=None, recompute=True
+):
     """The recurrence on the path that `backend` names: `kernel`, `reference`, or `auto`,
     the kernel on CUDA and the reference elsewhere. Arguments and result as for
-    `gdn2_reference`. The kernel also keeps its state in fp32."""
+    `gdn2_reference`. The kernel also keeps its state in fp32.
+
+    With `A_log` and `dt_bias`, g is the decay's pre-activation (`gdn2_log_decay`), which
+    the kernel turns into the decay itself, in fp32, and differentiates for both. With
+    `recompute=False` the kernel keeps the tensors of its forward that its backward needs
+    instead of computing them again: six per call, 0.66 GiB at h12's micro-batch. The
+    reference loop computes the same either way."""
     if backend == "auto":
         backend = "kernel" if q.is_cuda else "reference"
     if backend == "reference":
+        if A_log is not None:
+            g = gdn2_log_decay(g, A_log, dt_bias)
         return gdn2_reference(q, k, v, g, b, w)
     if not q.is_cuda:
         raise RuntimeError(
             f"attention.gdn2.backend=kernel runs on CUDA only, and the input is on "
             f"{q.device}; auto picks the reference loop there"
         )
-    out, _ = _load_kernel()(q, k, v, g, b, w, use_qk_l2norm_in_kernel=True)
+    options = {"disable_recompute": not recompute}
+    if A_log is not None:
+        options.update(use_gate_in_kernel=True, A_log=A_log, dt_bias=dt_bias)
+    out, _ = _load_kernel()(q, k, v, g, b, w, use_qk_l2norm_in_kernel=True, **options)
     return out
+
+
+_norm_gate = None
+
+# fla's names for the output gates.
+_FLA_ACTIVATIONS = {"silu": "swish", "sigmoid": "sigmoid"}
+
+
+@torch.compiler.disable
+def gdn2_norm_gate(out, gate, weight, eps, output_gate):
+    """RMSNorm(out) * output_gate(gate) along the last dim, with the norm's weight and
+    eps, in one of fla's Triton kernels each way (fla.modules.norm.fused_norm_gate),
+    computed in fp32 and returned in out's dtype. CUDA only."""
+    global _norm_gate
+    if _norm_gate is None:
+        _load_kernel()  # the same checks of fla
+        from fla.modules.norm.fused_norm_gate import rms_norm_gated
+
+        _norm_gate = rms_norm_gated
+    return _norm_gate(
+        out, gate, weight, None, activation=_FLA_ACTIVATIONS[output_gate], eps=eps
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -202,6 +254,24 @@ class GatedDeltaNet2(nn.Module):
     - `output_gate`: `silu`, as the paper and NVIDIA's code, or `sigmoid`, as fla's layer.
     - `backend`: which path runs the recurrence (`gdn2_recurrence`).
 
+    Four switches change how the layer runs, not what it computes. Together they took a
+    compiled h12 layer, forward and backward, from 22.1 to 18.9 ms on one H100 (fla's
+    kernel, LEM; documents/notes/gdn2_baseline_plan.md, "Raising pure GDN-2's MFU"):
+
+    - `fused_in` (true): every projection of x, the five full ones and the first halves of
+      the two low-rank ones, as one matmul over their weights stacked at each call. The
+      parameters stay as they are, and so do checkpoints.
+    - `decay_in_kernel` (true): the kernel computes the decay from W_f2 W_f1 x, A_log and
+      dt_bias, instead of the layer handing it g.
+    - `recompute` (false): whether the kernel's backward computes the tensors of its
+      forward again. Kept, they cost 0.66 GiB per layer and micro-batch at h12, 7.9 GiB
+      over 12 layers, and save the most time of the four.
+    - `fused_norm_gate` (true): RMSNorm and the output gate in one of fla's kernels each
+      way (`gdn2_norm_gate`).
+
+    The last three act on the kernel path only: the reference loop computes the same
+    function its own way.
+
     The decay is computed in fp32 from fp32 parameters. FSDP2's mixed precision hands the
     layer its parameters in bf16, so there `A_log` and `dt_bias` are rounded first, as
     every other per-head scale in this repo is, which moves a decay rate by up to about 2%.
@@ -225,6 +295,10 @@ class GatedDeltaNet2(nn.Module):
         conv_size=4,
         output_gate="silu",
         backend="auto",
+        fused_in=True,
+        decay_in_kernel=True,
+        recompute=False,
+        fused_norm_gate=True,
     ):
         super().__init__()
         head_dim = dmodel // kv_heads if head_dim is None else head_dim
@@ -246,6 +320,16 @@ class GatedDeltaNet2(nn.Module):
                 raise ValueError(
                     f"unknown attention.gdn2.{name} {value!r}; expected {list(known)}"
                 )
+        for name, value in (
+            ("fused_in", fused_in),
+            ("decay_in_kernel", decay_in_kernel),
+            ("recompute", recompute),
+            ("fused_norm_gate", fused_norm_gate),
+        ):
+            if not isinstance(value, bool):
+                raise ValueError(
+                    f"attention.gdn2.{name}={value!r} must be true or false"
+                )
         self.dmodel = dmodel
         self.head_dim = head_dim
         # Under the names the dense layers use, for code that reads a model's shape.
@@ -253,6 +337,10 @@ class GatedDeltaNet2(nn.Module):
         self.conv_size = conv_size
         self.output_gate = output_gate
         self.backend = backend
+        self.fused_in = fused_in
+        self.decay_in_kernel = decay_in_kernel
+        self.recompute = recompute
+        self.fused_norm_gate = fused_norm_gate
 
         self.q_proj = _linear(dmodel, dmodel)
         self.k_proj = _linear(dmodel, dmodel)
@@ -281,28 +369,60 @@ class GatedDeltaNet2(nn.Module):
 
     def forward(self, x):
         batch, tokens, _ = x.shape
-        heads = (batch, tokens, self.q_heads, self.head_dim)
+        d, n = self.dmodel, self.head_dim
+        heads = (batch, tokens, self.q_heads, n)
+
+        if self.fused_in:
+            stacked = torch.cat([layer.weight for layer in self._in_projections()])
+            q, k, v, b, w, f1, g1 = F.linear(x, stacked).split((d,) * 5 + (n, n), -1)
+            raw, gate = self.f_proj[1](f1), self.g_proj[1](g1)
+        else:
+            q, k, v = self.q_proj(x), self.k_proj(x), self.v_proj(x)
+            b, w = self.b_proj(x), self.w_proj(x)
+            raw, gate = self.f_proj(x), self.g_proj(x)
+        decay = {}
+        if self.decay_in_kernel:  # the recurrence turns raw into the decay
+            g, decay = raw.reshape(heads), {
+                "A_log": self.A_log,
+                "dt_bias": self.dt_bias,
+            }
+        else:
+            g = gdn2_log_decay(raw.reshape(heads), self.A_log, self.dt_bias)
 
         out = gdn2_recurrence(
-            F.silu(self.q_conv(self.q_proj(x))).view(heads),
-            F.silu(self.k_conv(self.k_proj(x))).view(heads),
-            F.silu(self.v_conv(self.v_proj(x))).view(heads),
-            self._log_decay(x),
-            torch.sigmoid(self.b_proj(x)).view(heads),
-            torch.sigmoid(self.w_proj(x)).view(heads),
+            F.silu(self.q_conv(q)).reshape(heads),
+            F.silu(self.k_conv(k)).reshape(heads),
+            F.silu(self.v_conv(v)).reshape(heads),
+            g,
+            torch.sigmoid(b).reshape(heads),
+            torch.sigmoid(w).reshape(heads),
             self.backend,
+            recompute=self.recompute,
+            **decay,
         )
-        gate = OUTPUT_GATES[self.output_gate](self.g_proj(x))
+        if self.fused_norm_gate and _uses_kernel(x, self.backend):
+            y = gdn2_norm_gate(
+                out,
+                gate.reshape(heads),
+                self.norm.weight,
+                self.norm.eps,
+                self.output_gate,
+            )
+            return self.o_proj(y.flatten(-2))
+        gate = OUTPUT_GATES[self.output_gate](gate)
         return self.o_proj(self.norm(out).flatten(-2) * gate)
 
-    def _log_decay(self, x):
-        """g, `[B, T, heads, head_dim]` and below 0, in fp32 or better whatever autocast
-        says: a rate of 0.001 per token acts over a thousand tokens."""
-        raw = self.f_proj(x)
-        raw = raw.to(torch.promote_types(raw.dtype, torch.float32))
-        step = F.softplus(raw + self.dt_bias)
-        rate = self.A_log.to(raw.dtype).exp()[:, None]  # one per head
-        return -rate * step.unflatten(-1, (self.q_heads, self.head_dim))
+    def _in_projections(self):
+        """The layers that read x, in the order `fused_in` stacks them."""
+        return (
+            self.q_proj,
+            self.k_proj,
+            self.v_proj,
+            self.b_proj,
+            self.w_proj,
+            self.f_proj[0],
+            self.g_proj[0],
+        )
 
     def attention_score_flops_per_token(self, seq_len):
         """What src.core.mfu counts beside the matmuls, tripled for the backward as for
@@ -318,5 +438,7 @@ class GatedDeltaNet2(nn.Module):
         return (
             f"heads={self.q_heads}, head_dim={self.head_dim}, "
             f"conv_size={self.conv_size}, output_gate={self.output_gate}, "
-            f"backend={self.backend}"
+            f"backend={self.backend}, fused_in={self.fused_in}, "
+            f"decay_in_kernel={self.decay_in_kernel}, recompute={self.recompute}, "
+            f"fused_norm_gate={self.fused_norm_gate}"
         )

@@ -347,7 +347,16 @@ _GQA_OPTIONS = (
 )
 
 # The options `attention.gdn2` accepts (see src.core.gdn2.GatedDeltaNet2).
-_GDN2_OPTIONS = ("head_dim", "conv_size", "output_gate", "backend")
+_GDN2_OPTIONS = (
+    "head_dim",
+    "conv_size",
+    "output_gate",
+    "backend",
+    "fused_in",
+    "decay_in_kernel",
+    "recompute",
+    "fused_norm_gate",
+)
 
 # The stack-wide switches: `attention.<name>` applies to every layer of every
 # real type, and must agree with any per-type option of the same name. gdn2 has

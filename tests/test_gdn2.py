@@ -396,10 +396,12 @@ def test_the_filter_is_a_causal_depthwise_convolution(size, tokens):
         torch.testing.assert_close(ours, theirs, rtol=1e-12, atol=1e-12)
 
 
+@pytest.mark.parametrize("fused_in", [True, False])
 @pytest.mark.parametrize("output_gate", ["silu", "sigmoid"])
-def test_the_layer_is_its_equations(output_gate):
+def test_the_layer_is_its_equations(output_gate, fused_in):
     """In fp64, the output and the gradient of every parameter and of the input."""
-    layer = _randomized(_layer(24, 3, output_gate=output_gate).double())
+    layer = _layer(24, 3, output_gate=output_gate, fused_in=fused_in)
+    layer = _randomized(layer.double())
     results = []
     for forward in (layer, lambda y: _by_hand(layer, y)):
         layer.zero_grad(set_to_none=True)
@@ -443,18 +445,21 @@ def test_the_layer_takes_any_length():
         torch.testing.assert_close(layer(x[:, :tokens]), full[:, :tokens])
 
 
+@pytest.mark.parametrize("decay_in_kernel", [True, False])
 @pytest.mark.parametrize("bf16_from", ["autocast", "fsdp2"])
-def test_in_bf16_the_decay_stays_in_fp32(monkeypatch, bf16_from):
+def test_in_bf16_the_decay_stays_in_fp32(monkeypatch, bf16_from, decay_in_kernel):
     """Both ways a run gets its bf16: autocast, with fp32 parameters, and FSDP2's mixed
-    precision, which hands the layer bf16 parameters."""
-    layer, seen = _layer(), {}
+    precision, which hands the layer bf16 parameters. With decay_in_kernel the layer hands
+    the recurrence W_f2 W_f1 x and the decay's two parameters, and the recurrence makes
+    the decay; without, the layer makes it."""
+    layer, seen = _layer(fused_in=False, decay_in_kernel=decay_in_kernel), {}
     x = _x(layer)
     if bf16_from == "fsdp2":
         layer, x = layer.to(torch.bfloat16), x.to(torch.bfloat16)
 
-    def spy(*args):
-        seen.update(zip((*NAMES, "backend"), args))
-        return gdn2_recurrence(*args)
+    def spy(*args, **kwargs):
+        seen.update(zip((*NAMES, "backend"), args), **kwargs)
+        return gdn2_recurrence(*args, **kwargs)
 
     monkeypatch.setattr(gdn2, "gdn2_recurrence", spy)
     with torch.autocast("cpu", torch.bfloat16, enabled=bf16_from == "autocast"):
@@ -463,13 +468,57 @@ def test_in_bf16_the_decay_stays_in_fp32(monkeypatch, bf16_from):
     out.float().square().sum().backward()
     assert out.dtype == torch.bfloat16 and out.isfinite().all()
     assert all(p.grad.isfinite().all() for p in layer.parameters())
+    assert raw.dtype == torch.bfloat16
+    if decay_in_kernel:
+        assert torch.equal(seen["g"], raw.view_as(seen["g"]))
+        assert seen["A_log"] is layer.A_log and seen["dt_bias"] is layer.dt_bias
+        g = gdn2.gdn2_log_decay(seen["g"], seen["A_log"], seen["dt_bias"])
+    else:
+        assert "A_log" not in seen and "dt_bias" not in seen
+        g = seen["g"]
     # Everything after the two bf16 matmuls in fp32, from the parameters as they arrive.
-    assert raw.dtype == torch.bfloat16 and seen["g"].dtype == torch.float32
-    step = F.softplus(raw.float() + layer.dt_bias.float()).view_as(seen["g"])
-    assert torch.equal(seen["g"], -layer.A_log.float().exp()[:, None] * step)
-    assert (seen["g"] < 0).all()
+    assert g.dtype == torch.float32
+    step = F.softplus(raw.float() + layer.dt_bias.float()).view_as(g)
+    assert torch.equal(g, -layer.A_log.float().exp()[:, None] * step)
+    assert (g < 0).all()
     assert all(seen[name].dtype == torch.bfloat16 for name in "qkvbw")
-    assert seen["backend"] == "auto"
+    assert seen["backend"] == "auto" and seen["recompute"] is False
+
+
+# The four switches of the layer: their defaults, and all four the other way.
+SWITCHES = {
+    "fused_in": True,
+    "decay_in_kernel": True,
+    "recompute": False,
+    "fused_norm_gate": True,
+}
+PLAIN = {name: not value for name, value in SWITCHES.items()}
+
+
+def test_the_switches_change_no_parameter_and_on_the_loop_no_result():
+    """Each switch flipped from its default, and all four: the same parameters under the
+    same names, and on the reference loop in fp64 the same output and gradients."""
+    assert {name: getattr(_layer(), name) for name in SWITCHES} == SWITCHES
+
+    def run(**options):
+        layer = _randomized(_layer(24, 3, **options).double())
+        x = _x(layer).double().requires_grad_(True)
+        out = layer(x)
+        (out * torch.arange(out.numel()).view(out.shape).cos()).sum().backward()
+        grads = {name: p.grad for name, p in layer.named_parameters()}
+        return layer, {"out": out.detach(), "x": x.grad, **grads}
+
+    default, expected = run()
+    flips = [{name: not value} for name, value in SWITCHES.items()] + [PLAIN]
+    for options in flips:
+        layer, actual = run(**options)
+        pairs = zip(layer.named_parameters(), default.named_parameters(), strict=True)
+        for (name, p), (same_name, q) in pairs:
+            assert name == same_name and torch.equal(p, q), (options, name)
+        for name, value in expected.items():
+            torch.testing.assert_close(
+                actual[name], value, rtol=1e-10, atol=1e-12, msg=f"{options} {name}"
+            )
 
 
 @pytest.mark.parametrize(
@@ -481,6 +530,10 @@ def test_in_bf16_the_decay_stays_in_fp32(monkeypatch, bf16_from):
         ({"conv_size": 0}, "conv_size"),
         ({"output_gate": "relu"}, "output_gate"),
         ({"backend": "cuda"}, "backend"),
+        ({"fused_in": "yes"}, "fused_in"),
+        ({"decay_in_kernel": None}, "decay_in_kernel"),
+        ({"recompute": 1}, "recompute"),
+        ({"fused_norm_gate": "false"}, "fused_norm_gate"),
     ],
 )
 def test_a_wrong_option_is_a_build_error_that_names_it(options, key):
@@ -630,6 +683,10 @@ def test_the_options_block_reaches_every_gdn2_layer():
         "conv_size": 2,
         "output_gate": "sigmoid",
         "backend": "reference",
+        "fused_in": False,
+        "decay_in_kernel": False,
+        "recompute": True,
+        "fused_norm_gate": False,
     }
     text = ", ".join(f"{key}: {value}" for key, value in options.items())
     overrides = [
@@ -810,27 +867,43 @@ def _layer_with_gradients(layer, x, backend, autocast):
     return {"out": out.detach(), "x": x.grad, **gradients}
 
 
+# The kernel path's switch sets: all four off, each alone on, and the defaults.
+SWITCH_SETS = {
+    "plain": PLAIN,
+    **{name: {**PLAIN, name: value} for name, value in SWITCHES.items()},
+    "default": {},
+}
+
+
 @pytest.mark.gpu
+@pytest.mark.parametrize("switches", SWITCH_SETS)
+@pytest.mark.parametrize("output_gate", ["silu", "sigmoid"])
 @pytest.mark.parametrize("autocast", [False, True], ids=["fp32", "bf16"])
-def test_on_cuda_the_layer_computes_the_same_on_both_paths(autocast):
+def test_on_cuda_the_layer_computes_the_same_on_both_paths(
+    autocast, output_gate, switches
+):
     """The output and the gradient of the input and of every parameter, with the same
-    weights. Under autocast the two paths get the same bf16 inputs."""
-    layer = _randomized(_layer(256, 2), size=0.03).cuda()
+    weights. Under autocast the two paths get the same bf16 inputs. Every switch set
+    meets the bound the plain kernel path meets: the switches change how the kernel path
+    runs, not what it computes."""
+    options = {"output_gate": output_gate, **SWITCH_SETS[switches]}
+    layer = _randomized(_layer(256, 2, **options), size=0.03).cuda()
     x = _x(layer, tokens=200).cuda()
     expected = _layer_with_gradients(layer, x, "reference", autocast)
     errors = _errors(_layer_with_gradients(layer, x, "kernel", autocast), expected)
-    print(_largest(errors))
+    print(switches, output_gate, _largest(errors))
     assert max(errors.values()) < (BF16_BOUND if autocast else FP32_BOUND), errors
 
 
 @pytest.mark.gpu
+@pytest.mark.parametrize("switches", ["plain", "default"])
 @pytest.mark.parametrize("autocast", [False, True], ids=["fp32", "bf16"])
-def test_on_cuda_the_layer_never_looks_ahead(autocast):
+def test_on_cuda_the_layer_never_looks_ahead(autocast, switches):
     """Inputs that differ from token t on give the same outputs before t, bit for bit,
     with t at the edges of the kernel's chunks of 64 and inside them. The comparisons with
     the loop bound an average error. A leak from later tokens could be smaller than that,
     and a training would still find it."""
-    layer = _randomized(_layer(256, 2), size=0.03).cuda()
+    layer = _randomized(_layer(256, 2, **SWITCH_SETS[switches]), size=0.03).cuda()
     x, other = (_x(layer, tokens=200, seed=seed).cuda() for seed in (3, 4))
     with torch.no_grad(), torch.autocast("cuda", torch.bfloat16, enabled=autocast):
         before = layer(x)

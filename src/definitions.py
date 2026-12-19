@@ -57,7 +57,8 @@ class AttentionSchema:
     # QK-norm and KV shifting; read_gate, output_gate and gate_activation are
     # the attention gates, as in `ame` (_GQA_OPTIONS in src/core/attention.py)
     gqa: Any = None
-    # Gated DeltaNet-2: head_dim, conv_size, output_gate, backend (src/core/gdn2.py)
+    # Gated DeltaNet-2: head_dim, conv_size, output_gate, backend, and the switches
+    # fused_in, decay_in_kernel, recompute, fused_norm_gate (src/core/gdn2.py)
     gdn2: Any = None
     # AME's QK-norm and KV shifting on every layer of every type: null keeps
     # each type's default (mha/mqa/gqa off, ame on), true/false sets it
