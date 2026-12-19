@@ -10,7 +10,9 @@ credited to [`ame_async.ipynb`](../scripts/ame_async.ipynb). That notebook times
 in turn, against the dense model of the same size, at h20–h40 and 1k–256k tokens of context:
 banks in GPU memory, and tables in RAM with or without the banks (§9, added 2026-12-19). It
 covers batches, top-k and prefill. Its appendix recomputes this note's h12–h20 comparisons with
-the bank path. Since 2026-12-19 its table plans move only the scores a step needs (§5).
+the bank path. Since 2026-12-19 its table plans move only the scores a step needs (§5), and
+its GPU arithmetic runs at 50% of the GPU's peak (Maciej). That moves prefill only: decode is
+bound by memory.
 
 ## Verdict
 
@@ -53,7 +55,7 @@ noted; above 1 AME is faster):
 | top-k 2048, A: faster from / at 256k | 3.9–4.3k / 4.9–5.7× (h20–h32) | 3.9–4.3k / 4.5–5.7× |
 | top-k 2048, B: faster from / at 256k | 2.2k / 8.3–9.4× (h20–h32) | 2.2k / 7.2–11.7× |
 | top-k 2048, E: faster from / at 256k | 2.6–3.1k / 7.0–8.1× | 2.2–2.3k / 7.2–11.7× |
-| E, time to the first token, 2k–8k prompts | 0.010–0.022× | 0.046–0.100× |
+| E, time to the first token, 2k–8k prompts (50% MFU) | 0.020–0.044× | 0.089–0.20× |
 
 - **Without top-k, AME decodes no faster than dense, whichever way it gets its scores.**
   - The two read the same weights and the same cache bytes per position: dense's K and V over
@@ -68,8 +70,9 @@ noted; above 1 AME is faster):
   - The tables win from 2.2k with the banks as a backup, and from 2.2–3.1k without banks.
   - At h40 an H100 has no room for the banks beside one sequence from 245k tokens, so A and B
     stop there.
-- **Without banks, prompts are slow** (§9). E's first token comes 10–22× later than dense's on
-  GH200 and 45–98× later over PCIe, for 2k–8k prompts.
+- **Without banks, prompts are slow** (§9). E's first token comes 5.0–11× later than dense's on
+  GH200 and 23–51× later over PCIe, for 2k–8k prompts, with the GPU's arithmetic at 50% of its
+  peak.
 - **No host we have holds these sizes' tables:** 1,883–7,534 GiB at 2 B per entry (h20–h40).
   The notebook's B and E assume a host that does.
 
@@ -97,8 +100,8 @@ T_h[a, b] = norm(E_Q[a]) · norm(E_K[b])  ∈ [−1, 1]          one table per h
   - the read gate and W_O, which act on the kernel's output.
 - **Prefill from the tables is slow.** A 2k prompt needs the rows of its 1,138 distinct ids:
   16.5 / 29.3 / 45.8 GB, 0.33 / 0.59 / 0.92 s over PCIe. Reading only the 64-B lines that hold
-  prompt ids, an h32 model's first token still comes after 110 ms on GH200 and 497 ms over
-  PCIe, against dense's 9.0 ms (§9). From the banks, prefill runs with the training kernels, as
+  prompt ids, an h32 model's first token still comes after 111 ms on GH200 and 498 ms over
+  PCIe, against dense's 17.8 ms at 50% of the GPU's peak (§9). From the banks, prefill runs with the training kernels, as
   fast as dense. So every plan but the bank-free one (§9) keeps the banks on the GPU.
   (Corrected 2026-12-19: this said "cannot".)
 - **What would break the premise:** a bank gate that reads x (`context`, `stem`), or
@@ -326,8 +329,8 @@ Against the dense model of the same size (h20–h40; above 1 E is faster):
 | decode, h32, 2k: batch 16 / GPU memory full | 0.36× / 0.19× | 0.98× / 0.72× |
 | decode, h32, 32k, GPU memory full: all values / top-k 2048 | 0.96× / 1.11× | 0.99× / 4.8× |
 | decode, top-k 2048: faster from / at 256k | 2.6–3.1k / 7.0–8.1× | 2.2–2.3k / 7.2–11.7× |
-| time to the first token: 2k / 8k / 32k / 128k / 256k prompts | 0.012–0.022× / 0.010–0.017× / 0.020–0.028× / 0.10–0.12× / 0.28–0.31× | 0.053–0.100× / 0.046–0.078× / 0.11–0.15× / 0.58–0.66× / 1.58–1.72× |
-| h32, 2k: ms per token; ms to the first token | 1.364 (dense 1.344); 497 (dense 9.0) | 1.129 (dense 1.125); 110 (dense 9.0) |
+| time to the first token: 2k / 8k / 32k / 128k / 256k prompts (50% MFU) | 0.023–0.044× / 0.020–0.035× / 0.041–0.057× / 0.20–0.23× / 0.55–0.61× | 0.105–0.20× / 0.092–0.16× / 0.22–0.30× / 1.14–1.30× / 1.75–1.82× |
+| h32, 2k: ms per token; ms to the first token | 1.364 (dense 1.344); 498 (dense 17.8) | 1.129 (dense 1.125); 111 (dense 17.8) |
 
 - **Decode, batch 1: within 0–5% of dense, never ahead without top-k.**
   - On GH200, within 1%. The scores of layer 1 onward land while the layer before runs (§3).
@@ -351,21 +354,26 @@ Against the dense model of the same size (h20–h40; above 1 E is faster):
     of that, 94% at 32k.
   - The loader starts at tokenization, and the GPU still waits: the link, or the CPU's memory,
     moves the scores more slowly than the GPU computes the layers.
-  - At h32 a 2k prompt's first token comes after 110 ms on GH200 and 497 ms over PCIe. Dense's
-    compute floor is 9.0 ms. For 2k–8k prompts E takes 10–22× (GH200) and 45–98× (PCIe) dense's
-    time.
-  - The same transfer caps a GPU at about 9 (GH200) or 2 (PCIe) such prompts per second. Dense's
-    floor allows about 110. A queue ahead of the GPU hides one prompt's wait, not the bandwidth.
+  - At h32 a 2k prompt's first token comes after 111 ms on GH200 and 498 ms over PCIe. Dense
+    takes 17.8 ms, with the GPU's arithmetic at 50% of its peak. For 2k–8k prompts E takes
+    5.0–11× (GH200) and 23–51× (PCIe) dense's time.
+  - The same transfer caps a GPU at about 9 (GH200) or 2 (PCIe) such prompts per second. Dense
+    allows about 56. A queue ahead of the GPU hides one prompt's wait, not the bandwidth.
   - Moving only the needed entries would take 2.65 GB at h32 and 2k: 53 ms over PCIe, 5.9 ms over
-    C2C. But memory is read in 64-B lines, and the prompt's 1,138 ids sit on 531 different lines
-    of each row, so the reads are 15× larger.
-  - On GH200, very long prompts turn it around: E is faster than dense from 177–189k tokens
-    (1.58–1.72× at 256k). Dense's q·k grows as n², and E has none.
+    C2C, a third of dense's 17.8 ms. But memory is read in 64-B lines, and the prompt's 1,138 ids
+    sit on 531 different lines of each row, so the reads are 15× larger.
+  - Per layer, against dense's whole layer (its q, k and v projections, q·k, the value sums, the
+    output projection and the FF; the notebook's one-layer chart, h32): moving every score of the
+    causal triangle would take 0.54× as long at 2k, 1.8× at 8k and 4.4× at 32k over C2C, and
+    4.8× / 16× / 40× over PCIe. With the 64-B reads E's layer takes 6.2× / 7.7× / 3.7× as long
+    on GH200 and 28× / 35× / 20× over PCIe.
+  - On GH200, very long prompts turn it around: E is faster than dense from 105–117k tokens
+    (1.75–1.82× at 256k). Dense's q·k grows as n², and E has none.
 - **Memory.** The tables take 1,883 / 2,712 / 4,821 / 7,534 GiB at 2 B per entry (h20 / h24 /
   h32 / h40). None fits our hosts (§2): an x86 node has 956 GiB, a GH200 about 120 GiB. The GPU
   holds only the scores in flight.
 - **Verdict.** Moving only the needed scores, E decodes within 0–5% of dense at batch 1 (within
-  1% on GH200), and faster with top-k. Its costs are elsewhere: prompts start 10–98× later
+  1% on GH200), and faster with top-k. Its costs are elsewhere: prompts start 5.0–51× later
   (2k–8k), batches over PCIe are capped by the CPU's line reads, and no host we have holds its
   tables. Keeping the banks on the GPU as a backup (plan B) costs 5.15–20.6 GB at h20–h40. B is
   never slower than E, is level with dense at h32–h40, and prefills as fast as dense.
@@ -407,8 +415,13 @@ Against the dense model of the same size (h20–h40; above 1 E is faster):
     slower than A or E.
   - B and E take the fastest of three loaders (§5, §9). Scattered 64-B reads are assumed to
     run at 80% of the bulk bandwidth: a 64-B PCIe completion is about 73% payload.
-  - Its section 6 times prefill: 989 TFLOP/s (dense bf16, spec), and the 64-B lines of a row
-    that a prompt touches, from the same token counts.
+  - Its section 6 times prefill at 50% of the GPU's peak (989 TFLOP/s, dense bf16, spec; the
+    50% is assumed, Maciej 2026-12-19), with the 64-B lines of a row that a prompt touches, from
+    the same token counts. It also charts one layer: dense's whole layer against E moving that
+    layer's scores.
+  - At decode the GPU's arithmetic at 50% of its peak takes at most 48% of a step's memory time
+    (an upper bound, checked in the notebook), so memory sets the pace and the decode numbers do
+    not depend on it.
 - **Design record:** `research/ame/ame.md` §1.2 and §4.3–§5 sketched the same idea for a
   1.3B config with d_head 128, value sums on the CPU and no sink. This note keeps the values
   on the GPU and uses v5.
