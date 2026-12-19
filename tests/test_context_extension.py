@@ -737,3 +737,649 @@ def test_b3_the_build_is_deterministic(long_corpus, tmp_path, monkeypatch):
         a, _ = read_windows(tmp_path / "a", name)
         b, _ = read_windows(tmp_path / "b", name)
         assert np.array_equal(a, b)
+
+
+# ---------------------------------------------------------------------------
+# B5: scripts/eval_context.py and src/core/long_context.py, on tiny exports: an
+# h4 model "trained" at fx.SEQ, with an eval loader on a small corpus whose words
+# are token ids below fx.VOCAB.
+
+from src.core import export as ex  # noqa: E402
+from src.core import long_context as lc  # noqa: E402
+
+
+@pytest.fixture(scope="module")
+def small_corpus(tmp_path_factory):
+    rng = random.Random(2)
+    texts = [
+        " ".join(str(rng.randrange(1, fx.VOCAB)) for _ in range(rng.randint(3, 40)))
+        for _ in range(512)
+    ]
+    path = tmp_path_factory.mktemp("small_corpus") / "fineweb"
+    Dataset.from_dict({"text": texts}).save_to_disk(str(path))
+    return str(path)
+
+
+def run_config(attention, corpus, seq=fx.SEQ):
+    """A resolved run config: the h4 model, and the trainer keys holdout_ce reads."""
+    config = config_at(seq, [f"common.attention.type={attention}"])
+    config["trainer"] = {
+        "gradient_accumulation_steps": 2,
+        "n_eval_steps": 1,
+        "eval_dataloader": {
+            "_target_": "src.core.datasets.get_dataloader",
+            "dataset": {
+                "_target_": "src.core.datasets.FineWebEduDataset",
+                "holdout": "eval",
+                "holdout_rows": 128,
+                "max_samples": 32,
+                "path": corpus,
+                "seed": 123,
+                "sequence_length": seq,
+                "shuffle": False,
+                "tokenize_fn": {"_target_": "test_context_extension.stub_tokenize_fn"},
+                "use_new_sampling_method": True,
+                "world_size_independent": True,
+            },
+            "num_workers": 0,
+            "total_batch_size": 8,
+        },
+    }
+    return config
+
+
+@pytest.fixture(scope="module")
+def tiny_exports(small_corpus, tmp_path_factory):
+    root = tmp_path_factory.mktemp("exports")
+    folders = {}
+    for attention in ("ame", "gqa"):
+        config = run_config(attention, small_corpus)
+        torch.manual_seed(0)
+        model = ex.plain_model(config, "cpu")
+        with torch.no_grad():
+            for parameter in model.parameters():
+                parameter.add_(0.02 * torch.randn_like(parameter))
+        meta = ex.make_meta(
+            config=config,
+            created_by="test",
+            step=9,
+            n_steps=10,
+            processed_tokens=0,
+            final=True,
+            final_ce=None,
+            wandb={"run_id": f"tiny_{attention}"},
+            code_commit=None,
+            numerics=ex.training_numerics(config, world_size=1, cuda=False),
+        )
+        folders[attention] = ex.write_export(
+            str(root / attention), model.state_dict(), config, meta
+        )
+    return folders
+
+
+def brute_masks(x, short, scored):
+    """copy_masks by its definition, one target at a time."""
+    n = len(x) - 1
+    far, near = [], []
+    for t in range(n - scored + 1, n + 1):
+        ends = [j for j in range(1, t) if (x[j - 1], x[j]) == (x[t - 1], x[t])]
+        is_near = any(j >= n - short + 1 for j in ends)
+        near.append(is_near)
+        far.append(any(j <= n - short for j in ends) and not is_near)
+    return np.array(far), np.array(near)
+
+
+@pytest.mark.parametrize(
+    "x, far, near",
+    [
+        # n = 12, short 4, 3 scored: targets 10-12; the short pass sees the pairs
+        # ending at j >= 9. (7, 8) ends at j = 2 only: far. (8, 9) nowhere earlier.
+        # (9, 7) ends at j = 9: near.
+        (
+            [100, 7, 8, 104, 7, 101, 102, 103, 9, 7, 8, 9, 7],
+            [True, False, False],
+            [False, False, True],
+        ),
+        # The edges: (5, 6) ends at j = 8 = n - short, still far; (6, 5) at j = 9,
+        # the first the short pass sees: near.
+        (
+            [100, 101, 102, 103, 104, 105, 106, 5, 6, 5, 6, 5, 107],
+            [True, False, False],
+            [False, True, False],
+        ),
+    ],
+)
+def test_b5_copy_masks_on_hand_made_sequences(x, far, near):
+    got_far, got_near = lc.copy_masks(x, short=4, scored=3)
+    assert got_far.tolist() == far
+    assert got_near.tolist() == near
+    brute_far, brute_near = brute_masks(x, 4, 3)
+    assert brute_far.tolist() == far and brute_near.tolist() == near
+
+
+def test_b5_copy_masks_match_their_definition_on_random_windows():
+    rng = np.random.default_rng(0)
+    for _ in range(20):
+        x = rng.integers(0, 6, size=97)  # few ids: many repeated pairs
+        far, near = lc.copy_masks(x, short=32, scored=16)
+        brute_far, brute_near = brute_masks(x.tolist(), 32, 16)
+        assert np.array_equal(far, brute_far) and np.array_equal(near, brute_near)
+        assert not (far & near).any()
+
+
+def b5_main(argv):
+    return load_script("eval_context").main([*argv, "--device", "cpu"])
+
+
+HOLDOUT_TINY = [
+    "--holdout-sequence-length",
+    str(fx.SEQ),
+    "--holdout-samples",
+    "32",
+    "--holdout-batch",
+    "8",
+]
+
+
+@pytest.mark.parametrize("attention", ["ame", "gqa"])
+def test_b5_holdout2k_with_trained_slopes_equals_eval_holdout(
+    tiny_exports, tmp_path, attention
+):
+    folder = tiny_exports[attention]
+    load_script("eval_holdout").main(
+        ["--export", folder, "--device", "cpu", "--out", str(tmp_path / "ref.json")]
+    )
+    reference = json.load(open(tmp_path / "ref.json"))
+    b5_main(["--export", folder, "--out", str(tmp_path), "--holdout2k", *HOLDOUT_TINY])
+    family = "ame" if attention == "ame" else "dense"
+    tag = f"L{fx.SEQ}.slopes-trained" if family == "ame" else f"L{fx.SEQ}.rope-asis"
+    record = json.load(open(tmp_path / f"tiny_{attention}" / f"{tag}.json"))
+    assert record["family"] == family
+    got = record["holdout2k"]
+    assert got["samples"] == reference["samples"] == 32
+    assert abs(got["holdout_ce"] - reference["holdout_ce"]) < 1e-6
+    assert abs(got["final_ce_as_logged"] - reference["final_ce_as_logged"]) < 1e-6
+    rows = np.load(tmp_path / f"tiny_{attention}" / f"{tag}.holdout2k.npz")["rows"]
+    assert len(rows) == got["rows"] == 32
+    assert abs(rows.mean() - reference["holdout_ce"]) < 1e-6
+
+
+@pytest.mark.parametrize("attention", ["ame", "gqa"])
+def test_b5_a_longer_build_scores_short_rows_as_the_trained_one(
+    tiny_exports, attention
+):
+    """Built for 4x the length, with nothing else changed, a model scores rows of
+    its trained length as before: the slopes stay, RoPE's first rows are the same."""
+    folder = tiny_exports[attention]
+    own = lc.load_at_length(folder)
+    long = lc.load_at_length(folder, 4 * fx.SEQ)
+    assert long.sequence_length == 4 * fx.SEQ and long.trained_length == fx.SEQ
+    a = lc.holdout_2k(own.loaded, None, fx.SEQ, 32, 8)
+    b = lc.holdout_2k(long.loaded, None, fx.SEQ, 32, 8)
+    assert abs(a["holdout_ce"] - b["holdout_ce"]) < 1e-6
+
+
+B5_LENGTH = 513  # n = 512 inputs: position bins [0, 256) and [256, 512)
+B5_SHORT = 64
+B5_SCORED = 32
+
+
+def long_windows(folder, count=3, length=B5_LENGTH):
+    """Windows over few ids, so that pairs repeat near and far."""
+    rng = np.random.default_rng(3)
+    windows = rng.integers(1, 30, size=(count, length)).astype(np.uint16)
+    path = os.path.join(str(folder), f"long_eval_{length}.u16")
+    windows.tofile(path)
+    np.save(path[: -len(".u16")] + ".rows.npy", np.arange(count) * 7)
+    return path, windows.astype(np.int64)
+
+
+@pytest.mark.parametrize("attention", ["ame", "gqa"])
+def test_b5_the_long_measures_are_what_the_plan_defines(
+    tiny_exports, tmp_path, attention
+):
+    folder = tiny_exports[attention]
+    path, windows = long_windows(tmp_path)
+    b5_main(
+        [
+            "--export",
+            folder,
+            "--out",
+            str(tmp_path),
+            "--sequence-length",
+            str(B5_LENGTH),
+            "--data",
+            path,
+            "--short",
+            str(B5_SHORT),
+            "--scored",
+            str(B5_SCORED),
+            "--batch-size",
+            "2",
+        ]
+    )
+    family = "ame" if attention == "ame" else "dense"
+    tag = (
+        f"L{B5_LENGTH}.slopes-trained" if family == "ame" else f"L{B5_LENGTH}.rope-asis"
+    )
+    run = tmp_path / f"tiny_{attention}"
+    record = json.load(open(run / f"{tag}.json"))
+    arrays = np.load(run / f"{tag}.npz")
+
+    # Each target's loss, from its own forward: the full window, and the last
+    # B5_SHORT inputs only.
+    at = lc.load_at_length(folder, B5_LENGTH)
+    n = B5_LENGTH - 1
+    tokens = torch.from_numpy(windows)
+    with torch.no_grad():
+        logits_full = at.loaded.model(tokens[:, :n])
+        logits_short = at.loaded.model(tokens[:, n - B5_SHORT : n])
+    for w in range(len(windows)):
+        for k, t in enumerate(range(n - B5_SCORED + 1, n + 1)):
+            target = tokens[w, t]
+            full = torch.nn.functional.cross_entropy(logits_full[w, t - 1], target)
+            short = torch.nn.functional.cross_entropy(
+                logits_short[w, t - 1 - (n - B5_SHORT)], target
+            )
+            assert abs(arrays["full"][w, k] - full.item()) < 1e-5
+            assert abs(arrays[f"short_{B5_SHORT}"][w, k] - short.item()) < 1e-5
+        far, near = brute_masks(windows[w].tolist(), B5_SHORT, B5_SCORED)
+        assert np.array_equal(arrays[f"far_{B5_SHORT}"][w], far)
+        assert np.array_equal(arrays[f"near_{B5_SHORT}"][w], near)
+    assert arrays["rows"].tolist() == [0, 7, 14]
+
+    long = record["long"]
+    full, short = arrays["full"].astype(float), arrays[f"short_{B5_SHORT}"].astype(
+        float
+    )
+    far = arrays[f"far_{B5_SHORT}"]
+    assert far.any() and arrays[f"near_{B5_SHORT}"].any()
+    assert abs(long["loss"] - full.mean()) < 1e-9
+    measures = long["short"][str(B5_SHORT)]
+    assert abs(measures["gain"] - (short - full).mean()) < 1e-9
+    assert abs(measures["far_copies"]["gain"] - (short - full)[far].mean()) < 1e-9
+    assert measures["far_copies"]["targets"] == int(far.sum())
+    every = torch.nn.functional.cross_entropy(
+        logits_full.flatten(0, 1), tokens[:, 1:].flatten(), reduction="none"
+    ).view(len(windows), n)
+    assert [(b["from"], b["to"]) for b in long["loss_by_position"]] == [
+        (0, 256),
+        (256, 512),
+    ]
+    for b in long["loss_by_position"]:
+        expected = every[:, b["from"] : b["to"]].mean().item()
+        assert abs(b["loss"] - expected) < 1e-5
+
+
+def test_b5_the_settings_reach_the_model(tiny_exports):
+    ame = lc.load_at_length(
+        tiny_exports["ame"],
+        LONG,
+        lc.Setting(slopes="rebuilt", tau_scale=SCALE, tau_min_horizon=THRESHOLD),
+    )
+    assert ame.tag == f"L{LONG}.slopes-rebuilt.tau1.5-h100"
+    trained = lc.load_at_length(tiny_exports["ame"], LONG)
+    factors = torch.tensor([SCALE if h >= THRESHOLD else 1.0 for h in LONG_HORIZONS])
+    for layer, before in zip(
+        ame_layers(ame.loaded.model), ame_layers(trained.loaded.model)
+    ):
+        assert torch.equal(layer.tau, before.tau * factors)
+        assert torch.allclose(layer.slopes, ladder(LONG).to(layer.slopes.dtype))
+        assert torch.equal(before.slopes, ladder(fx.SEQ).to(before.slopes.dtype))
+    assert len(ame.layers) == 4 and len(ame.layers[0]["tau"]) == 4
+
+    dense = lc.load_at_length(
+        tiny_exports["gqa"],
+        LONG,
+        lc.Setting(rope_scaling={"type": "linear", "factor": 4}),
+    )
+    assert dense.tag == f"L{LONG}.rope-linearx4"
+    assert dense.layers["linear_factor"] == 4 and dense.layers["length"] == LONG
+    abf = lc.load_at_length(tiny_exports["gqa"], LONG, lc.Setting(rope_base=500000))
+    assert abf.tag == f"L{LONG}.base500000" and abf.layers["base"] == 500000
+
+    with pytest.raises(ValueError, match="no RoPE"):
+        lc.load_at_length(tiny_exports["ame"], LONG, lc.Setting(rope_base=500000))
+    with pytest.raises(ValueError, match="no AME layers"):
+        lc.load_at_length(tiny_exports["gqa"], LONG, lc.Setting(slopes="rebuilt"))
+    with pytest.raises(ValueError, match="tau_min_horizon"):
+        lc.Setting(tau_scale=1.5)
+
+
+def test_b5_a_record_refuses_another_model_under_its_tag(tmp_path):
+    path = str(tmp_path / "r" / "tag.json")
+    lc.merge_record(path, {"export": "/a", "tag": "t"}, "long", {"loss": 1.0})
+    lc.merge_record(path, {"export": "/a", "tag": "t"}, "holdout2k", {"x": 2})
+    record = json.load(open(path))
+    assert record["long"] == {"loss": 1.0} and record["holdout2k"] == {"x": 2}
+    with pytest.raises(ValueError, match="another model"):
+        lc.merge_record(path, {"export": "/b", "tag": "t"}, "long", {"loss": 3.0})
+
+
+# ---------------------------------------------------------------------------
+# B6: scripts/eval_probes.py. The cue pool is ids 40-95 (counted 20,000 times);
+# the filler windows use ids 1-29, so every pool id is free in every window.
+
+
+class CharTokenizer:
+    """One token per character of the probe texts, ids 1-95 as the tiny vocab."""
+
+    def __init__(self):
+        from string import digits
+
+        import eval_probes as probes
+
+        text = probes.passkey_text(200, 0.5, 12345)
+        alphabet = sorted(set(text + digits))
+        assert len(alphabet) < fx.VOCAB
+        self.ids = {c: i + 1 for i, c in enumerate(alphabet)}
+        self.chars = {i: c for c, i in self.ids.items()}
+
+    def encode(self, text, add_special_tokens=False):
+        return [self.ids[c] for c in text]
+
+    def decode(self, ids):
+        return "".join(self.chars.get(int(i), "") for i in ids)
+
+
+def probes_module():
+    return load_script("eval_probes")
+
+
+@pytest.fixture(scope="module")
+def pool_file(tmp_path_factory):
+    counts = torch.full((fx.VOCAB,), 100, dtype=torch.long)
+    counts[40:] = 20000
+    path = tmp_path_factory.mktemp("pool") / "token_counts.pt"
+    torch.save({"occurrences": counts, "steps_seen": counts, "steps": 1}, path)
+    return str(path)
+
+
+def test_b6_the_cue_pool_is_the_frequent_ids_but_end_of_text(pool_file, tmp_path):
+    probes = probes_module()
+    assert probes.cue_pool(pool_file).tolist() == list(range(40, fx.VOCAB))
+    counts = torch.full((fx.VOCAB,), 20000, dtype=torch.long)
+    torch.save({"occurrences": counts}, tmp_path / "all.pt")
+    assert 0 not in probes.cue_pool(str(tmp_path / "all.pt")).tolist()
+
+
+def b6_windows(count=4, length=B5_LENGTH):
+    return np.random.default_rng(5).integers(1, 30, size=(count, length))
+
+
+@pytest.mark.parametrize("probe", ["P1", "P2a", "P2b"])
+def test_b6_samples_are_identical_for_one_seed(pool_file, probe):
+    probes = probes_module()
+    pool = probes.cue_pool(pool_file)
+    window = b6_windows()[0]
+
+    def make(seed):
+        rng = probes.rng_for(seed, probe, 256, 3)
+        if probe == "P1":
+            return probes.p1_sample(window, pool, 256, rng)[0]
+        return probes.p2_sample(window, pool, 256, rng, probe == "P2b")[0]
+
+    assert np.array_equal(make(0), make(0))
+    assert not np.array_equal(make(0), make(1))
+    assert np.array_equal(
+        probes.window_order(0, probe, 50, 10), probes.window_order(0, probe, 50, 10)
+    )
+
+
+@pytest.mark.parametrize("d", [32, 100, 256, 448])
+def test_b6_p1_plants_every_cue_once_and_repeats_it_at_the_end(pool_file, d):
+    probes = probes_module()
+    pool = probes.cue_pool(pool_file)
+    window = b6_windows()[1]
+    x, cue = probes.p1_sample(window, pool, d, probes.rng_for(0, "P1", d, 0))
+    n = len(x) - 1
+    assert len(set(cue.tolist())) == 32 and not np.isin(cue, window).any()
+    assert x[n - d - 31 : n - d + 1].tolist() == cue.tolist()  # ends d before x_n
+    assert x[n - 31 :].tolist() == cue.tolist()
+    for token in cue:
+        assert (x == token).sum() == 2
+    untouched = np.ones(len(x), bool)
+    untouched[n - d - 31 : n - d + 1] = False
+    untouched[n - 31 :] = False
+    assert np.array_equal(x[untouched], window[untouched])
+
+
+@pytest.mark.parametrize("shared", [False, True])
+@pytest.mark.parametrize("d", [3, 256, 500])
+def test_b6_p2_keys_are_unique_and_the_answer_sits_d_before(pool_file, shared, d):
+    probes = probes_module()
+    pool = probes.cue_pool(pool_file)
+    window = b6_windows()[2]
+    rng = probes.rng_for(0, "P2b" if shared else "P2a", d, 0)
+    x, keys, values, j = probes.p2_sample(window, pool, d, rng, shared)
+    n = len(x) - 1
+    width = 3 if shared else 2
+    assert (
+        x[n] == values[j] and x[n - d] == values[j] and x[n - d - width + 1] == keys[j]
+    )
+    assert x[n - width + 1] == keys[j]
+    for i in range(16):
+        expected = 2 if i == j else 1
+        assert (x == keys[i]).sum() == expected and (x == values[i]).sum() == expected
+        (p,) = np.nonzero(x[: n - width + 1] == keys[i])[0][:1]
+        assert x[p + width - 1] == values[i]
+    if shared:
+        b = x[n - 1]
+        assert (x == b).sum() == 17 and b not in keys and b not in values
+    cues = np.concatenate([keys, values])
+    assert not np.isin(cues, window).any()
+
+
+def test_b6_p3_fits_its_context_and_puts_the_key_at_its_depth():
+    probes = probes_module()
+    tokenizer = CharTokenizer()
+    for depth in (0.1, 0.5, 0.9):
+        n_filler = probes.filler_chars(tokenizer, 400, depth)
+        prompt, key, answer = probes.p3_sample(
+            tokenizer, 400, depth, n_filler, probes.rng_for(0, "P3", 400, 0)
+        )
+        again = probes.p3_sample(
+            tokenizer, 400, depth, n_filler, probes.rng_for(0, "P3", 400, 0)
+        )
+        assert (prompt, key, answer) == again
+        assert 390 <= len(prompt) <= 400 - probes.PASSKEY_NEW_TOKENS
+        text = tokenizer.decode(prompt)
+        assert text.startswith(probes.PASSKEY_INTRO + "\n")
+        assert text.endswith("\n" + probes.PASSKEY_QUESTION)
+        assert text.count(str(key)) == 2 and tokenizer.decode(answer) == f" {key}"
+        before, after = text.split(f"The pass key is {key}.")
+        filler_before = len(before) - len(probes.PASSKEY_INTRO) - 2
+        filler_after = len(after.split("\n")[1])
+        share = filler_before / (filler_before + filler_after)
+        assert abs(share - depth) < 0.02
+
+
+def test_b6_a_run_writes_its_record_and_the_same_samples_twice(
+    tiny_exports, pool_file, tmp_path
+):
+    probes = probes_module()
+    windows = b6_windows(count=6).astype(np.uint16)
+    data = tmp_path / f"long_eval_{B5_LENGTH}.u16"
+    windows.tofile(data)
+    argv = [
+        "--export",
+        tiny_exports["ame"],
+        "--sequence-length",
+        str(B5_LENGTH),
+        "--data",
+        str(data),
+        "--token-counts",
+        pool_file,
+        "--samples",
+        "4",
+        "--distances",
+        "64",
+        "256",
+        "--contexts",
+        "400",
+        "--depths",
+        "0.5",
+        "--passkey-samples",
+        "3",
+        "--device",
+        "cpu",
+    ]
+    records = []
+    for out in ("a", "b"):
+        probes.main([*argv, "--out", str(tmp_path / out)], tokenizer=CharTokenizer())
+        name = f"L{B5_LENGTH}.slopes-trained.probes"
+        records.append(json.load(open(tmp_path / out / "tiny_ame" / f"{name}.json")))
+        arrays = np.load(tmp_path / out / "tiny_ame" / f"{name}.npz")
+        assert arrays["P1_hit"].shape == (2, 4) and arrays["P3_hit"].shape == (1, 1, 3)
+    for probe in ("P1", "P2a", "P2b", "P3"):
+        assert (
+            records[0][probe]["samples_sha256"] == records[1][probe]["samples_sha256"]
+        )
+    assert set(records[0]["P2a"]["by_distance"]) == {"64", "256"}
+    hits = records[0]["P2b"]["by_distance"]["256"]["hits"]
+    assert 0.0 <= hits <= 1.0
+    assert records[0]["P1"] == {
+        **records[1]["P1"],
+        **_same_provenance(records[0]["P1"]),
+    }
+
+
+def _same_provenance(part):
+    keys = ("created_at", "code_commit", "slurm_job_id", "host", "gpu")
+    return {key: part[key] for key in keys}
+
+
+def test_b6_wilson_is_the_textbook_interval():
+    probes = probes_module()
+    low, high = probes.wilson(0.5, 100)
+    assert low == pytest.approx(0.4038, abs=1e-4) and high == pytest.approx(
+        0.5962, abs=1e-4
+    )
+    low, high = probes.wilson(0.0, 20)
+    assert low == pytest.approx(0.0, abs=1e-12) and high == pytest.approx(
+        0.1611, abs=1e-4
+    )
+
+
+# ---------------------------------------------------------------------------
+# B7: scripts/context_tables.py, on records written as eval_context.py writes them.
+
+B7_WINDOWS = 300
+B7_SCORED = 8
+
+
+def b7_scores(loss, far_gain, rest_gain, noise, seed):
+    """Arrays as score_windows returns them: per-target losses around `loss`, the
+    first two targets of every window far copies with gain `far_gain`."""
+    rng = np.random.default_rng(seed)
+    shape = (B7_WINDOWS, B7_SCORED)
+    full = loss + noise * rng.standard_normal(shape)
+    far = np.zeros(shape, bool)
+    far[:, :2] = True
+    near = np.zeros(shape, bool)
+    near[:, 2] = True
+    gain = np.where(far, far_gain, rest_gain) + noise * rng.standard_normal(shape)
+    return {
+        "full": full.astype(np.float32),
+        "short_2048": (full + gain).astype(np.float32),
+        "far_2048": far,
+        "near_2048": near,
+        "bin_sum": np.full((B7_WINDOWS, 1), loss * 10.0),
+        "edges": np.array([0, 10]),
+    }
+
+
+def b7_write(eval_dir, run, tag, scores, tau=1.0, rows_2k=None):
+    folder = os.path.join(str(eval_dir), run)
+    os.makedirs(folder, exist_ok=True)
+    np.savez(os.path.join(folder, f"{tag}.npz"), **scores)
+    identity = {"export": f"/nowhere/{run}", "run_id": run, "tag": tag}
+    identity["setting"] = lc.Setting(
+        slopes="rebuilt", tau_scale=tau, tau_min_horizon=None if tau == 1 else 2048
+    ).as_dict()
+    lc.merge_record(
+        os.path.join(folder, f"{tag}.json"), identity, "long", lc.summarize(scores)
+    )
+    if rows_2k is not None:
+        np.savez(os.path.join(folder, f"{tag}.holdout2k.npz"), rows=rows_2k)
+        lc.merge_record(
+            os.path.join(folder, f"{tag}.json"),
+            identity,
+            "holdout2k",
+            {"holdout_ce": float(rows_2k.mean())},
+        )
+
+
+def test_b7_compare_pairs_the_documents(tmp_path, capsys):
+    tables = load_script("context_tables")
+    rng = np.random.default_rng(9)
+    rows_a = 3.0 + 0.1 * rng.standard_normal(512)
+    rows_b = rows_a - 0.05 + 0.001 * rng.standard_normal(512)
+    b7_write(tmp_path, "ame", "t", b7_scores(3.2, 0.30, 0.05, 0.01, 0), rows_2k=rows_a)
+    b7_write(
+        tmp_path, "dense", "t", b7_scores(3.1, 0.60, 0.10, 0.01, 1), rows_2k=rows_b
+    )
+    a = tables.load(str(tmp_path), "ame:t")
+    b = tables.load(str(tmp_path), "dense:t")
+    text = tables.compare(a, b, band=0.022)
+    assert "| Loss at 8k |" in text and "| R = gain(A) / gain(B) |" in text
+    estimate, low, high = lc.bootstrap_ci(a.full().mean(1) - b.full().mean(1))
+    assert abs(estimate - (a.full().mean() - b.full().mean())) < 1e-12
+    assert low < estimate < high and low > 0.09  # 0.1 apart, far beyond the band
+    ratio, low, high = tables.bootstrap_ratio(a.gain().mean(1), b.gain().mean(1))
+    expected = (0.30 * 2 + 0.05 * 6) / (0.60 * 2 + 0.10 * 6)
+    assert abs(ratio - expected) < 0.01 and low < ratio < high
+    far = a.arrays["far_2048"]
+    far_ratio, _, _ = tables.bootstrap_ratio(
+        (a.gain() * far).sum(1), (b.gain() * far).sum(1)
+    )
+    assert abs(far_ratio - 0.5) < 0.01
+    gap, low, high = tables.gap_difference(a.full(), b.full(), rows_a, rows_b)
+    assert abs(gap - ((a.full().mean() - b.full().mean()) - 0.05)) < 1e-3
+    tables.main(["--eval", str(tmp_path), "rows", "ame:t", "dense:t"])
+    printed = capsys.readouterr().out
+    assert printed.count("\n| ame | t |") == 1 and "| dense | t |" in printed
+
+
+def test_b7_compare_refuses_different_windows(tmp_path):
+    tables = load_script("context_tables")
+    other = b7_scores(3.1, 0.6, 0.1, 0.01, 1)
+    other["far_2048"] = np.roll(other["far_2048"], 1, axis=1)
+    b7_write(tmp_path, "a", "t", b7_scores(3.2, 0.3, 0.05, 0.01, 0))
+    b7_write(tmp_path, "b", "t", other)
+    with pytest.raises(SystemExit, match="masks differ"):
+        tables.compare(
+            tables.load(str(tmp_path), "a:t"), tables.load(str(tmp_path), "b:t"), 0.022
+        )
+
+
+@pytest.mark.parametrize(
+    "third_far, pick",
+    [
+        (0.5, "rebuilt-1.5"),  # level on loss with the best, larger far-copy gain
+        (0.2, "rebuilt-1.25"),  # level on both: the smaller tau factor
+    ],
+)
+def test_b7_settings_follow_table_1(tmp_path, third_far, pick):
+    tables = load_script("context_tables")
+    runs = ["m1", "m2", "m3"]
+    for k, run in enumerate(runs):
+        b7_write(tmp_path, run, "trained", b7_scores(3.3, 0.0, 0.0, 0.02, 10 + k))
+        b7_write(
+            tmp_path,
+            run,
+            "rebuilt-1.25",
+            b7_scores(3.0, 0.2, 0.02, 0.02, 20 + k),
+            tau=1.25,
+        )
+        b7_write(
+            tmp_path,
+            run,
+            "rebuilt-1.5",
+            b7_scores(3.0, third_far, 0.02, 0.02, 30 + k),
+            tau=1.5,
+        )
+    text, chosen = tables.settings(
+        str(tmp_path), runs, ["trained", "rebuilt-1.25", "rebuilt-1.5"]
+    )
+    assert chosen == pick, text

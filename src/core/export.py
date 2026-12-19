@@ -27,7 +27,7 @@ import re
 import shutil
 import warnings
 from dataclasses import dataclass
-from typing import Any, Mapping, Optional
+from typing import Any, Callable, Mapping, Optional
 
 import torch
 import torch.nn as nn
@@ -355,7 +355,11 @@ def _bank_embeddings(model: nn.Module):
 
 
 def load_export(
-    folder: str, device="cpu", numerics: str = "as_trained"
+    folder: str,
+    device="cpu",
+    numerics: str = "as_trained",
+    config: Optional[DictConfig] = None,
+    prepare: Optional[Callable[[nn.Module], Any]] = None,
 ) -> LoadedExport:
     """Load an export into its plain model, in eval mode.
 
@@ -365,15 +369,23 @@ def load_export(
     the banks in the controller's compute dtype (autocast leaves an embedding gather
     alone, so the controller held them in bf16 itself). numerics="fp32" is everything
     in fp32, the reference.
+
+    `config` replaces the export's own config: the same model built for a longer
+    context, say (src/core/long_context.py). The weights still load strictly.
+    `prepare(model)` runs right after the load and before the numerics are applied,
+    so a change it makes to the weights is made in fp32.
     """
     if numerics not in NUMERICS:
         raise ValueError(f"numerics must be one of {NUMERICS}, got {numerics!r}")
     meta = read_meta(folder)
-    config = read_config(folder)
+    if config is None:
+        config = read_config(folder)
     model = _instantiate_model(config.model, device)
     state = load_file(os.path.join(folder, MODEL_FILE), device="cpu")
     model.load_state_dict(state, strict=True)
     del state
+    if prepare is not None:
+        prepare(model)
 
     autocast_dtype = None
     if numerics == "as_trained":
