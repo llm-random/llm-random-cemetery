@@ -229,7 +229,31 @@ def gap_difference(a_full, b_full, a_rows, b_rows, resamples=RESAMPLES, seed=SEE
     return float(estimate), float(low), float(high)
 
 
+def compare_2k(a, b, band):
+    """A - B on the 2k set alone, paired on its rows: for a control's 2k score
+    (`L2049.*`, which has no long-document scores) against its extension or its
+    start model."""
+    if a.rows_2k is None or b.rows_2k is None:
+        raise SystemExit("compare needs the long-document scores of both")
+    if len(a.rows_2k) != len(b.rows_2k):
+        raise SystemExit("the 2k scores have different numbers of rows")
+    loss_2k = bootstrap_ci(a.rows_2k - b.rows_2k)
+    return "\n".join(
+        [
+            f"A = {a.name}",
+            f"B = {b.name}",
+            "",
+            "| Measure | A | B | A - B [95% CI] | Counts |",
+            "|---|---:|---:|---:|---|",
+            f"| Loss at 2k | {value(a.rows_2k.mean())} | {value(b.rows_2k.mean())} | "
+            f"{ci(*loss_2k)} | {'yes' if counts(*loss_2k, band) else 'no'} |",
+        ]
+    )
+
+
 def compare(a, b, band):
+    if a.arrays is None or b.arrays is None:
+        return compare_2k(a, b, band)
     s = _same_documents(a, b)
     far, near = a.arrays[f"far_{s}"], a.arrays[f"near_{s}"]
     full_a, full_b = a.full(), b.full()

@@ -1341,6 +1341,35 @@ def test_b7_compare_pairs_the_documents(tmp_path, capsys):
     assert printed.count("\n| ame | t |") == 1 and "| dense | t |" in printed
 
 
+def test_b7_compare_of_a_2k_score_alone_pairs_the_rows(tmp_path):
+    """A control's 2k score has no long-document scores: compare gives the paired
+    2k row alone, and still refuses a pair without 2k scores."""
+    tables = load_script("context_tables")
+    rng = np.random.default_rng(3)
+    rows_a = 3.0 + 0.1 * rng.standard_normal(512)
+    rows_b = rows_a + 0.004 + 0.001 * rng.standard_normal(512)
+    b7_write(tmp_path, "ext", "t", b7_scores(3.2, 0.3, 0.05, 0.01, 0), rows_2k=rows_a)
+    folder = tmp_path / "ctl"
+    folder.mkdir()
+    np.savez(folder / "L2049.holdout2k.npz", rows=rows_b)
+    lc.merge_record(
+        str(folder / "L2049.json"),
+        {"export": "/nowhere/ctl", "run_id": "ctl", "tag": "L2049"},
+        "holdout2k",
+        {"holdout_ce": float(rows_b.mean())},
+    )
+    a = tables.load(str(tmp_path), "ext:t")
+    b = tables.load(str(tmp_path), "ctl:L2049")
+    text = tables.compare(a, b, band=0.022)
+    estimate, low, high = lc.bootstrap_ci(rows_a - rows_b)
+    assert "| Loss at 2k |" in text and "| Loss at 8k |" not in text
+    assert tables.ci(estimate, low, high) in text
+    assert high < 0  # 0.004 apart on paired rows: the CI excludes 0
+    b7_write(tmp_path, "plain", "t", b7_scores(3.2, 0.3, 0.05, 0.01, 0))
+    with pytest.raises(SystemExit, match="long-document scores"):
+        tables.compare(b, tables.load(str(tmp_path), "plain:t"), band=0.022)
+
+
 def test_b7_compare_refuses_different_windows(tmp_path):
     tables = load_script("context_tables")
     other = b7_scores(3.1, 0.6, 0.1, 0.01, 1)
