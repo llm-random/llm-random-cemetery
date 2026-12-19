@@ -540,13 +540,17 @@ With the setting as trained (slopes trained, plain RoPE), each model's 2k score 
 | S3 | D1 | `ext8k_dense_pi_h12_lr9` | `3a96l875` | 6638029 | `mn4us9qy` | 9 | PI ×4 | 4.92 | 2.9863 | done, scored (6638530) |
 | S3 | D2 | `ext8k_dense_ntk_h12_lr9` | `oq24tgkb` | 6638031 | `mn4us9qy` | 9 | NTK-by-parts ×4 | 4.91 | 2.9854 | done, scored (6638531) |
 | S3 | D3 | `ext8k_dense_abf_h12_lr9` | `mvfyqygr` | 6638034 | `mn4us9qy` | 9 | base 500,000 | 4.92 | 2.9854 | done, scored (6638532) |
-| S3 | A1 | `ext8k_ame_mha_h12_lr10` | `bzjsi29o` | 6638414 | `f61hxi18` | 10 | rebuilt, τ as trained | 5.57 | | running |
-| S3 | A2 | `ext8k_ame_gqka_h12_lr10` | `tb1eku9i` | 6638418 | `oqir5gzy` | 10 | rebuilt, τ as trained | 5.58 | | running |
-| S3 | A3 | `ext8k_ame_gqa_h12_lr10` | `hd2n7bhn` | 6638419 | `0tr5d8zk` | 10 | rebuilt, τ as trained | 5.47 | | running |
-| S3 | A4 | `ext8k_ame_gqa_h12_lr9` | `nm3m4zxv` | 6638423 | `0tr5d8zk` | 9 | rebuilt, τ as trained | | | running |
-| S3 | A5 | `ext8k_ame_gqa_h12_lr11` | `pgp0vb9e` | 6638424 | `0tr5d8zk` | 11 | rebuilt, τ as trained | | | running |
-| S3 | D4 | `ext8k_dense_abf_h12_lr8` | | 6638553 | `mn4us9qy` | 8 | base 500,000 | | | submitted |
-| S3 | D5 | `ext8k_dense_abf_h12_lr10` | | 6638554 | `mn4us9qy` | 10 | base 500,000 | | | submitted |
+| S3 | A1 | `ext8k_ame_mha_h12_lr10` | `bzjsi29o` | 6638414 | `f61hxi18` | 10 | rebuilt, τ as trained | 5.56 | 3.0986 | done (1 h 41 min), scored (6638859) |
+| S3 | A2 | `ext8k_ame_gqka_h12_lr10` | `tb1eku9i` | 6638418 | `oqir5gzy` | 10 | rebuilt, τ as trained | 5.58 | 3.1270 | done (1 h 41 min), scored (6638860) |
+| S3 | A3 | `ext8k_ame_gqa_h12_lr10` | `hd2n7bhn` | 6638419 | `0tr5d8zk` | 10 | rebuilt, τ as trained | 5.47 | 3.1113 | done (1 h 40 min), scored (6638861) |
+| S3 | A4 | `ext8k_ame_gqa_h12_lr9` | `nm3m4zxv` | 6638423 | `0tr5d8zk` | 9 | rebuilt, τ as trained | 5.48 | 3.1250 | done (1 h 40 min), scored (6638862) |
+| S3 | A5 | `ext8k_ame_gqa_h12_lr11` | `pgp0vb9e` | 6638424 | `0tr5d8zk` | 11 | rebuilt, τ as trained | 5.47 | 3.1064 | done (1 h 40 min), scored (6638863) |
+| S3 | D4 | `ext8k_dense_abf_h12_lr8` | `l8wru5k9` | 6638553 | `mn4us9qy` | 8 | base 500,000 | 4.93 | 3.0010 | done (1 h 30 min), scored (6639092) |
+| S3 | D5 | `ext8k_dense_abf_h12_lr10` | `q8riif50` | 6638554 | `mn4us9qy` | 10 | base 500,000 | 4.91 | 2.9795 | done (1 h 30 min), scored (6639093) |
+| S3 | D6 (edge) | `ext8k_dense_abf_h12_lr7` | | 6639207 | `mn4us9qy` | 7 | base 500,000 | | | submitted |
+| S3 | A8 (edge) | `ext8k_ame_gqa_h12_lr8` | `dr77km6d` | 6639050 | `0tr5d8zk` | 8 | rebuilt, τ as trained | 5.48 | | running |
+| S3 | A6 | `ext8k_ame_mha_h12_lr9` | `o4zldjtp` | 6639051 | `f61hxi18` | 9 | rebuilt, τ as trained | 5.57 | | running |
+| S3 | A7 | `ext8k_ame_gqka_h12_lr9` | `upzm6cc6` | 6639065 | `oqir5gzy` | 9 | rebuilt, τ as trained | 5.59 | | running |
 | S5a | | `std_dense_h16_lr7_v6_4gpu` | `s6i0dv6j` | 6638028 | none: pretraining, `doma3i9b`'s recipe on LEM | 7 | | 1.57 | | running; steps 1–3 equal `doma3i9b`'s bit for bit |
 
 ### R4. Results at h12 (S3, S4)
@@ -558,6 +562,13 @@ Columns as R2. Every run is scored as it left the model (`L8193.rope-asis` for d
 | 3a96l875 (D1, PI, 9) | L8193.rope-asis | 2.8808 [+2.8569, +2.9044] | +0.0626 [+0.0596, +0.0656] | +0.4088 [+0.3916, +0.4254] | 0.0230 | 3.035 / 2.921 / 2.949 / 2.939 / 2.908 | 3.0087 | 0.5808; 0.2534 | 4096 | 4096 | 256 | none |
 | oq24tgkb (D2, NTK-by-parts, 9) | L8193.rope-asis | 2.8777 [+2.8536, +2.9010] | +0.0623 [+0.0594, +0.0654] | +0.4070 [+0.3898, +0.4241] | 0.0235 | 3.031 / 2.918 / 2.946 / 2.937 / 2.905 | 3.0071 | 0.5830; 0.2542 | 4096 | 4096 | 256 | none |
 | mvfyqygr (D3, ABF, 9) | L8193.rope-asis | 2.8654 [+2.8415, +2.8890] | +0.0748 [+0.0711, +0.0785] | +0.4781 [+0.4569, +0.4993] | 0.0260 | 3.033 / 2.919 / 2.945 / 2.934 / 2.897 | 3.0069 | 0.5832; 0.2533 | 7168 | 7168 | 256 | none |
+| l8wru5k9 (D4, ABF, 8) | L8193.rope-asis | 2.8641 [+2.8400, +2.8879] | +0.0758 [+0.0721, +0.0796] | +0.4774 [+0.4563, +0.4985] | 0.0265 | 3.048 / 2.925 / 2.948 / 2.934 / 2.896 | 3.0262 | 0.5797; 0.2591 | 7168 | 7168 | 256 | none |
+| q8riif50 (D5, ABF, 10) | L8193.rope-asis | 2.8815 [+2.8579, +2.9047] | +0.0737 [+0.0701, +0.0773] | +0.4778 [+0.4568, +0.4986] | 0.0248 | 3.033 / 2.927 / 2.957 / 2.947 / 2.912 | 2.9994 | 0.5834; 0.2517 | 7168 | 7168 | 256 | none |
+| bzjsi29o (A1, mha, 10) | L8193.slopes-trained | 3.0548 [+3.0293, +3.0798] | +0.0208 [+0.0198, +0.0217] | +0.1553 [+0.1493, +0.1614] | 0.0084 | 3.080 / 3.020 / 3.078 / 3.089 / 3.075 | 3.1052 | 0.5565; 0.1452 | 1024 | 2048 | 256 | none |
+| tb1eku9i (A2, gqka, 10) | L8193.slopes-trained | 3.0811 [+3.0557, +3.1062] | +0.0208 [+0.0198, +0.0217] | +0.1498 [+0.1437, +0.1561] | 0.0085 | 3.113 / 3.047 / 3.104 / 3.116 / 3.102 | 3.1324 | 0.5435; 0.1347 | 1024 | 4096 | 256 | none |
+| hd2n7bhn (A3, gqa, 10) | L8193.slopes-trained | 3.0636 [+3.0385, +3.0888] | +0.0250 [+0.0239, +0.0261] | +0.1888 [+0.1821, +0.1959] | 0.0076 | 3.101 / 3.033 / 3.091 / 3.101 / 3.085 | 3.1174 | 0.5524; 0.1514 | 1024 | 2048 | 256 | none |
+| nm3m4zxv (A4, gqa, 9) | L8193.slopes-trained | 3.0566 [+3.0312, +3.0819] | +0.0261 [+0.0250, +0.0272] | +0.1961 [+0.1890, +0.2034] | 0.0082 | 3.114 / 3.035 / 3.090 / 3.097 / 3.079 | 3.1343 | 0.5513; 0.1463 | 1024 | 2048 | 256 | none |
+| pgp0vb9e (A5, gqa, 11) | L8193.slopes-trained | 3.0808 [+3.0560, +3.1056] | +0.0239 [+0.0229, +0.0250] | +0.1813 [+0.1748, +0.1883] | 0.0071 | 3.102 / 3.040 / 3.102 / 3.115 / 3.101 | 3.1110 | 0.5548; 0.1547 | 1024 | 2048 | 256 | none |
 
 ### R5. Results at h16 (S5)
 
@@ -576,6 +587,9 @@ Columns as R4.
 | 2026-12-19 | S1 | P2's queried value sits exactly d tokens before the target, where the plan said "the pair nearest to d": every sample then has the same distance | |
 | 2026-12-19 | S2 | **AME start setting: slopes rebuilt for 8,193, τ as trained** (`rebuild_slopes: true`, `far_tau_scale: 1.0`; `2507c98b`). Table 1, step 1: it has the lowest loss at 8k, averaged over the three h12 models' windows, and every other setting is worse with a CI that excludes 0. Steps 2 and 3 do not come into play. Scaling τ on heads 7–11 copies more from far back but costs loss everywhere, the 2k set included | `context_tables.py settings`: loss at 8k 3.2154 (rebuilt); trained +0.0028 [+0.0014, +0.0042]; τ × 1.25 +0.0067 [+0.0063, +0.0071]; × 1.5 +0.0261; × 2 +0.0736. Far-copy gain 0.134 (rebuilt), 0.021 (trained), 0.182 / 0.211 / 0.236 (τ × 1.25 / 1.5 / 2) |
 | 2026-12-19 | S3 | **Dense's RoPE method: ABF (base 10,000 → 500,000).** Table 2: ABF has the lowest loss at 8k, but the differences do not count (below 0.022), so step 2 decides. ABF's gain from context is the larger, with a CI that excludes 0. The LR band step 2 also asks for does not exist yet, since it comes from D4/D5; that does not matter here, because ABF is also step 3's tie-break. D4 and D5 run ABF at 8 and 10 | `context_tables.py compare`, D3 − D2 / D3 − D1: loss at 8k −0.0122 [−0.0136, −0.0110] / −0.0154 [−0.0169, −0.0141]; gain +0.0125 [+0.0113, +0.0139] / +0.0122 [+0.0110, +0.0137]; far copies +0.071 / +0.069; loss at 2k −0.0002 / −0.0019. P1 at 7,168: 0.86 against 0.47 (NTK) and 0.40 (PI) |
+| 2026-12-19 | S3 | **A family's best LR is the one with the lowest loss at 8k**, the long-document measure that tables 1 and 2 also use, scored in float64 by `eval_context.py`. W&B's `final_ce` (bf16, packed 8k rows) does not decide. By it, **`gqa`'s best LR is 9**, which is on the grid's edge. So `gqa` runs once more at 8, and `mha` and `gqka` rerun at 9 (A6, A7); all three were submitted together. If 8 turns out best, `mha` and `gqka` run at 8 as well. Lower LRs keep more of the 2k loss, so the 2k loss orders the three LRs the other way | loss at 8k 3.0566 (9), 3.0636 (10), 3.0808 (11); at 2k 3.1343, 3.1174, 3.1110. A5 − A4: +0.0242 [+0.0223, +0.0260] at 8k, −0.0233 at 2k; A5 − A3: +0.0173 at 8k. W&B `final_ce`: 3.1250, 3.1113, 3.1064 |
+| 2026-12-19 | S3 | **Dense's best LR is 8**, by the same rule, and 8 is on the grid's edge, so ABF runs once more at 7 (D6). 8 and 9 are close at 8k, but 9 is much better at 2k | loss at 8k 2.8641 (8), 2.8654 (9), 2.8815 (10); D3 − D4 +0.0013 [+0.0005, +0.0021]; at 2k 3.0262, 3.0069, 2.9994. W&B `final_ce`: 3.0010, 2.9854, 2.9795 |
+| 2026-12-19 | S5b | S5b's AME zero-shot at h16 runs before S4 picks the layout, for both grouped layouts (`8qox0xs1` gqa, `v9310pxn` gqka). Table 1 at h16 has to be settled before S5c's AME runs, and this way it is. If S4 picks `gqa` or `gqka`, one of the two jobs was not needed (about 2.5 GPU-h); row 3 of table 3 needs both | jobs 6638557, 6638558 |
 | 2026-12-19 | S3, S5a | D1–D3 and S5a go in while S2 runs. Neither depends on S2's pick: D1–D3 are dense, and S5a pretrains dense h16 from scratch, which S5 needs whatever the layout. That saves about 1.5 h (D1–D3) and 4 h (S5a) of waiting. S5a's config is `configs/standard/dense_h16_4gpu.yaml` from `ame_main` (recipe v6, merged into `ctx_extend` as `950a74cc`) | `test_s5a_the_lem_dense_h16_v6_config_is_doma3i9bs_but_for_the_cluster` (`92251fa2`): common, model and training equal `doma3i9b`'s config but for the cluster, the data paths, the checkpointing, the token counts and downstream scoring; the same holds against `doma3i9b`'s logged W&B config |
 | 2026-12-19 | S1 | K2 passes although its step 1 is 0.447 above `mn4us9qy`'s last loss, over the 0.3 line. The line was there to catch a broken load, which starts near 10. ABF changes every RoPE frequency before step 1, and the 8k rows are new to the model, so a jump is expected. The load is strict, and by step 30 the loss is at 3.06. S2's zero-shot of the base-500,000 model gives the same jump without any training | K2: 3.4375 at step 1, 3.11 at step 15, 3.0625 at step 30; `_strict_except_banks` |
 
@@ -593,5 +607,9 @@ Dated lines: what was submitted, what failed and why, what was re-run.
 - 2026-12-19 06:53–06:55: A1 6638414, A2 6638418, A3 6638419, A4 6638423, A5 6638424, from `2507c98b`.
 - 2026-12-19 07:16: D1–D3 done (1 h 30 min each); scored by 6638530–6638532 (8 min each). Start models' downstream: job 6638480 (`0tr5d8zk`, `oqir5gzy`; `--no-wandb`, files in their exports).
 - 2026-12-19 07:27: D4 6638553 (ABF, 8), D5 6638554 (ABF, 10), from `2507c98b`.
+- 2026-12-19 07:32: S5b, AME: 6638557 (`8qox0xs1`), 6638558 (`v9310pxn`), from `<D>/jobs/s5b_ame_submit.sh` (code `a3eaef11`). The h16 configs for S5c and S5d are on `ctx_extend` (`91dabeff`): `ext8k_dense_abf_h16`, `ctl2k_dense_h16`, `ctl2k_ame_gqa_h16`, `ctl2k_ame_gqka_h16`. The job scripts are in `scripts/ctx_extend_jobs/`.
+- 2026-12-19 08:37: A1–A5 done (1 h 40 min each); scored by 6638859–6638863 (19 min each).
+- 2026-12-19 08:56–08:57: A8 (edge) 6639050 (`gqa`, 8), A6 6639051 (`mha`, 9), A7 6639065 (`gqka`, 9), from `462b39ce`.
+- 2026-12-19 09:00: D4, D5 done (1 h 30 min); scored by 6639092, 6639093. 09:07: D6 (edge) 6639207 (dense ABF, 7).
 - 2026-12-19 05:42–05:45: S5a 6638028 (`std_dense_h16_lr7_v6_4gpu`, from `92251fa2`), D1 6638029, D2 6638031, D3 6638034 (from `a3eaef11`).
 - 2026-12-19: the local CPU gate runs in the pixi env (torch 2.7.1, as pinned). The conda env first used has torch 2.9.0, under which two bit-for-bit tests fail on every branch, `ame_main` included: `test_ame_gates.py::test_without_gates_the_h4_model_is_the_pre_gate_model_bit_for_bit` and `test_dense_gates.py::…[qk_norm_shift]`.
