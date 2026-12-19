@@ -1,0 +1,39 @@
+# S5d of documents/notes/context_extension.md on one GPU: ctl2k_ame_gqa_h16.yaml with
+# ame_gqa_h16.yaml (1 GPU, micro-batch 16 x 32 accumulation steps, banks unsharded,
+# autocast bf16) as its base, where that one has ame_gqa_h16_4gpu.yaml. The start
+# checkpoint is the same (8qox0xs1's, written on 4 GPUs: the v2 bank sidecars and the
+# DCP weights load at any layout), and so are the tokens and their order (the data
+# order does not depend on the GPU count or the accumulation), the LR, the schedule
+# and the steps. Only the parallelism, and the numerics that follow from it, differ
+# (tests/test_context_extension.py). Added on 2026-12-19, when the 4-GPU control
+# (job 6642466) had waited 1 h 20 min behind eight 4-GPU jobs, with Slurm's start
+# estimate at 00:50, while single GPUs were free.
+defaults:
+  - ../ame_kv@_here_: ame_gqa_h16
+  - _ctl2k
+  - _self_
+
+trainer:
+  learning_rate: 10
+  checkpoint:
+    load:
+      path: /lustre/pd03/plgrid/plgllmefficont3/nano/${oc.env:USER}/llmrandom_cemetery/kv_ame_gqa_h16_lr8_v5_4gpu_2026-12-15_20-31-34/checkpoint/6609554/0/step_7629
+
+infrastructure:
+  slurm:
+    job-name: ctl2k_ame_gqa_1gpu_h16
+    time: "0-04:00:00" # 954 steps at about 7.3 s/step (v4's 1-GPU speed at 2k): 1.9 h, about twice that
+  metric_logger:
+    name: ctl2k_ame_gqa_1gpu_h16_lr${eval:'int(${trainer.learning_rate})'}
+    tags:
+      - ame
+      - h16
+      - ame_kv
+      - gqa
+      - standard_v5
+      - bank_lr4
+      - bank_std1e4
+      - dff_matched
+      - gate_Aelem_sig
+      - ctx_extend
+      - ctl2k

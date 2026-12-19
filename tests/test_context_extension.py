@@ -1507,6 +1507,7 @@ def leaf_differences(a, b, path=""):
 
 def test_b8_the_configs_are_the_ones_the_plan_names():
     assert ctx_configs() == [
+        "ctl2k_ame_gqa_1gpu_h16",
         "ctl2k_ame_gqa_h12",
         "ctl2k_ame_gqa_h16",
         "ctl2k_ame_gqka_h12",
@@ -1595,6 +1596,42 @@ def test_b8_a_config_is_its_start_models_plus_the_recipe(name):
         assert dataset["split_rows"] == 4 and "ctl2k" in tags
         assert not load["rebuild_slopes"] and load["far_tau_scale"] == 1.0
         assert "rope_scaling" not in attention and attention["rope_base"] == 10000
+
+
+def test_b8_the_1gpu_h16_control_is_the_4gpu_one_but_for_the_parallelism():
+    """ctl2k_ame_gqa_1gpu_h16 runs S5d's AME control on one GPU: its config is
+    ctl2k_ame_gqa_h16's but for what ame_gqa_h16.yaml and ame_gqa_h16_4gpu.yaml
+    differ in, the GPU count and what follows from it, and the names."""
+    one = composed_config("ctx_extend", "ctl2k_ame_gqa_1gpu_h16")
+    four = composed_config("ctx_extend", "ctl2k_ame_gqa_h16")
+    parallelism = leaf_differences(
+        composed_config("ame_kv", "ame_gqa_h16"),
+        composed_config("ame_kv", "ame_gqa_h16_4gpu"),
+    )
+    assert parallelism == {
+        "infrastructure.metric_logger.name",
+        "infrastructure.metric_logger.tags",
+        "infrastructure.slurm.gres",
+        "infrastructure.slurm.job-name",
+        "infrastructure.slurm.time",
+        "trainer.autocast_bf16",
+        "trainer.checkpoint.save.interval",
+        "trainer.distributed",
+        "trainer.gradient_accumulation_steps",
+        "trainer.mem_parallel_size",
+    }
+    # The controls set the save interval (-1) themselves, so it does not differ.
+    assert leaf_differences(one, four) == parallelism - {
+        "trainer.checkpoint.save.interval"
+    }
+    assert one["trainer"]["checkpoint"]["load"] == four["trainer"]["checkpoint"]["load"]
+    assert one["trainer"]["learning_rate"] == four["trainer"]["learning_rate"] == 10
+    assert one["infrastructure"]["slurm"]["gres"] == "gpu:hopper:1"
+    assert one["trainer"]["gradient_accumulation_steps"] == 32  # micro-batch 16
+    assert one["trainer"]["mem_parallel_size"] == 1
+    assert set(four["infrastructure"]["metric_logger"]["tags"]) - set(
+        one["infrastructure"]["metric_logger"]["tags"]
+    ) == {"4gpu"}
 
 
 @pytest.mark.parametrize("name", ctx_configs())
