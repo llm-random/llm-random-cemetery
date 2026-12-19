@@ -576,15 +576,16 @@ Table 1 at h16 (`context_tables.py settings`) picks **slopes rebuilt, τ as trai
 | S5c | | `ext8k_dense_abf_h16_lr8` | `pr5pexa1` | 6639730 | `s6i0dv6j` | 8 | base 500,000 | 2.20 | 2.7764 | done (46 min), scored (6640460) |
 | S5c | | `ext8k_dense_abf_h16_lr9` | `f38czlat` | 6640717 | `s6i0dv6j` | 9 | base 500,000 | 2.21 | 2.7471 | done (46 min), scored (6641017) |
 | S5c | | `ext8k_dense_abf_h16_lr10` (edge) | `4af24vvb` | 6641243 | `s6i0dv6j` | 10 | base 500,000 | 2.21 | 2.7373 | done (46 min; its node took 5 min to configure), scored (6641561) |
-| S5c | | `ext8k_ame_gqa_h16_lr11` (edge) | `e5728hqp` | 6641502 | `8qox0xs1` | 11 | rebuilt, τ as trained | | | running (started 12:43, after 18 min waiting for a 4-GPU node) |
-| S5d | | `ctl2k_dense_h16_lr9` | | 6641604 | `s6i0dv6j` | 9 | plain RoPE, rows of 2,049 | | | submitted |
+| S5c | | `ext8k_ame_gqa_h16_lr11` (edge) | `e5728hqp` | 6641502 | `8qox0xs1` | 11 | rebuilt, τ as trained | 2.56 | 2.8486 | done (52 min, after 18 min waiting for a 4-GPU node); its scoring, 6641894, waits for the account's GPU cap |
+| S5d | | `ctl2k_dense_h16_lr9` | `qurhkxqr` | 6641604 | `s6i0dv6j` | 9 | plain RoPE, rows of 2,049 | 1.55 | | running (started 13:27 after 20 min in the queue); step 1's loss 2.84, 2.86 at step 190. Scoring queued behind it: 6641951 (2k), 6641952 (8k, ABF) |
 | S4 | | `ctl2k_dense_h12_lr8` | `ppmc194y` | 6640716 | `mn4us9qy` | 8 | plain RoPE, rows of 2,049 | 3.47 | 3.0283 (2k) | done (1 h 6 min); step 1's loss 3.13, 3.27 at step 40 (the warmup to 2⁻⁸); scored (6641354 at 2k, 6641355 at 8k) |
 | S4 | | `ctl2k_ame_gqa_h12_lr9` | `lcjokehc` | 6640740 | `0tr5d8zk` | 9 | slopes and τ as trained, rows of 2,049 | 3.91 | 3.1289 (2k) | done (1 h 14 min); scored (6641478 at 2k, 6641479 at 8k) |
 | S5c | | `ext8k_ame_gqa_h16_lr9` | `zr5z6305` | 6640741 | `8qox0xs1` | 9 | rebuilt, τ as trained | 2.53 | 2.8799 | done (52 min), scored (6641352) |
 | S5c | | `ext8k_ame_gqa_h16_lr10` | `9g0f63zl` | 6640743 | `8qox0xs1` | 10 | rebuilt, τ as trained | 2.56 | 2.8594 | done (53 min), scored (6641353) |
-| S7 | F1 | `pre_ame_gqa_h12_hf16_lr8` | `rr7c09lx` | 6640751 | none: pretraining at 2k, `0tr5d8zk`'s recipe, `horizon_factor` 16 | 8 | ladder 16 … 32,784 | 3.90 | | running; step 1's loss 11.19, 7.16 at step 17 |
-| S7 | F3 | `pre8k_ame_gqa_h12_lr8` | `ypiqp3wb` | 6640752 | none: pretraining at 8k, `0tr5d8zk`'s recipe, long-row mix | 8 | ladder 16 … 32,772 | 5.48 | | running; step 1's loss 11.19, 7.44 at step 14 |
-| S7 | F4 | `pre8k_dense_h12_lr7` | `7j904zhp` | 6640754 | none: pretraining at 8k, `mn4us9qy`'s recipe, long-row mix | 7 | plain RoPE (10,000) | 4.89 | | running; step 1's loss 11.19, 8.25 at step 5 |
+| S7 | F1 | `pre_ame_gqa_h12_hf16_lr8` | `rr7c09lx` | 6640751 | none: pretraining at 2k, `0tr5d8zk`'s recipe, `horizon_factor` 16 | 8 | ladder 16 … 32,784 | 3.90 | | running; step 1's loss 11.19, 7.16 at step 17. Scoring queued behind it: 6641953 (2k), 6641954 (8k, slopes as trained) |
+| S7 | F3 | `pre8k_ame_gqa_h12_lr8` | `ypiqp3wb` | 6640752 | none: pretraining at 8k, `0tr5d8zk`'s recipe, long-row mix | 8 | ladder 16 … 32,772 | 5.48 | | running; step 1's loss 11.19, 7.44 at step 14. Scoring queued behind it: 6641955 |
+| S7 | F4 | `pre8k_dense_h12_lr7` | `7j904zhp` | 6640754 | none: pretraining at 8k, `mn4us9qy`'s recipe, long-row mix | 7 | plain RoPE (10,000) | 4.89 | | running; step 1's loss 11.19, 8.25 at step 5. Scoring queued behind it: 6641956 |
+| S7 | F2 | `ext8k_ame_gqa_h12_hf16_lr9` | | 6641959 | F1 (`rr7c09lx`), `<C>/pre_ame_gqa_h12_hf16_lr8_2026-12-19_11-09-20/checkpoint/6640751/0/step_3814` | 9 | slopes and τ as trained (`rebuild_slopes: false`, `far_tau_scale` 1) | | | queued behind F1 (`afterok`), from `57b2128e`; scoring 6641964 queued behind it |
 
 ### R4. Results at h12 (S3, S4)
 
@@ -703,4 +704,6 @@ Dated lines: what was submitted, what failed and why, what was re-run.
 - 2026-12-19 12:25: `zr5z6305` and `9g0f63zl` scored (23 min each). 12:26: S5c `gqa` h16 at 11 (edge), 6641502, from `cfedd862`.
 - 2026-12-19 12:38: the `gqa` h12 control scored (6641478, 6641479: 6 and 13 min). 12:43: dense h16 at 10 (`4af24vvb`) done (46 min), scored by 6641561; `gqa` h16 at 11 (6641502) started on the node it freed. `scripts/context_tables.py`'s `compare` now takes a control's 2k file alone (`845d8938`, shipped to `<D>/code/845d8938` for the tables; the eval jobs keep `a3eaef11`).
 - 2026-12-19 13:06: `4af24vvb` scored (6641561, 10 min after 17 min in the queue). 13:07: S5d: 6641604 (`ctl2k_dense_h16`, 9), from `6500bb62`.
+- 2026-12-19 13:35: `e5728hqp` done (52 min); its scoring is 6641894. 13:27: the dense h16 control (6641604) started.
+- 2026-12-19 13:50–13:56: the account (`plgllmefficont3`) is at its cap of 32 GPUs: another user's array of 45 one-GPU tasks holds 25 and has 20 more pending, with a higher priority than this plan's jobs (age 35 against 13; fair share equal). 6641894 waits on `MaxGRESPerAccount`, so every later job here waits for that array's queue to drain. To lose no time between a run's end and its scoring, the scoring of each running run is queued behind it with `afterok` (`scripts/ctx_extend_jobs/score_after.sh`, `57b2128e`): 6641951–6641952 (`qurhkxqr`), 6641953–6641954 (F1), 6641955 (F3), 6641956 (F4). S7's F2 went in as 6641959, held until F1 ends well (`DEPEND=afterok:6640751 submit_ctx.sh`), and its scoring as 6641964.
 - 2026-12-19: the local CPU gate runs in the pixi env (torch 2.7.1, as pinned). The conda env first used has torch 2.9.0, under which two bit-for-bit tests fail on every branch, `ame_main` included: `test_ame_gates.py::test_without_gates_the_h4_model_is_the_pre_gate_model_bit_for_bit` and `test_dense_gates.py::…[qk_norm_shift]`.
