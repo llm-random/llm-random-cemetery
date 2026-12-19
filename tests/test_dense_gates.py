@@ -21,18 +21,20 @@ What these tests guard, beyond "the gated layer runs":
   parameter, of the layer or of the model;
 - **the training graph:** the eval-time readout must not reach it, so the gated
   layer still compiles to one graph in train mode;
-- **matching:** the gated dense configs (configs/ame_gate/dense_h*_Aelem_sig*.yaml)
-  differ from the standard dense configs only in the FF width, the gate and the
-  run's names, and the FF gives up the gate's dmodel^2 per layer: the standard
-  dense model's active parameters and training FLOPs, exactly at h12;
+- **matching:** the FF gives up the gate's dmodel^2 per layer, so the gated dense
+  model has the ungated one's active parameters and training FLOPs, exactly at
+  h12. Recipe v6 (2026-12-19) made it the standard dense model: the gated dense
+  configs (configs/ame_gate/dense_h*_Aelem_sig*.yaml), written as the v3 configs
+  with the gate and the matched FF, are the standard configs but for the LR and
+  the run's names;
 - **the LR checks:** the gated AME config on LEM is the standard AME h12 config but
   for the gate and the FF width; the Helios h16 bases train exactly as their LEM or
   entropy twins; and each LR variant (h12 on LEM, h16 on Helios, dense and AME) is its
   base but for the LR. The h16 2^-7 points on entropy are their base but for the LR and
   where the final checkpoint goes, and the dense h16 2^-6 point (the edge rule) is the
   2^-7 one but for the same. The ungated dense configs at the gated model's LRs, and
-  their 2^-6 points (the edge rule), are their standard config but for the LR (and, on
-  entropy, the cluster and the checkpoint).
+  their 2^-6 points (the edge rule), are their standard config without the gate, as
+  recipe v3 had it, but for the LR (and, on entropy, the cluster and the checkpoint).
 
 Elsewhere: the options through build_attention in tests/test_attention_registry.py;
 init isolation in tests/test_init_rng.py (`SWITCHES`); a gated dense stack through
@@ -781,7 +783,9 @@ def test_the_trainers_eval_logs_each_gated_dense_layers_readout():
 # gives that up: dff = 256H - dmodel/3 = 32 * (22H/3), rounded to a multiple of 32
 # as AME v4's dff is (documents/notes/ame_attention_gate.md, "Matching"). Exact
 # at h12; dmodel/3 is not an integer at h16 and h20, where the nearest multiple
-# of 32 leaves the residual below.
+# of 32 leaves the residual below. Recipe v6 (Maciej, 2026-12-19) made the gated
+# model the standard dense one, at the LR it did best at: the configs of this
+# study are the standard configs but for the LR they ran at, v3's.
 
 GATED_CONFIGS = {
     "dense_h12_Aelem_sig": "dense_h12",
@@ -790,17 +794,31 @@ GATED_CONFIGS = {
     "dense_h16_Aelem_sig_4gpu": "dense_h16_4gpu",
     "dense_h20_Aelem_sig_4gpu": "dense_h20_4gpu",
 }
-# H -> (dff, active parameters against the standard dense model of that H)
+# H -> (dff, active parameters against the ungated dense model of that H)
 MATCHED = {12: (2816, 0), 16: (3744, -524_288), 20: (4704, 819_200)}
+# H -> the standard dense config's LR, as n in 2^-n: recipe v3's, then v6's. v6
+# moved h12 and h16 to the gated model's best LR; h20 has had no LR check.
+STANDARD_LR = {12: (8, 7), 16: (9, 7), 20: (9, 9)}
 
 
-def _compose(directory, name):
+def _compose(directory, name, overrides=()):
     """A config composed from its own directory, as `--config-path
     configs/<directory>` composes it."""
     with initialize_config_dir(
         version_base=None, config_dir=os.path.join(REPO_ROOT, "configs", directory)
     ):
-        return compose(config_name=name)
+        return compose(config_name=name, overrides=list(overrides))
+
+
+def _ungated(h):
+    """Overrides that take recipe v6's gate out of a standard dense config and give
+    the FF its width back, 256H: the dense model of recipe v3."""
+    return [f"common.dff={256 * h}", "common.attention.gqa=null"]
+
+
+def _h(name):
+    """The H of a standard dense config's name: dense_h16_4gpu -> 16."""
+    return int(name.split("_")[1].removeprefix("h"))
 
 
 def _differences(a, b, path=""):
@@ -838,25 +856,35 @@ def _training_differences(a, b):
 
 
 @pytest.mark.parametrize("gated, standard", GATED_CONFIGS.items())
-def test_a_gated_dense_config_is_its_standard_config_but_for_the_gate_and_dff(
+def test_a_gated_dense_config_is_the_standard_v6_one_but_for_its_lr_and_names(
     gated, standard
 ):
-    """Composed, unresolved: the model, the trainer, the data and the cluster are
-    the standard's. Only the FF width, the gate and the run's names differ."""
+    """Composed, unresolved: written as the standard v3 config with the gate and
+    the matched FF (2026-12-01), it has the model, data and cluster of the standard
+    v6 config, which made that model the standard one. Only the LR it ran at, v3's,
+    and the run's names differ."""
+    h = _h(standard)
+    v3_lr, v6_lr = STANDARD_LR[h]
     a = OmegaConf.to_container(_compose("ame_gate", gated), resolve=False)
     b = OmegaConf.to_container(_compose("standard", standard), resolve=False)
     assert _training_differences(a, b) == {
-        "common.dff",
-        "common.attention.gqa",
         "infrastructure.slurm.job-name",
         "infrastructure.metric_logger.name",
         "infrastructure.metric_logger.tags",
-    }
-    assert a["common"]["attention"]["gqa"] == {
-        "read_gate": "elementwise",
-        "gate_activation": "sigmoid",
-    }
-    assert b["common"]["attention"]["gqa"] is None
+    } | ({"trainer.learning_rate"} if v3_lr != v6_lr else set())
+    lrs = (a["trainer"]["learning_rate"], b["trainer"]["learning_rate"])
+    assert lrs == (v3_lr, v6_lr)
+    for config in (a, b):
+        assert config["common"]["dff"] == MATCHED[h][0]
+        assert config["common"]["attention"]["gqa"] == {
+            "read_gate": "elementwise",
+            "gate_activation": "sigmoid",
+        }
+    # v6's names: the version, the LR and the gate's tags.
+    logger = b["infrastructure"]["metric_logger"]
+    assert logger["name"].startswith(f"std_dense_h{h}_lr{v6_lr}_v6")
+    assert {"standard_v6", "dff_matched", "gate_Aelem_sig"} <= set(logger["tags"])
+    assert "standard_v3" not in logger["tags"]
 
 
 def test_the_h12_4gpu_gated_config_is_the_1gpu_one_on_one_node():
@@ -896,18 +924,18 @@ def test_the_h12_4gpu_gated_config_is_the_1gpu_one_on_one_node():
 
 
 @pytest.mark.parametrize("h", sorted(MATCHED))
-def test_matched_gated_dense_has_the_standard_dense_models_active_parameters(h):
+def test_matched_gated_dense_has_the_ungated_dense_models_active_parameters(h):
     dff, difference = MATCHED[h]
     dmodel = 64 * h
-    gated_cfg = _compose("ame_gate", f"dense_h{h}_Aelem_sig")
-    standard_cfg = _compose("standard", f"dense_h{h}")
-    assert standard_cfg.common.dff == 256 * h
+    gated_cfg = _compose("standard", f"dense_h{h}")  # gated since recipe v6
+    ungated_cfg = _compose("standard", f"dense_h{h}", _ungated(h))
+    assert ungated_cfg.common.dff == 256 * h
     assert gated_cfg.common.dff == dff == 32 * round((256 * h - dmodel / 3) / 32)
     # Per layer: the gate's dmodel^2 against the FF width it gives up.
     assert h * (dmodel**2 - 3 * dmodel * (256 * h - dff)) == difference
     with torch.device("meta"):
         gated = instantiate(gated_cfg.model, _convert_="all")
-        standard = instantiate(standard_cfg.model, _convert_="all")
+        ungated = instantiate(ungated_cfg.model, _convert_="all")
     layers = _dense_layers(gated)
     assert len(layers) == h
     for layer in layers:
@@ -917,18 +945,18 @@ def test_matched_gated_dense_has_the_standard_dense_models_active_parameters(h):
             "sigmoid",
         )
         assert layer.read_gate_proj.weight.shape == (dmodel, dmodel)
-        assert layer.kv_heads == h // 2, "GQA, as the standard dense model"
-    assert _dense_layers(standard)[0].read_gate == "none"
+        assert layer.kv_heads == h // 2, "GQA, as the ungated dense model"
+    assert {layer.read_gate for layer in _dense_layers(ungated)} == {"none"}
 
     def total(model):  # dense: every parameter is active
         return sum(p.numel() for p in model.parameters())
 
-    assert total(gated) - total(standard) == difference
-    assert abs(difference) / total(standard) < 0.0015
+    assert total(gated) - total(ungated) == difference
+    assert abs(difference) / total(ungated) < 0.0015
     # And the training FLOPs per token, by the same count.
     seq = gated_cfg.common.sequence_length - 1
     assert (
-        model_flops_per_token(gated, seq) - model_flops_per_token(standard, seq)
+        model_flops_per_token(gated, seq) - model_flops_per_token(ungated, seq)
         == 6 * difference
     )
 
@@ -1108,7 +1136,8 @@ def test_the_entropy_dense_h16_lr6_config_is_the_lr7_one_but_for_the_lr():
 # The ungated dense model at the gated one's LRs (Maciej, 2026-12-05): the gated dense model
 # did best one step (h12) or two (h16) above the ungated model's tuned LR, and at the same LR
 # its gate ties the ungated model. On recipe v3 the ungated model ran only at its tuned LR.
-# config -> (the standard config it copies, that config's LR, its LR), as n in 2^-n
+# config -> (the standard config it copies, that config's LR on recipe v3, its LR), as n
+# in 2^-n. Since recipe v6 the standard config has the gate: these are it without the gate.
 UNGATED_LR_VARIANTS = {
     "std_dense_h12_lr7": ("dense_h12", 8, 7),  # LEM, 1 GPU, as the standard run
     "std_dense_h16_4gpu_entropy_lr8": ("dense_h16_4gpu", 9, 8),
@@ -1120,31 +1149,46 @@ UNGATED_LR_VARIANTS = {
 
 
 @pytest.mark.parametrize("variant, lrs", UNGATED_LR_VARIANTS.items())
-def test_an_ungated_lr_config_is_the_standard_dense_one_but_for_the_lr(variant, lrs):
+def test_an_ungated_lr_config_is_the_standard_dense_one_without_the_gate(variant, lrs):
     base, base_n, n = lrs
+    h = _h(base)
+    v3_lr, v6_lr = STANDARD_LR[h]
+    assert base_n == v3_lr
     cfg, base_cfg = _compose("ame_gate", variant), _compose("standard", base)
     a = OmegaConf.to_container(cfg, resolve=False)
     b = OmegaConf.to_container(base_cfg, resolve=False)
-    # The same model, data and training but for the LR and where the final checkpoint
-    # goes; NOT_TRAINING_KEYS aside.
-    assert a["common"] == b["common"]
+    # The same model, data and training but for recipe v6's gate and FF width, the LR
+    # and where the final checkpoint goes; NOT_TRAINING_KEYS aside. Without the gate the
+    # FF keeps h_balanced's width, 256H.
+    assert a["common"]["attention"]["gqa"] is None
+    assert (cfg.common.dff, base_cfg.common.dff) == (256 * h, MATCHED[h][0])
+    ungated = {"dff": None, "attention": {**b["common"]["attention"], "gqa": None}}
+    assert {**a["common"], "dff": None} == {**b["common"], **ungated}
     assert a["model"] == b["model"]
     but = {"learning_rate": None, "checkpoint": None, "count_token_updates": None}
     assert {**a["trainer"], **but} == {**b["trainer"], **but}
-    assert (b["trainer"]["learning_rate"], a["trainer"]["learning_rate"]) == (base_n, n)
+    assert (b["trainer"]["learning_rate"], a["trainer"]["learning_rate"]) == (v6_lr, n)
+    # v3's names: the version, no gate tags, and the LR as the last tag.
     logger, base_logger = (c["infrastructure"]["metric_logger"] for c in (a, b))
-    assert logger["tags"][: len(base_logger["tags"])] == base_logger["tags"]
+    v3_tags = [
+        "standard_v3" if tag == "standard_v6" else tag
+        for tag in base_logger["tags"]
+        if tag not in ("dff_matched", "gate_Aelem_sig")
+    ]
+    assert logger["tags"][: len(v3_tags)] == v3_tags
     assert logger["tags"][-1] == f"lr{n}"
-    named = base_logger["name"].replace(f"_lr{base_n}_", f"_lr{n}_")
+    named = base_logger["name"].replace(f"_lr{v6_lr}_v6", f"_lr{n}_v3")
     if "_h12_" in variant:
         # On LEM as the standard run, with a 10 h limit for its Lustre stalls (12-03).
+        # The 2^-7 point runs at v6's LR, so only the gate and the FF tell it apart.
         assert _training_differences(a, b) == {
-            "trainer.learning_rate",
+            "common.dff",
+            "common.attention.gqa",
             "infrastructure.slurm.job-name",
             "infrastructure.slurm.time",
             "infrastructure.metric_logger.name",
             "infrastructure.metric_logger.tags",
-        }
+        } | ({"trainer.learning_rate"} if n != v6_lr else set())
         assert a["infrastructure"]["slurm"]["time"] == "0-10:00:00"
         assert logger["name"] == named
         assert cfg.infrastructure.server == "lem"

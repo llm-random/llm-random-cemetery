@@ -1,6 +1,7 @@
-# The standard dense model at h16: GQA with RoPE, QK-norm and the KV shift, on
-# 8B tokens. Decided by Maciej on 2026-11-21
-# (documents/notes/standard_model_improvements.md, "Decisions"). One submit =
+# The standard dense model at h16: GQA with RoPE, QK-norm, the KV shift and,
+# since recipe v6, the attention read gate Aelem_sig, on 8B tokens. Decided by
+# Maciej on 2026-11-21 (documents/notes/standard_model_improvements.md,
+# "Decisions"); the gate and 2^-7 on 2026-12-19 (recipe v6 below). One submit =
 # 1 run. Never trained with QK-norm and the shift at this size.
 #
 # A copy of configs/stage_1b/dense_h16_lr_grid.yaml (S1b-D). Only these differ:
@@ -26,6 +27,24 @@
 # same sequence_length. The training rows shift with the cut: these runs pair
 # with no earlier run, in final_ce or in train batches, hence the _v3 run name
 # and the standard_v3 tag.
+#
+# Recipe v6 (2026-12-19, dense only; recipes v4 and v5 changed AME only): the
+# attention read gate A, elementwise, under sigmoid (Aelem_sig, Qwen's G1 gate;
+# common.attention.gqa below, src/core/attention_gates.py), the gate AME has had
+# since v5. Maciej: dense runs it too, so that the two standard models stay
+# alike. It multiplies the query heads' output by sigmoid(W_A x) before W_O.
+# W_A adds dmodel^2 weights per layer, dmodel/3 of SwiGLU width, so the FF gives
+# that up (common.dff below), to the nearest multiple of 32: 524,288 fewer
+# active parameters than the v3 model (-0.15%) and 6 x 524,288 fewer training
+# FLOPs per token (-0.14%). The LR moves to 2^-7 (from S1b-D's 2^-9 above), the
+# best LR of the gated model and of the ungated one (the LR checks, 2026-12-02
+# to 12-06, on 4 GPUs; documents/notes/ame_attention_gate.md). At 2^-7 the gate
+# lowered the loss by 0.0145 (train loss paired over the last 500 steps; W&B
+# doma3i9b against ykvdysy0, both on 4 GPUs on entropy). No gated h16 run has
+# used one GPU; dense_h16_4gpu.yaml is the recipe of doma3i9b but for the
+# cluster. The gate's activations fit: the v3 model peaked at 41.8 GiB here
+# (standard_baselines_report.md). Hence the _v6 run name and the standard_v6
+# tag.
 defaults:
   - /base_schema
   - ../_misc@_here_: default
@@ -39,11 +58,18 @@ defaults:
 common:
   sequence_length: 2049 # the model sees 2048 = 16 x 128; kept equal to the AME runs
   batch_size: 512 # sequences per optimizer step = 1,048,576 tokens
+  # Recipe v6: 32 * round(22H / 3) = 3744, dense's 4096 less 352, the multiple of
+  # 32 nearest dmodel/3 = 341.3, for the gate's dmodel^2 = 1,048,576 weights per
+  # layer: 354,191,104 active parameters, 524,288 fewer than the v3 model.
+  dff: 3744
   # Dense attention with RoPE (base 10000), the h_balanced default.
   attention:
     type: gqa
     qk_norm: true # stack-wide switch: l2 per head, learned tau (no weight decay)
     shift: true # stack-wide switch: KV shift, after QK-norm and before RoPE
+    gqa:
+      read_gate: elementwise # recipe v6, A: phi(W_A x) on the query heads' output, per channel
+      gate_activation: sigmoid # phi; also the default once a gate is on
 
 compile_blocks_full: true
 
@@ -62,7 +88,7 @@ trainer:
   #   - eval every 100 steps on 10 batches;
   #   - final_ce on the fixed held-out set: 8192 samples x 2048 tokens.
   n_steps: 7630 # D = 8B tokens / 1,048,576 tokens per step, rounded up
-  learning_rate: 9 # LR = 2^-9, dense h16's best n
+  learning_rate: 7 # LR = 2^-7, the gated dense h16 model's best n (recipe v6; checked on 4 GPUs)
   count_token_updates: true # how often each token id was trained on; kept beside the checkpoint and the export
   checkpoint:
     # Continuing after a failure (documents/notes/ame_inference_plan.md): a job
@@ -77,7 +103,7 @@ trainer:
       # about 4 GB each, optimizer state included. The periodic ones are
       # removed once the final checkpoint and the export exist.
       path: checkpoint
-      interval: 550 # about 1 h of training at ~6.3 s/step
+      interval: 550 # about 1 h of training at ~6.3 s/step, +3% for the gate
       keep_last: 2
       # The analysis export, the fp32 plain model, at export/<job id>/<task id>/.
       export_path: export
@@ -95,11 +121,13 @@ infrastructure:
     exclude: r16-11 # bad GPU (2026-11-06)
   metric_logger:
     project_name: nano-ame
-    name: std_dense_h16_lr9_v3
+    name: std_dense_h16_lr7_v6
     tags:
       - dense
       - h16
       - standard
-      - standard_v3
+      - standard_v6
       - qk_norm
       - kv_shift
+      - dff_matched
+      - gate_Aelem_sig

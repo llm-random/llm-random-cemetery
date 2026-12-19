@@ -11,6 +11,10 @@
 #   - gradients are reduced over 4 ranks.
 # The parallel settings are those of the AME h16 4-GPU run, so both share one
 # setting, as their 1-GPU twins do. No standard h16 run has used 4 GPUs before.
+#
+# Recipe v6 (2026-12-19; dense_h16.yaml): the recipe of W&B doma3i9b, the gated
+# model at 2^-7 on 4 GPUs (configs/ame_gate/dense_h16_Aelem_sig_4gpu_entropy_lr7.yaml),
+# but for the cluster: pair with it, the same seed, data order, steps and schedule.
 defaults:
   - dense_h16
   - _self_
@@ -28,7 +32,7 @@ trainer:
   autocast_bf16: false # bf16 comes from FSDP2's mixed precision
   checkpoint:
     save:
-      interval: 2300 # about 1 h of training at ~1.5 s/step
+      interval: 2300 # about 1 h of training at ~1.5 s/step (doma3i9b: 3.3 h for 7630 steps)
 
 infrastructure:
   slurm:
@@ -39,12 +43,14 @@ infrastructure:
     # and shift, +4% for evals.
     time: "0-08:00:00"
   metric_logger:
-    name: std_dense_h16_lr9_v3_4gpu
+    name: std_dense_h16_lr7_v6_4gpu
     tags:
       - dense
       - h16
       - standard
-      - standard_v3
+      - standard_v6
       - qk_norm
       - kv_shift
+      - dff_matched
+      - gate_Aelem_sig
       - 4gpu

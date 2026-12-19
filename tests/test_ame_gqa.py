@@ -622,8 +622,10 @@ def test_a_grouped_layer_runs_under_bf16_autocast(backend, layout):
 
 # One per layout and size, ame_<layout>_<size>, each a copy of standard/ame_<size>.
 SIZES = ("h12", "h16", "h20", "h16_4gpu", "h20_4gpu")
-# H -> (dff, active parameters against the standard dense model of that H, per
-# layout). W_V has dmodel^2 / 2 fewer weights per layer in both, dmodel / 6 of
+# H -> (dff, active parameters against the ungated dense model of that H, recipe
+# v3's, per layout; since recipe v6, 2026-12-19, the standard dense config has the
+# read gate, paid for with its own FF, and _ungated_dense takes it out again for
+# the comparison). W_V has dmodel^2 / 2 fewer weights per layer in both, dmodel / 6 of
 # SwiGLU width (3 * dmodel * dmodel / 6), which the FF takes back: v5's 256H plus
 # dmodel / 6 is 32 * (25H / 3), rounded to a multiple of 32 as every AME dff is.
 # Exact at h12; 25H / 3 is not an integer at h16 and h20, where the nearest
@@ -648,6 +650,12 @@ def _compose(directory, name, overrides=()):
         version_base=None, config_dir=os.path.join(REPO_ROOT, "configs", directory)
     ):
         return compose(config_name=name, overrides=list(overrides))
+
+
+def _ungated_dense(h):
+    """Overrides that make configs/standard/dense_h<h> the dense model of recipe v3:
+    no read gate, and the FF at h_balanced's width, 256H."""
+    return [f"common.dff={256 * h}", "common.attention.gqa=null"]
 
 
 def _meta_model(cfg):
@@ -735,7 +743,7 @@ def test_a_grouped_config_keeps_the_dense_models_parameters_and_flops(h, layout)
     cfg = _compose("ame_kv", f"ame_{layout}_h{h}")
     assert cfg.common.dff == dff == 32 * round((27 - 2 * 1) * h / 3)
     grouped = _meta_model(cfg)
-    dense = _meta_model(_compose("standard", f"dense_h{h}"))
+    dense = _meta_model(_compose("standard", f"dense_h{h}", _ungated_dense(h)))
     layers = _ame_layers(grouped)
     assert len(layers) == h
     assert {(m.q_heads, m.k_heads, m.v_heads, m.read_gate) for m in layers} == {

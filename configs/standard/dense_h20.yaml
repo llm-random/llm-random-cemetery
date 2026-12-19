@@ -1,7 +1,9 @@
-# The standard dense model at h20: GQA with RoPE, QK-norm and the KV shift, on
-# 16B tokens on one H100 (LEM). Decided by Maciej on 2026-11-21
-# (documents/notes/standard_model_improvements.md, "Decisions"). One submit =
-# 1 run. Never trained with QK-norm and the shift at this size.
+# The standard dense model at h20: GQA with RoPE, QK-norm, the KV shift and,
+# since recipe v6, the attention read gate Aelem_sig, on 16B tokens on one H100
+# (LEM). Decided by Maciej on 2026-11-21
+# (documents/notes/standard_model_improvements.md, "Decisions"); the gate on
+# 2026-12-19 (recipe v6 below). One submit = 1 run. Never trained with QK-norm
+# and the shift at this size.
 #
 # A copy of configs/stage_1c/dense_h20_lr_grid.yaml (S1c-D). Only these differ:
 #   - trainer.learning_rate: 9, one value instead of the grid: S1c-D's best n
@@ -37,6 +39,20 @@
 # same sequence_length. The training rows shift with the cut: these runs pair
 # with no earlier run, in final_ce or in train batches, hence the _v3 run name
 # and the standard_v3 tag.
+#
+# Recipe v6 (2026-12-19, dense only; recipes v4 and v5 changed AME only): the
+# attention read gate A, elementwise, under sigmoid (Aelem_sig, Qwen's G1 gate;
+# common.attention.gqa below, src/core/attention_gates.py), the gate AME has had
+# since v5. Maciej: dense runs it too, so that the two standard models stay
+# alike. It multiplies the query heads' output by sigmoid(W_A x) before W_O.
+# W_A adds dmodel^2 weights per layer, dmodel/3 of SwiGLU width, so the FF gives
+# that up (common.dff below), to the nearest multiple of 32: 819,200 more
+# active parameters than the v3 model (+0.13%) and 6 x 819,200 more training
+# FLOPs per token (+0.12%). No gated run exists at h20, and its LR has never
+# been checked with QK-norm and the shift: it stays 2^-9 (S1c-D's), where two of
+# the three v3 runs spiked one step after the LR peak
+# (standard_baselines_report.md). At h12 and h16 the best LR moved up to 2^-7.
+# Hence the _v6 run name and the standard_v6 tag.
 defaults:
   - /base_schema
   - ../_misc@_here_: default
@@ -50,11 +66,18 @@ defaults:
 common:
   sequence_length: 2049 # the model sees 2048 = 16 x 128; kept equal to the AME run
   batch_size: 512 # sequences per optimizer step = 1,048,576 tokens
+  # Recipe v6: 32 * round(22H / 3) = 4704, dense's 5120 less 416, the multiple of
+  # 32 nearest dmodel/3 = 426.7, for the gate's dmodel^2 = 1,638,400 weights per
+  # layer: 621,171,120 active parameters, 819,200 more than the v3 model.
+  dff: 4704
   # Dense attention with RoPE (base 10000), the h_balanced default.
   attention:
     type: gqa
     qk_norm: true # stack-wide switch: l2 per head, learned tau (no weight decay)
     shift: true # stack-wide switch: KV shift, after QK-norm and before RoPE
+    gqa:
+      read_gate: elementwise # recipe v6, A: phi(W_A x) on the query heads' output, per channel
+      gate_activation: sigmoid # phi; also the default once a gate is on
 
 compile_blocks_full: true
 
@@ -71,7 +94,7 @@ trainer:
   #   - eval every 100 steps on 10 batches;
   #   - final_ce on the fixed held-out set: 8192 samples x 2048 tokens.
   n_steps: 15259 # D = 16B tokens / 1,048,576 tokens per step, rounded up
-  learning_rate: 9 # LR = 2^-9, dense h20's best n
+  learning_rate: 9 # LR = 2^-9, S1c-D's best n; not checked with QK-norm, the shift or the gate (recipe v6 above)
   count_token_updates: true # how often each token id was trained on; kept beside the checkpoint and the export
   checkpoint:
     # Continuing after a failure (documents/notes/ame_inference_plan.md): a job
@@ -86,7 +109,7 @@ trainer:
       # about 7 GB each, optimizer state included. The periodic ones are
       # removed once the final checkpoint and the export exist.
       path: checkpoint
-      interval: 330 # about 1 h of training at ~11 s/step
+      interval: 330 # about 1 h of training at ~11 s/step, +3% for the gate
       keep_last: 2
       # The analysis export, the fp32 plain model, at export/<job id>/<task id>/.
       export_path: export
@@ -100,18 +123,20 @@ infrastructure:
   slurm:
     gres: gpu:hopper:1 # LEM's gres syntax
     job-name: std_dense_h20
-    # LEM's limit. The run takes about 47 h, an estimate: 40.97% MFU at
+    # LEM's limit. The run takes about 48 h, an estimate: 40.97% MFU at
     # micro-batch 4 on entropy (ame_optimization_report.md §1.16), +7% on LEM
-    # and for the QK-norm and shift, +4% for evals.
+    # and for the QK-norm and shift, +4% for evals, +3% for the gate.
     time: "3-00:00:00"
     exclude: r16-11 # bad GPU (2026-11-06)
   metric_logger:
     project_name: nano-ame
-    name: std_dense_h20_lr9_v3
+    name: std_dense_h20_lr9_v6
     tags:
       - dense
       - h20
       - standard
-      - standard_v3
+      - standard_v6
       - qk_norm
       - kv_shift
+      - dff_matched
+      - gate_Aelem_sig
