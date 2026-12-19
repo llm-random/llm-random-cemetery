@@ -185,8 +185,59 @@ twice. Scored on LEM, 2026-12-16; the numbers are also in each run's W&B record.
 - **A likely reason, not proven:** an AME attention score depends only on the two token ids, the tokens
   right before them (the shift) and the distance. A head can look up what followed this word before. It
   cannot look for a word by what the passage is about, which is what most of LAMBADA asks for.
-- **Not scored yet:** AME v5, the standard since 2026-12-07 (v4 and the read gate). Its two runs,
-  `f61hxi18` (h12) and `apwaw6a9` (h16), are on entropy's H100 node, where job 53904 waits for a GPU.
+- AME v5, the standard since 2026-12-07 (v4 and the read gate): next section.
+
+## The best runs: AME v5 against dense with the read gate (2026-12-19)
+
+The best run per size and model at the standard bank width, as on slide 15 of the AME deck (W&B,
+2026-12-18). AME v5 at its best learning rate, 2⁻⁸, is set against dense with the read gate at its best,
+2⁻⁷, which is the like-for-like pair. Dense at 2⁻⁷ without the gate is the third column. The AME runs and
+`ykvdysy0` were scored on entropy (job 53904, 2026-12-16), `pc13v40d` on LEM with the first results, and
+`mn4us9qy` on LEM (job 6637646, 2026-12-19).
+**Not scored yet: dense h16 with the gate, `doma3i9b` (2.789).** Its checkpoint is only on h100a's own
+disk, and its job, entropy 54478, waits for a GPU there. Until it is scored, dense h16 without the gate
+stands in for it; their losses differ by 0.007.
+
+| % | h12: AME | dense + gate | dense | AME − dense + gate | h16: AME | dense | AME − dense | ±2 SE of a gap |
+|---|---|---|---|---|---|---|---|---|
+| run | `f61hxi18` | `mn4us9qy` | `pc13v40d` | | `apwaw6a9` | `ykvdysy0` | | |
+| loss | 3.121 | 3.028 | 3.043 | +0.093 | 2.852 | 2.796 | +0.056 | |
+| `lambada_openai/0` | 14.7 | 24.2 | 24.3 | **−9.5** | 19.1 | 29.9 | **−10.8** | 1.7 |
+| `blimp/0` | 77.6 | 80.8 | 79.9 | −3.3 | 79.4 | 81.8 | −2.4 | 0.4 |
+| `hellaswag/0` | 32.1 | 32.7 | 32.4 | −0.5 | 38.0 | 39.2 | −1.2 | 1.4 |
+| `arc_easy/0` | 56.2 | 55.6 | 53.8 | +0.5 | 61.8 | 61.3 | +0.5 | 2.9 |
+| `piqa/0` | 63.9 | 62.9 | 62.1 | +1.0 | 67.2 | 66.3 | +0.9 | 3.2 |
+| `sciq/0` | 75.5 | 75.5 | 74.9 | 0.0 | 80.4 | 81.4 | −1.0 | 3.8 |
+| `arc_challenge/0` | 21.5 | 23.4 | 23.2 | −1.9 | 26.3 | 26.0 | +0.3 | 3.6 |
+| `openbookqa/0` | 19.8 | 19.0 | 19.2 | +0.8 | 22.0 | 20.6 | +1.4 | 5.2 |
+| `social_iqa/0` | 37.5 | 36.3 | 38.3 | +1.2 | 38.0 | 38.4 | −0.4 | 3.1 |
+| `winogrande/0` | 52.3 | 49.1 | 51.1 | +3.2 | 51.8 | 52.1 | −0.3 | 4.0 |
+| `hellaswag/5` | 31.8 | 32.9 | 32.3 | −1.1 | 37.7 | 39.1 | −1.4 | 1.4 |
+| `arc_easy/5` | 53.6 | 55.3 | 53.4 | −1.6 | 61.0 | 61.6 | −0.6 | 2.9 |
+| `piqa/5` | 62.8 | 62.1 | 62.6 | +0.7 | 66.3 | 65.8 | +0.5 | 3.2 |
+| `sciq/5` | 74.8 | 75.4 | 76.3 | −0.6 | 81.0 | 86.2 | −5.2 | 3.9 |
+| `arc_challenge/5` | 20.8 | 23.0 | 22.8 | −2.2 | 26.5 | 27.2 | −0.7 | 3.7 |
+| `openbookqa/5` | 18.2 | 18.2 | 19.0 | 0.0 | 22.2 | 22.0 | +0.2 | 5.2 |
+| `social_iqa/5` | 36.9 | 36.6 | 37.9 | +0.3 | 38.2 | 38.2 | 0.0 | 3.1 |
+| `winogrande/5` | 50.4 | 49.7 | 50.2 | +0.6 | 52.7 | 51.9 | +0.9 | 4.0 |
+| the 8 questions, 0-shot, mean | 44.9 | 44.3 | 44.4 | +0.5 | 48.2 | 48.2 | 0.0 | |
+| the 8 questions, 5-shot, mean | 43.7 | 44.2 | 44.3 | −0.5 | 48.2 | 49.0 | −0.8 | |
+
+- **The same picture as v4 against v3.** AME is level on the eight question tasks without examples (+0.5
+  and 0.0 points), although its loss is 0.06–0.09 higher. It is far behind on LAMBADA, and examples help
+  it less.
+- **LAMBADA: −9.5 and −10.8 points.** The loss gap explains about 3 and 2 of them. On the line of the
+  nine dense runs (the six above and these three: 3.3 points per −0.1 nat, scatter 1.0), AME v5 lies 6.1
+  (h12) and 10.6 (h16) points below; v4 lay 8.0 and 11.4–11.7 below. So the read gate may have gained AME 1–2
+  points here beyond what its lower loss gives, which is about the line's scatter.
+- **Five examples** change AME by −1.2 points (h12) and 0.0 (h16) on average over the eight tasks, and
+  dense by −0.2 (with the gate; −0.1 without) and +0.8. The largest gap is SciQ at h16, +0.6 against +4.8.
+- **BLiMP: −3.3 and −2.4**, beyond the sampling error. But the three dense h12 runs, whose losses are
+  within 0.04 of each other, already differ by 2.4 points on it (78.4 for `m8iemgcw` at 2⁻⁸, 79.9, 80.8).
+  So BLiMP moves between runs more than their losses do.
+- **±2 SE** is the sampling error of a gap over the task's questions: unpaired, and the larger of the two
+  sizes. It does not cover the run-to-run spread, which is about as large: the two runs of dense h20 on 4
+  GPUs differ by 1.7 points on LAMBADA and 2.3 on SciQ.
 
 ## How a model is scored
 
