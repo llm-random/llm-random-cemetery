@@ -586,3 +586,154 @@ def test_b4_the_options_refuse_what_they_cannot_do(corpus, kwargs, match):
             holdout_rows=16,
             **kwargs,
         )
+
+
+# ---------------------------------------------------------------------------
+# B3: scripts/build_long_docs.py, on a small corpus with the stub tokenizer.
+
+import json  # noqa: E402
+
+
+def load_script(name):
+    """A script as an importable module, so a pool can pickle its functions."""
+    import importlib
+    import sys
+
+    scripts = os.path.join(fx.REPO_ROOT, "scripts")
+    if scripts not in sys.path:
+        sys.path.insert(0, scripts)
+    return importlib.import_module(name)
+
+
+B3_T = 32
+B3_ROWS_PER_SEGMENT = 40
+
+
+@pytest.fixture(scope="module")
+def long_corpus(tmp_path_factory):
+    """64 segments of 40 documents; every third document 40-120 words long."""
+    rng = random.Random(1)
+    texts = []
+    for i in range(64 * B3_ROWS_PER_SEGMENT):
+        words = rng.randint(40, 120) if i % 3 == 0 else rng.randint(3, 20)
+        texts.append(" ".join(str(rng.randrange(1, 5000)) for _ in range(words)))
+    path = tmp_path_factory.mktemp("long_corpus") / "fineweb"
+    Dataset.from_dict({"text": texts}).save_to_disk(str(path))
+    return str(path), texts
+
+
+def stub_tokenize_with_lengths():
+    tokenize = stub_tokenize_fn()
+    tokenize.lengths = lambda texts: [len(t.split()) + 1 for t in texts]
+    return tokenize
+
+
+def build(monkeypatch, corpus_path, out):
+    import src.core.datasets as datasets_module
+
+    monkeypatch.setattr(
+        datasets_module, "gpt_neox_tokenize_fn", stub_tokenize_with_lengths
+    )
+    builder = load_script("build_long_docs")
+    builder.main(
+        [
+            "--data",
+            corpus_path,
+            "--out",
+            str(out),
+            "--length",
+            str(B3_T),
+            "--needed",
+            "60",
+            "--chunk",
+            "10",
+            "--workers",
+            "2",
+            "--holdout-rows",
+            "256",
+        ]
+    )
+    return builder
+
+
+def read_windows(out, name):
+    meta = json.load(open(os.path.join(out, f"{name}_{B3_T}.json")))
+    array = np.fromfile(os.path.join(out, f"{name}_{B3_T}.u16"), dtype=np.uint16)
+    return array.reshape(meta["shape"]), meta
+
+
+def test_b3_segment_bounds_are_the_trainers_cut(long_corpus):
+    builder = load_script("build_long_docs")
+    path, texts = long_corpus
+    full = Dataset.from_dict({"text": texts})
+    bounds = builder.segment_bounds(len(full), holdout_rows=256)
+    for index, (start, cut, end) in enumerate(bounds):
+        shard = full.shard(64, index, contiguous=True)
+        assert shard["text"] == texts[start:end]
+        assert cut == end - 4
+    for kind, rows in (
+        ("train", [r for s, c, e in bounds for r in range(s, c)]),
+        ("eval", [r for s, c, e in bounds for r in range(c, e)]),
+    ):
+        split = FineWebEduDataset(
+            sequence_length=8,
+            tokenize_fn=stub_tokenize_fn(),
+            path=path,
+            seed=0,
+            shuffle=False,
+            world_size_independent=True,
+            holdout=kind,
+            holdout_rows=256,
+        )
+        held = sorted(doc["text"] for doc in split.raw_stream)
+        assert held == sorted(texts[r] for r in rows)
+
+
+def test_b3_windows_come_from_where_the_plan_says(long_corpus, tmp_path, monkeypatch):
+    path, texts = long_corpus
+    builder = build(monkeypatch, path, tmp_path / "a")
+    bounds = builder.segment_bounds(len(texts), holdout_rows=256)
+    ids = [[int(w) for w in t.split()] + [0] for t in texts]
+
+    train, meta = read_windows(tmp_path / "a", "long_train")
+    assert train.shape[1] == B3_T and len(train) >= 66  # 110% of 60
+    middle_rows = {
+        r
+        for s, c, e in bounds
+        for r in range(s + (c - s) // 2, c)
+        if len(ids[r]) >= B3_T
+    }
+    sources = []
+    for window in train.tolist():
+        matches = [
+            r
+            for r in middle_rows
+            if any(
+                ids[r][o : o + B3_T] == window for o in range(len(ids[r]) - B3_T + 1)
+            )
+        ]
+        assert matches, "a train window from outside the second half of the train rows"
+        sources.append(matches[0])
+    assert len(set(sources)) == len(sources)  # one window per document
+
+    evals, eval_meta = read_windows(tmp_path / "a", "long_eval")
+    rows = np.load(os.path.join(tmp_path / "a", f"long_eval_{B3_T}.rows.npy"))
+    eval_rows = [r for s, c, e in bounds for r in range(c, e) if len(ids[r]) >= B3_T]
+    assert sorted(rows.tolist()) == eval_rows
+    for row, window in zip(rows.tolist(), evals.tolist()):
+        assert window == ids[row][:B3_T]
+    assert eval_meta["census"]["documents"] == 256
+    assert (
+        eval_meta["census"]["documents_of_T_tokens_dropped_by_the_character_filter"]
+        == 0
+    )
+
+
+def test_b3_the_build_is_deterministic(long_corpus, tmp_path, monkeypatch):
+    path, _ = long_corpus
+    build(monkeypatch, path, tmp_path / "a")
+    build(monkeypatch, path, tmp_path / "b")
+    for name in ("long_train", "long_eval"):
+        a, _ = read_windows(tmp_path / "a", name)
+        b, _ = read_windows(tmp_path / "b", name)
+        assert np.array_equal(a, b)
