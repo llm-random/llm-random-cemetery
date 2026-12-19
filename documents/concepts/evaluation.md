@@ -49,7 +49,9 @@ is in [downstream_tasks.md](../notes/downstream_tasks.md).
   step (`downstream.tasks: fast`): `lambada_openai/0`, `hellaswag/0`, `arc_easy/0`, `piqa/0`,
   `sciq/0`, `blimp/0`, `arc_easy/5` and `sciq/5`. The number after the slash is how many solved
   examples come before each question. It takes about 3.5 minutes at h12; `downstream.tasks: null`
-  turns it off.
+  turns it off. The twins of the standard configs in `configs/ame_kv/` and `configs/ame_bank_width/`
+  (merged 2026-12-19) were written before this existed and do not score themselves; score their runs
+  on demand.
 - **On demand:** any finished run, on all 18 tasks of the suite `full` or on chosen ones, by an
   evaluation job ([next section](#scoring-finished-runs)).
 - **What they can show:** a weakness the loss does not show, such as AME's 12 points behind dense on
@@ -75,11 +77,13 @@ that run's own W&B record and the files into its export.
 - **Run it on the cluster that trained the model:** the checkpoint is only there. There is no
   config for helios yet.
 - **The run must have saved its final checkpoint.** Runs of `configs/standard/`,
-  `configs/ame_gate/`, `configs/bank_gates/` and `configs/stage_*` do. The speed tests
-  (`configs/ame/`, `configs/ame_tests/`, `configs/mfu_audit/`) do not.
-- **The code you submit builds the model.** A run with model options that exist only on a branch
-  (`ame_kv`, `ame_bank_width`, `gdn2_baseline`) is scored from that branch, after it has taken in
-  `ame_main`. A model that does not load is reported, and the job goes on with the next one.
+  `configs/ame_kv/`, `configs/ame_bank_width/`, `configs/ame_gate/`, `configs/bank_gates/` and
+  `configs/stage_*` do. The speed tests (`configs/ame/`, `configs/ame_tests/`, `configs/mfu_audit/`)
+  do not.
+- **The code you submit builds the model.** A run with model options that exist only on a branch,
+  such as GDN-2 on `gdn2_baseline`, is scored from that branch, which needs the evaluator (on
+  `ame_main` since 2026-12-16). A model that does not load is reported, and the job goes on with the
+  next one.
 - **It writes into the run's folder**, which must be yours or writable for you.
 - **The limit is 4 hours a job.** A job that ran out of time goes on where it stopped when its
   `exp.job` is submitted again.
