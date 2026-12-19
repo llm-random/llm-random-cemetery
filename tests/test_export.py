@@ -72,7 +72,10 @@ def ids(batch=2, seed=1):
 
 
 # The attention gates (src/core/attention_gates.py): AME with A (recipe v5's
-# Aelem_sig) and B, the dense attention with A. -> (gate weights in the h4 stack)
+# Aelem_sig) and B, the dense attention with A; and recipe v5 with grouped heads:
+# `gqa`, whose K banks are half as wide, and `gqka`, which groups the values alone; and
+# recipe v5 with banks twice as wide.
+# -> (gate weights in the h4 stack)
 GATED = {
     "ame_gated": (
         "ame",
@@ -81,6 +84,30 @@ GATED = {
             "elementwise, gate_activation: sigmoid}"
         ],
         8,
+    ),
+    "ame_v5_gqa": (
+        "ame",
+        [
+            "++common.attention.ame={gqa: true, read_gate: elementwise, "
+            "gate_activation: sigmoid}"
+        ],
+        4,
+    ),
+    "ame_v5_gqka": (
+        "ame",
+        [
+            "++common.attention.ame={gqka: true, read_gate: elementwise, "
+            "gate_activation: sigmoid}"
+        ],
+        4,
+    ),
+    "ame_v5_wide_banks": (
+        "ame",
+        [
+            "++common.attention.ame={bank_dhead: 128, read_gate: elementwise, "
+            "gate_activation: sigmoid}"
+        ],
+        4,
     ),
     "gqa_gated": (
         "gqa",

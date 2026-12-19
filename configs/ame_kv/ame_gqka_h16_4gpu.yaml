@@ -1,0 +1,31 @@
+# ame_gqka_h16.yaml on one LEM node (4 H100): ame_gqa_h16_4gpu.yaml with the
+# switch moved as there, and nothing else but the run's names (tests/test_ame_gqa.py).
+# The banks are column-sharded over the 4 GPUs: each holds 50304 x 256 of a Q bank
+# and 50304 x 256 of a K bank, as in the standard model. Run on 2026-12-16: W&B v9310pxn,
+# final_ce 2.8594.
+defaults:
+  - ame_gqa_h16_4gpu
+  - _self_
+
+common:
+  attention:
+    ame:
+      gqa: false
+      gqka: true # 8 value heads (common.kv_heads), each read by 2 query-key pairs
+
+infrastructure:
+  slurm:
+    job-name: kv_ame_gqka_h16_4g
+  metric_logger:
+    name: kv_ame_gqka_h16_lr8_v5_4gpu
+    tags:
+      - ame
+      - h16
+      - ame_kv
+      - gqka
+      - standard_v5
+      - bank_lr4
+      - bank_std1e4
+      - dff_matched
+      - gate_Aelem_sig
+      - 4gpu

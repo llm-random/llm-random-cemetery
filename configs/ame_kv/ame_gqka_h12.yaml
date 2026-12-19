@@ -1,0 +1,48 @@
+# AME with grouped query-key pairs (GQKA) at h12: ame_gqa_h12.yaml with
+# common.attention.ame.gqka in place of gqa. Each of the 12 query heads keeps a key
+# slice of its own, and only the values are grouped: 6 value heads
+# (common.kv_heads), each read by 2 query-key pairs (src/core/ame.py, "Grouped
+# heads"; documents/notes/ame_implementation.md). Maciej's idea, 2026-12-15: AME
+# caches no keys and has one score table per query head whatever the number of key
+# heads, so grouping the keys only makes the K bank smaller. One submit = 1 run. Run on
+# 2026-12-16 (LEM): W&B oqir5gzy, final_ce 3.1465.
+#
+# Against ame_gqa_h12.yaml it changes the key side: per layer the K bank is
+# 50304 x 768, the standard model's, not 50304 x 384, and alpha and the sink's
+# key are per query head. So the banks have 0.93B parameters, not 0.70B, and
+# a periodic checkpoint is about 13 GB, the standard model's size, not 10.5.
+#
+# It leaves the value side: W_V is 768 -> 384, and the cache is the same 9.0 KiB
+# per token in bf16, half of dense h12's. So dff = 3200 stays too. A token reads
+# 384 more K-bank numbers per layer, which puts the active parameters at
+# +32,400, +0.02%, against dense h12; its training FLOPs per token stay at
+# +0.01%.
+#
+# Composed, the two differ in the two switches and the run's names only
+# (tests/test_ame_gqa.py). At the same seed this model's banks start from the
+# standard model's weights; gqa's do not.
+defaults:
+  - ame_gqa_h12
+  - _self_
+
+common:
+  attention:
+    ame:
+      gqa: false
+      gqka: true # 6 value heads (common.kv_heads), each read by 2 query-key pairs
+
+infrastructure:
+  slurm:
+    job-name: kv_ame_gqka_h12
+  metric_logger:
+    name: kv_ame_gqka_h12_lr8_v5
+    tags:
+      - ame
+      - h12
+      - ame_kv
+      - gqka
+      - standard_v5
+      - bank_lr4
+      - bank_std1e4
+      - dff_matched
+      - gate_Aelem_sig

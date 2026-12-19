@@ -166,6 +166,31 @@ SWITCHES = [
     ),
     ("dense NoPE", DENSE, DENSE + ["++common.attention.gqa={rope: false}"], ()),
     ("attention type", DENSE, AME, ("attention_layer.layer",)),
+    # AME's grouped keys and values resize the K bank and W_V, which moves the
+    # layer's own stream as the dense mha/gqa switch below does: the attention
+    # layers may draw other numbers, and nothing outside them.
+    (
+        "AME gqa",
+        AME,
+        AME + ["++common.attention.ame={gqa: true}"],
+        ("attention_layer.layer",),
+    ),
+    # Grouping the values alone resizes W_V, which is drawn after the banks: the
+    # banks start as the standard model's, and what is drawn after W_V moves.
+    (
+        "AME gqka",
+        AME,
+        AME + ["++common.attention.ame={gqka: true}"],
+        (".o_proj", ".alpha"),
+    ),
+    # The banks are the first thing the layer draws, so another width moves the rest
+    # of the layer's stream too, and nothing outside the attention layers.
+    (
+        "AME bank width",
+        AME,
+        AME + ["++common.attention.ame={bank_dhead: 128}"],
+        ("attention_layer.layer",),
+    ),
     (
         "mha against gqa",
         DENSE,

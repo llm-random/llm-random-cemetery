@@ -47,6 +47,12 @@ COMMON = [
 FOUR_RANKS = ["+trainer.mem_parallel_size=4", "common.batch_size=8"]
 # AME recipe v5's read gate (src/core/attention_gates.py), as configs/standard has it.
 V5_GATE = "++common.attention.ame={read_gate: elementwise, gate_activation: sigmoid}"
+# Recipe v5 with grouped keys and values, as configs/ame_kv has it: the K banks are
+# half as wide as the Q banks.
+V5_GQA = (
+    "++common.attention.ame={gqa: true, read_gate: elementwise, "
+    "gate_activation: sigmoid}"
+)
 CASES = {
     # name: (ranks, layout overrides, n_steps, kill after, bitwise)
     # 130 steps: the 100-step average's window spans the continuation.
@@ -56,6 +62,9 @@ CASES = {
     # the continuation restores them, and their AdamW state, like any other.
     "one_process_v5_gate": (1, ["+trainer.mem_parallel_size=1", V5_GATE], 40, 18, True),
     "four_ranks_fsdp2_v5_gate": (4, [*FOUR_RANKS, V5_GATE], 60, 30, True),
+    # A rank's slices of a layer's two banks then differ in width. Few steps: every
+    # one is compared bitwise, and four ranks take seconds per step on a CPU.
+    "four_ranks_fsdp2_v5_gqa": (4, [*FOUR_RANKS, V5_GQA], 12, 6, True),
     "four_ranks_ddp": (
         4,
         [

@@ -1,0 +1,121 @@
+# AME with grouped keys and values at h12: the standard AME model (recipe v5)
+# with common.attention.ame.gqa on. Its key/value side then has common.kv_heads
+# = 6 heads, each read by 2 of the 12 query heads, where the standard model
+# has 12: the dense model's rule (src/core/ame.py, "Grouped heads";
+# documents/notes/ame_implementation.md). Asked by Maciej on 2026-12-15: an AME
+# with the dense model's numbers of query, key and value heads. One submit = 1
+# run. Run on 2026-12-16 (LEM): W&B 0tr5d8zk, final_ce 3.1289.
+#
+# What decoding caches per token is the mixed values, kv_heads x 64 numbers per
+# layer: 9.0 KiB per token over the 12 layers in bf16, half of the 18.0 KiB
+# of the standard AME (its values) and of dense h12 (its keys and values).
+#
+# A copy of configs/standard/ame_h12.yaml (AME v5, LEM). Only these differ:
+#   - common.attention.ame.gqa: true. Per layer the K bank is 50304 x 384
+#     where the standard model's is 50304 x 768, W_V is 768 -> 384, and
+#     alpha, beta and the sink are per kv head;
+#   - common.dff = 3200 = 32 * round((27 - 2k) * 12 / 3) with k = 1 elementwise
+#     gate: W_V has dmodel^2 / 2 fewer weights per layer and the FF takes them
+#     back as dmodel / 6 of width over v5's 3072, so the model keeps dense
+#     h12's active parameters (+23,040, +0.01%) and training FLOPs per token
+#     (+0.01%);
+#   - the run name, job name and tags.
+# Composed, the two differ in nothing else (tests/test_ame_gqa.py).
+#
+# These runs pair with v5's in data order, steps and schedule. At the same seed
+# the embedding, the head and the norms start from the same weights. Every
+# attention layer draws other numbers (the K bank's size moves the layer's
+# stream, as the dense mha/gqa switch does; tests/test_init_rng.py), and the FF
+# has a new shape.
+defaults:
+  - /base_schema
+  - ../_misc@_here_: default
+  - ../_cluster@_here_: lem
+  - ../_model/h_balanced@_here_: h12
+  - ../_trainer@_here_: llama
+  - ../_dataset@_here_: fineweb
+  - ../_checkpoints@_here_: none # save.path below switches on the final checkpoint
+  - _self_
+
+common:
+  sequence_length: 2049 # the model sees 2048 = 16 x 128, so flex blocks align
+  batch_size: 512 # sequences per optimizer step = 1,048,576 tokens
+  # 32 * round((27 - 2k) * H / 3) with k = 1 elementwise gate: v5's 3072
+  # (dense h12's own dff) plus dmodel / 6 for the half of W_V that the grouped
+  # values drop, rounded to a multiple of 32. AME then has dense h12's active
+  # parameters (a token reads one row of each bank) to +23,040, +0.01%, and its
+  # training FLOPs per token to +0.01%. At v5's dff it would have 1.9%
+  # fewer active parameters.
+  dff: 3200
+  # gqa: true takes common.kv_heads for the key/value side. shift: true learns
+  # (alpha_1, alpha_2) and (beta_1, beta_2) per kv head and
+  # layer. slopes is unset, so AME uses its ALiBi ladder (horizons 16 to 8192).
+  # The sink and bank_gate: none are defaults.
+  attention:
+    type: ame
+    ame:
+      gqa: true # 6 kv heads (common.kv_heads), each read by 2 query heads
+      shift: true
+      bank_init_std: 1.0e-4 # N(0, sigma^2) bank rows; also the code default under the QK-norm since 2026-11-25
+      read_gate: elementwise # A: phi(W_A x) on the heads' read, per channel, before W_O
+      gate_activation: sigmoid # phi; also the default once a gate is on
+
+compile_blocks_full: true
+
+trainer:
+  gradient_accumulation_steps: 16 # micro-batch 32
+  mem_parallel_size: 1 # hand-managed bank path (Tier 2), banks unsharded
+  distributed: null # no FSDP2: one precision path with the h12 and h16 references
+  autocast_bf16: true
+
+  # Everything not set here is a llama-trainer default: AdamW, weight decay
+  # 0.1 (banks exempt), cosine schedule with 1% warmup to 10% of peak, eval
+  # every 100 steps, final_ce on the fixed 8192 x 2048 held-out set.
+  n_steps: 3815 # D = 4B tokens / 1,048,576 tokens per step, as the references
+  n_tokens_b: null
+  learning_rate: 8 # LR = 2^-8
+  bank_lr_ratio: 4.0 # banks at 4 x 2^-8 for the whole schedule (also the default)
+  count_token_updates: true # how often each token id was trained on; kept beside the checkpoint and the export
+  checkpoint:
+    # Continuing after a failure (documents/notes/ame_inference_plan.md): a job
+    # started on this run again -- scripts/resume_run.py, or a requeue --
+    # continues from its newest complete checkpoint.
+    resume: auto
+    # 10 min before the time limit (or on USR1) the run saves and requeues its
+    # own job, which continues it. Shown to work on LEM and entropy (P0 step 17).
+    requeue: true
+    save:
+      # In the job's cemetery clone, under checkpoint/<job id>/<task id>/:
+      # about 10.5 GB each, optimizer state included (an estimate: 12 bytes per
+      # parameter). The periodic ones are removed once the final checkpoint and
+      # the export exist.
+      path: checkpoint
+      # v5's interval, kept: about 1 h of training. The v4 baseline ran 4.1 s/step
+      # (3815 steps in 4.34 h) and the gate adds ~2%; this model has v5's training
+      # FLOPs per token.
+      interval: 900
+      keep_last: 2
+      # The analysis export, the fp32 plain model, at export/<job id>/<task id>/.
+      export_path: export
+
+infrastructure:
+  slurm:
+    gres: gpu:hopper:1
+    job-name: kv_ame_gqa_h12
+    # v5's limit, kept: this model has v5's training FLOPs per token. v4 took
+    # about 4.5 h on LEM and the gate adds ~2% per step.
+    time: "0-07:00:00"
+    exclude: r16-11 # bad GPU (2026-11-06)
+  metric_logger:
+    project_name: nano-ame
+    name: kv_ame_gqa_h12_lr8_v5
+    tags:
+      - ame
+      - h12
+      - ame_kv
+      - gqa
+      - standard_v5
+      - bank_lr4
+      - bank_std1e4
+      - dff_matched
+      - gate_Aelem_sig

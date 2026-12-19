@@ -1,0 +1,128 @@
+# AME with grouped keys and values at h20: the standard AME model (recipe v5)
+# with common.attention.ame.gqa on. Its key/value side then has common.kv_heads
+# = 10 heads, each read by 2 of the 20 query heads, where the standard model
+# has 20: the dense model's rule (src/core/ame.py, "Grouped heads";
+# documents/notes/ame_implementation.md). Asked by Maciej on 2026-12-15: an AME
+# with the dense model's numbers of query, key and value heads. One submit = 1
+# run. Not run yet.
+#
+# What decoding caches per token is the mixed values, kv_heads x 64 numbers per
+# layer: 25.0 KiB per token over the 20 layers in bf16, half of the 50.0 KiB
+# of the standard AME (its values) and of dense h20 (its keys and values).
+#
+# A copy of configs/standard/ame_h20.yaml (AME v5, LEM). Only these differ:
+#   - common.attention.ame.gqa: true. Per layer the K bank is 50304 x 640
+#     where the standard model's is 50304 x 1280, W_V is 1280 -> 640, and
+#     alpha, beta and the sink are per kv head;
+#   - common.dff = 5344 = 32 * round((27 - 2k) * 20 / 3) with k = 1 elementwise
+#     gate: W_V has dmodel^2 / 2 fewer weights per layer and the FF takes them
+#     back as dmodel / 6 of width over v5's 5120, so the model keeps dense
+#     h20's active parameters (+883,200, +0.14%) and training FLOPs per token
+#     (+0.13%);
+#   - the run name, job name and tags.
+# Composed, the two differ in nothing else (tests/test_ame_gqa.py).
+#
+# These runs pair with v5's in data order, steps and schedule. At the same seed
+# the embedding, the head and the norms start from the same weights. Every
+# attention layer draws other numbers (the K bank's size moves the layer's
+# stream, as the dense mha/gqa switch does; tests/test_init_rng.py), and the FF
+# has a new shape.
+defaults:
+  - /base_schema
+  - ../_misc@_here_: default
+  - ../_cluster@_here_: lem
+  - ../_model/h_balanced@_here_: h20
+  - ../_trainer@_here_: llama
+  - ../_dataset@_here_: fineweb
+  - ../_checkpoints@_here_: none # save.path below switches on the final checkpoint
+  - _self_
+
+common:
+  sequence_length: 2049 # the model sees 2048 = 16 x 128, so flex blocks align
+  batch_size: 512 # sequences per optimizer step = 1,048,576 tokens
+  # 32 * round((27 - 2k) * H / 3) with k = 1 elementwise gate: v5's 5120
+  # (dense h20's own dff) plus dmodel / 6 for the half of W_V that the grouped
+  # values drop, rounded to a multiple of 32. AME then has dense h20's active
+  # parameters (a token reads one row of each bank) to +883,200, +0.14%, and its
+  # training FLOPs per token to +0.13%. At v5's dff it would have 2.6%
+  # fewer active parameters.
+  dff: 5344
+  # gqa: true takes common.kv_heads for the key/value side. shift: true learns
+  # (alpha_1, alpha_2) and (beta_1, beta_2) per kv head and
+  # layer. slopes is unset, so AME uses its ALiBi ladder: horizons from 16 to
+  # 8192 tokens spread over the 20 heads. The sink and bank_gate: none are
+  # defaults.
+  attention:
+    type: ame
+    ame:
+      gqa: true # 10 kv heads (common.kv_heads), each read by 2 query heads
+      shift: true
+      bank_init_std: 1.0e-4 # N(0, sigma^2) bank rows; also the code default under the QK-norm since 2026-11-25
+      read_gate: elementwise # A: phi(W_A x) on the heads' read, per channel, before W_O
+      gate_activation: sigmoid # phi; also the default once a gate is on
+
+compile_blocks_full: true
+
+trainer:
+  # One GPU, micro-batch 4: 4 x 128 = 512 sequences per step, as the standard
+  # run (configs/standard/ame_h20.yaml, "One GPU"). There 8 ran out of memory
+  # on the logits; it has not been tried with this model's smaller K banks.
+  gradient_accumulation_steps: 128 # micro-batch 4
+  mem_parallel_size: 1 # hand-managed bank path (Tier 2), banks unsharded
+  distributed: null
+  autocast_bf16: true # bf16 comes from autocast instead of FSDP2
+
+  # The recipe. Everything not set here is a llama-trainer default:
+  #   - AdamW, weight decay 0.1 (the AME banks are exempt);
+  #   - cosine schedule, warmup 1% = 152 steps, final LR 10% of peak;
+  #   - eval every 100 steps on 10 batches;
+  #   - final_ce on the fixed held-out set: 8192 samples x 2048 tokens.
+  n_steps: 15259 # D = 16B tokens / 1,048,576 tokens per step, rounded up
+  learning_rate: 8 # LR = 2^-8, AME h20's best n
+  bank_lr_ratio: 4.0 # banks at 4 x 2^-8 for the whole schedule (also the default)
+  count_token_updates: true # how often each token id was trained on; kept beside the checkpoint and the export
+  checkpoint:
+    # Continuing after a failure (documents/notes/ame_inference_plan.md): a job
+    # started on this run again -- scripts/resume_run.py, or a requeue --
+    # continues from its newest complete checkpoint.
+    resume: auto
+    # 10 min before the time limit (or on USR1) the run saves and requeues its
+    # own job, which continues it. Shown to work on LEM and entropy (P0 step 17).
+    requeue: true
+    save:
+      # In the job's cemetery clone, under checkpoint/<job id>/<task id>/:
+      # about 31 GB each, optimizer state included (an estimate: 12 bytes per
+      # parameter). The periodic ones are removed once the final checkpoint and
+      # the export exist.
+      path: checkpoint
+      # v5's interval, kept: about 1 h of training at ~12 s/step, the gate included
+      # (the estimate of configs/standard/ame_h20.yaml). This model has v5's training
+      # FLOPs per token to 0.15%.
+      interval: 300
+      keep_last: 2
+      # The analysis export, the fp32 plain model, at export/<job id>/<task id>/.
+      export_path: export
+
+infrastructure:
+  slurm:
+    gres: gpu:hopper:1 # LEM's gres syntax
+    job-name: kv_ame_gqa_h20
+    # LEM's limit. The v5 run takes about 50 h, an estimate: 10.67 s/step at
+    # micro-batch 4 on entropy (ame_optimization_report.md §1.22, at v5's dff),
+    # +2% for the gate, +4% on LEM and +4% for evals. This model has v5's
+    # training FLOPs per token to 0.15%.
+    time: "3-00:00:00"
+    exclude: r16-11 # bad GPU (2026-11-06)
+  metric_logger:
+    project_name: nano-ame
+    name: kv_ame_gqa_h20_lr8_v5
+    tags:
+      - ame
+      - h20
+      - ame_kv
+      - gqa
+      - standard_v5
+      - bank_lr4
+      - bank_std1e4
+      - dff_matched
+      - gate_Aelem_sig
