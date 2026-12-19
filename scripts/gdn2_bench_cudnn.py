@@ -45,7 +45,9 @@ def main():
         import cudnn
 
         found["cudnn_frontend"] = getattr(cudnn, "__version__", "?")
-        found["cudnn_backend"] = cudnn.backend_version() if hasattr(cudnn, "backend_version") else "?"
+        found["cudnn_backend"] = (
+            cudnn.backend_version() if hasattr(cudnn, "backend_version") else "?"
+        )
         from cudnn.linear_attention import gated_delta_net_v2
     except Exception as error:  # noqa: BLE001
         found["import_error"] = repr(error)[:2000]
@@ -74,7 +76,16 @@ def main():
         return x, cu
 
     def call(x, cu):
-        return gated_delta_net_v2(x["q"], x["k"], x["v"], x["g"], x["b"], x["w"], cu, use_qk_l2norm_in_kernel=True)[0]
+        return gated_delta_net_v2(
+            x["q"],
+            x["k"],
+            x["v"],
+            x["g"],
+            x["b"],
+            x["w"],
+            cu,
+            use_qk_l2norm_in_kernel=True,
+        )[0]
 
     # The refusal (or not), at a small shape.
     x, cu = make(2, 512, 2, 128, seed=1)
@@ -104,7 +115,9 @@ def main():
 
     errors = {"out": rms(o.double().view_as(ref) - ref) / rms(ref)}
     for k in leaves:
-        errors["d" + k] = rms(x[k].grad.double().view_as(leaves[k]) - leaves[k].grad) / max(rms(leaves[k].grad), 1e-30)
+        errors["d" + k] = rms(
+            x[k].grad.double().view_as(leaves[k]) - leaves[k].grad
+        ) / max(rms(leaves[k].grad), 1e-30)
     found["check_vs_our_loop"] = errors
     print("check:", errors, flush=True)
 
@@ -119,13 +132,19 @@ def main():
         for t in x.values():
             t.grad = None
         flush.zero_()
-        start, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+        start, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(
+            enable_timing=True
+        )
         start.record()
         call(x, cu).backward(do)
         end.record()
         torch.cuda.synchronize()
         times.append(start.elapsed_time(end))
-    found["h12_fwd_bwd_ms"] = {"median": statistics.median(times), "min": min(times), "n": len(times)}
+    found["h12_fwd_bwd_ms"] = {
+        "median": statistics.median(times),
+        "min": min(times),
+        "n": len(times),
+    }
     save()
     print(json.dumps(found, indent=1))
 

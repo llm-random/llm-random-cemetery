@@ -177,10 +177,15 @@ def build(flags, x, kernel, check_mode):
         if "bounded" in flags:
             kwargs["lower_bound"] = SAFE_FLOOR
     elif check_mode:
-        raw, A_log, dt_bias = leaf("raw", x["raw"]), leaf("A_log", x["A_log"]), leaf("dt_bias", x["dt_bias"])
+        raw, A_log, dt_bias = (
+            leaf("raw", x["raw"]),
+            leaf("A_log", x["A_log"]),
+            leaf("dt_bias", x["dt_bias"]),
+        )
 
         def make_g():
             return decay(raw, A_log, dt_bias, floor)
+
     else:
         g = leaf("g", decay(x["raw"], x["A_log"], x["dt_bias"], floor))
     if "safe" in flags:
@@ -201,7 +206,9 @@ def reference(flags, leaves, gdn2_reference):
     """The same function through our token loop, in fp64, from the same leaves (check mode). It
     normalizes q and k itself; the decay is the layer's _log_decay."""
     d = {n: t.detach().double().requires_grad_(True) for n, t in leaves.items()}
-    g = -d["A_log"].exp()[:, None] * F.softplus(d["raw"] + d["dt_bias"].view(*d["raw"].shape[-2:]))
+    g = -d["A_log"].exp()[:, None] * F.softplus(
+        d["raw"] + d["dt_bias"].view(*d["raw"].shape[-2:])
+    )
     if "safe" in flags:
         g = g.clamp(min=SAFE_FLOOR)
     return gdn2_reference(d["q"], d["k"], d["v"], g, d["b"], d["w"]), d
@@ -232,7 +239,9 @@ def check(flags, kernel, gdn2_reference, base=None):
         ref.backward(x["do"].double())
         errors = {"out": rms(out.double() - ref) / rms(ref)}
         for name, t in leaves.items():
-            errors["d" + name] = rms(t.grad.double() - d[name].grad) / max(rms(d[name].grad), 1e-30)
+            errors["d" + name] = rms(t.grad.double() - d[name].grad) / max(
+                rms(d[name].grad), 1e-30
+            )
         worst = max(errors, key=errors.get)
         found[str(dtype).split(".")[-1]] = {
             "errors": errors,
@@ -242,11 +251,17 @@ def check(flags, kernel, gdn2_reference, base=None):
     fp32 = found["float32"]["errors"]
     elementwise = max(v for n, v in fp32.items() if n not in REDUCTIONS)
     sums_ok = all(
-        fp32[n] <= max(FP32_BOUND, 2 * base["float32"]["errors"][n]) if base else fp32[n] <= SUMS_BOUND
+        (
+            fp32[n] <= max(FP32_BOUND, 2 * base["float32"]["errors"][n])
+            if base
+            else fp32[n] <= SUMS_BOUND
+        )
         for n in REDUCTIONS
     )
     found["passed"] = (
-        elementwise <= FP32_BOUND and sums_ok and found["bfloat16"]["errors"]["out"] <= BF16_BOUND
+        elementwise <= FP32_BOUND
+        and sums_ok
+        and found["bfloat16"]["errors"]["out"] <= BF16_BOUND
     )
     return found
 
@@ -257,7 +272,8 @@ def gpu_state():
             out = subprocess.run(
                 [
                     "nvidia-smi",
-                    "--query-gpu=index,clocks.sm,clocks.mem,power.draw,temperature.gpu," + field,
+                    "--query-gpu=index,clocks.sm,clocks.mem,power.draw,temperature.gpu,"
+                    + field,
                     "--format=csv,noheader",
                 ],
                 capture_output=True,
@@ -445,7 +461,8 @@ def fla_tuners():
 
 def retune(saved=None):
     """Forget every config fla's autotuner has picked in this process, so each kernel tunes again
-    at its next call's shape; given what tuned_configs() returned, put exactly those back."""
+    at its next call's shape; given what tuned_configs() returned, put exactly those back.
+    """
     try:
         for name, tuner in fla_tuners().items():
             tuner.cache.clear()
@@ -457,7 +474,11 @@ def retune(saved=None):
 
 def tuned_configs():
     try:
-        return {name: dict(tuner.cache) for name, tuner in fla_tuners().items() if tuner.cache}
+        return {
+            name: dict(tuner.cache)
+            for name, tuner in fla_tuners().items()
+            if tuner.cache
+        }
     except Exception as error:  # noqa: BLE001
         print(f"tuned_configs failed: {error!r}", flush=True)
         return {}
@@ -465,7 +486,8 @@ def tuned_configs():
 
 def autotune_record(tunings):
     """For a row: the config each tuned kernel runs with, per tuning key. Into `tunings`: each
-    kernel's last tuning, every config's time (ms at the 0.5, 0.2 and 0.8 quantiles), once each."""
+    kernel's last tuning, every config's time (ms at the 0.5, 0.2 and 0.8 quantiles), once each.
+    """
     state = {}
     for name, tuner in fla_tuners().items():
         if not tuner.cache:
@@ -474,7 +496,10 @@ def autotune_record(tunings):
         timings = getattr(tuner, "configs_timings", None)
         if timings:
             last = {
-                str(config): [round(float(v), 5) for v in (t if isinstance(t, (list, tuple)) else [t])]
+                str(config): [
+                    round(float(v), 5)
+                    for v in (t if isinstance(t, (list, tuple)) else [t])
+                ]
                 for config, t in timings.items()
             }
             known = tunings.setdefault(name, [])
@@ -497,35 +522,58 @@ def crosscheck(path, gdn2_reference, out):
 
     saved = np.load(path)
     names = ("q", "k", "v", "g", "b", "w")
-    leaves = {n: torch.from_numpy(saved[f"in_{n}"]).double().requires_grad_(True) for n in names}
+    leaves = {
+        n: torch.from_numpy(saved[f"in_{n}"]).double().requires_grad_(True)
+        for n in names
+    }
     o = gdn2_reference(*(leaves[n] for n in names))
     o.backward(torch.from_numpy(saved["in_do"]).double())
     found = {}
     for prefix in sorted({k.split("_")[0] for k in saved.files} - {"in"}):
-        errors = {"out": rms(torch.from_numpy(saved[f"{prefix}_o"]).double() - o.detach()) / rms(o.detach())}
+        errors = {
+            "out": rms(torch.from_numpy(saved[f"{prefix}_o"]).double() - o.detach())
+            / rms(o.detach())
+        }
         for n in names:
             truth = leaves[n].grad
-            errors["d" + n] = rms(torch.from_numpy(saved[f"{prefix}_d{n}"]).double() - truth) / max(rms(truth), 1e-30)
+            errors["d" + n] = rms(
+                torch.from_numpy(saved[f"{prefix}_d{n}"]).double() - truth
+            ) / max(rms(truth), 1e-30)
         worst = max(errors, key=errors.get)
         found[prefix] = {"errors": errors, "worst": worst, "worst_value": errors[worst]}
-        print(f"crosscheck {prefix:10s} vs our token loop (fp64): out {errors['out']:.2e}, worst {errors[worst]:.2e} ({worst})", flush=True)
+        print(
+            f"crosscheck {prefix:10s} vs our token loop (fp64): out {errors['out']:.2e}, worst {errors[worst]:.2e} ({worst})",
+            flush=True,
+        )
     with open(out, "w") as f:
         json.dump({"npz": path, "vs_our_loop": found}, f, indent=1)
 
 
 def main():
     p = argparse.ArgumentParser()
-    p.add_argument("--tree", required=True, help="a checkout: src/core/gdn2.py's loop is the oracle")
+    p.add_argument(
+        "--tree",
+        required=True,
+        help="a checkout: src/core/gdn2.py's loop is the oracle",
+    )
     p.add_argument("--label", required=True)
     p.add_argument("--out", required=True)
-    p.add_argument("--opts", default="all", help="'all', or a comma list such as base,gate_in+norecomp")
+    p.add_argument(
+        "--opts",
+        default="all",
+        help="'all', or a comma list such as base,gate_in+norecomp",
+    )
     p.add_argument("--shapes", default="h12,h16,jla")
     p.add_argument("--drop8", choices=("none", "ours", "all"), default="none")
     p.add_argument("--iters", type=int, default=30)
     p.add_argument("--rounds", type=int, default=2)
     p.add_argument("--no-check", action="store_true")
     p.add_argument("--resume", action="store_true")
-    p.add_argument("--crosscheck", default=None, help="an .npz of scripts/gdn2_bench_jax.py: compare, then stop")
+    p.add_argument(
+        "--crosscheck",
+        default=None,
+        help="an .npz of scripts/gdn2_bench_jax.py: compare, then stop",
+    )
     args = p.parse_args()
 
     sys.path.insert(0, args.tree)
@@ -546,11 +594,18 @@ def main():
     result.setdefault("rows", {})
     result.setdefault("checks", {})
     result.setdefault("failures", {})
-    pending = result.pop("pending", None)  # the last run died inside it: do not try it again
+    pending = result.pop(
+        "pending", None
+    )  # the last run died inside it: do not try it again
     if pending and pending.startswith("check:"):
-        result["checks"][pending[6:]] = {"passed": False, "error": "the process died during this check"}
+        result["checks"][pending[6:]] = {
+            "passed": False,
+            "error": "the process died during this check",
+        }
     elif pending:
-        result["failures"][pending] = "the process died during this row (a crash or the time limit)"
+        result["failures"][
+            pending
+        ] = "the process died during this row (a crash or the time limit)"
     result["info"] = {
         "label": args.label,
         "torch": torch.__version__,
@@ -579,7 +634,9 @@ def main():
         print("dropped 8-warp variants:", result["info"]["dropped"], flush=True)
     save()
 
-    sets = all_sets() if args.opts == "all" else [parse(o) for o in args.opts.split(",")]
+    sets = (
+        all_sets() if args.opts == "all" else [parse(o) for o in args.opts.split(",")]
+    )
     shapes = args.shapes.split(",")
     flush = torch.empty(256 * 2**20, dtype=torch.uint8, device="cuda")
 
@@ -589,13 +646,21 @@ def main():
             if name in result["checks"]:
                 continue
             if "bounded" in flags:
-                result["checks"][name] = {"passed": None, "note": "a different gate function: not checked"}
+                result["checks"][name] = {
+                    "passed": None,
+                    "note": "a different gate function: not checked",
+                }
                 continue
             result["pending"] = "check:" + name
             save()
             try:
                 base = result["checks"].get("base")
-                result["checks"][name] = check(flags, chunk_gdn2, gdn2_reference, base if base and "float32" in base else None)
+                result["checks"][name] = check(
+                    flags,
+                    chunk_gdn2,
+                    gdn2_reference,
+                    base if base and "float32" in base else None,
+                )
                 c = result["checks"][name]
                 print(
                     f"check {name:28s} fp32 worst {c['float32']['worst_value']:.2e} ({c['float32']['worst']})"
@@ -629,7 +694,9 @@ def main():
             base_out[shape] = o
         if shape in base_out:
             found["out_vs_base"] = rms(o - base_out[shape]) / rms(base_out[shape])
-        found["tuning"] = "per shape"  # rows without it: tuned at the check case (before 12-19 04:40)
+        found["tuning"] = (
+            "per shape"  # rows without it: tuned at the check case (before 12-19 04:40)
+        )
         try:
             found["autotune"] = autotune_record(result.setdefault("tunings", {}))
         except Exception as error:  # noqa: BLE001
@@ -667,11 +734,16 @@ def main():
         ]
         best = min(
             keeping,
-            key=lambda f: result["rows"][f"{label(f)}|{first_shape}|r1"]["fwd_bwd_ms"]["median"],
+            key=lambda f: result["rows"][f"{label(f)}|{first_shape}|r1"]["fwd_bwd_ms"][
+                "median"
+            ],
             default=frozenset(),
         )
         result["best"] = label(best)
-        print(f"fastest set that keeps the math at {first_shape}: {label(best)}", flush=True)
+        print(
+            f"fastest set that keeps the math at {first_shape}: {label(best)}",
+            flush=True,
+        )
         for shape in shapes[1:]:
             retune(tuned.get(shape))
             for flags in dict.fromkeys([frozenset(), best]):

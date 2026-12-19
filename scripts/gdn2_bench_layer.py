@@ -44,7 +44,9 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-os.environ["FLA_CACHE_RESULTS"] = "0"  # as in scripts/gdn2_bench_kernel.py: tune at each shape
+os.environ["FLA_CACHE_RESULTS"] = (
+    "0"  # as in scripts/gdn2_bench_kernel.py: tune at each shape
+)
 
 SHAPES = {  # batch, tokens, dmodel, dense q heads, kv heads (= GDN-2 heads of 128)
     "h12": (32, 2048, 768, 12, 6),
@@ -60,7 +62,9 @@ def unit(x):
     return (xf * torch.rsqrt(xf.square().sum(-1, keepdim=True) + L2_EPS)).to(x.dtype)
 
 
-def make_layer_class(GatedDeltaNet2, OUTPUT_GATES, chunk_gdn2, causal_conv1d, FusedRMSNormGated):
+def make_layer_class(
+    GatedDeltaNet2, OUTPUT_GATES, chunk_gdn2, causal_conv1d, FusedRMSNormGated
+):
     def recurrence(q, k, v, g, b, w, flags, A_log, dt_bias):
         kwargs = {}
         if "l2out" not in flags:
@@ -78,7 +82,12 @@ def make_layer_class(GatedDeltaNet2, OUTPUT_GATES, chunk_gdn2, causal_conv1d, Fu
     def fla_conv(x, weight, backend):
         # gluon: fla's Triton entry point, dispatched to its Gluon kernels while FLA_CONV_GLUON=1,
         # which row() keeps set for the whole variant (the backward is dispatched later).
-        return causal_conv1d(x, weight=weight, activation="silu", backend="triton" if backend == "gluon" else backend)[0]
+        return causal_conv1d(
+            x,
+            weight=weight,
+            activation="silu",
+            backend="triton" if backend == "gluon" else backend,
+        )[0]
 
     disabled_fla_conv = torch.compiler.disable(fla_conv)
 
@@ -87,25 +96,62 @@ def make_layer_class(GatedDeltaNet2, OUTPUT_GATES, chunk_gdn2, causal_conv1d, Fu
         return norm(out, gate)
 
     class Layer(GatedDeltaNet2):
-        def configure(self, flags=(), conv="shifted", fused_qkv=False, fused_in=False, normgate=False,
-                      disable=True, original=False):
+        def configure(
+            self,
+            flags=(),
+            conv="shifted",
+            fused_qkv=False,
+            fused_in=False,
+            normgate=False,
+            disable=True,
+            original=False,
+        ):
             self.flags, self.conv_impl, self.disable = frozenset(flags), conv, disable
-            self.fused, self.fused_in, self.normgate, self.original = fused_qkv, fused_in, normgate, original
+            self.fused, self.fused_in, self.normgate, self.original = (
+                fused_qkv,
+                fused_in,
+                normgate,
+                original,
+            )
             d, r, device = self.dmodel, self.head_dim, self.q_proj.weight.device
             with torch.no_grad():
                 if fused_qkv:
                     self.qkv_proj = nn.Linear(d, 3 * d, bias=False, device=device)
-                    self.qkv_proj.weight.copy_(torch.cat([self.q_proj.weight, self.k_proj.weight, self.v_proj.weight]))
+                    self.qkv_proj.weight.copy_(
+                        torch.cat(
+                            [self.q_proj.weight, self.k_proj.weight, self.v_proj.weight]
+                        )
+                    )
                     self.qkv_conv = type(self.q_conv)(3 * d, self.conv_size).to(device)
-                    self.qkv_conv.weight.copy_(torch.cat([self.q_conv.weight, self.k_conv.weight, self.v_conv.weight]))
-                if fused_in:  # every projection of x in one matmul: q, k, v, b, w and the two low-rank inputs
-                    parts = [self.q_proj, self.k_proj, self.v_proj, self.b_proj, self.w_proj, self.f_proj[0], self.g_proj[0]]
-                    self.in_proj = nn.Linear(d, 5 * d + 2 * r, bias=False, device=device)
+                    self.qkv_conv.weight.copy_(
+                        torch.cat(
+                            [self.q_conv.weight, self.k_conv.weight, self.v_conv.weight]
+                        )
+                    )
+                if (
+                    fused_in
+                ):  # every projection of x in one matmul: q, k, v, b, w and the two low-rank inputs
+                    parts = [
+                        self.q_proj,
+                        self.k_proj,
+                        self.v_proj,
+                        self.b_proj,
+                        self.w_proj,
+                        self.f_proj[0],
+                        self.g_proj[0],
+                    ]
+                    self.in_proj = nn.Linear(
+                        d, 5 * d + 2 * r, bias=False, device=device
+                    )
                     self.in_proj.weight.copy_(torch.cat([m.weight for m in parts]))
-                if normgate:  # fla's RMSNorm * swish(gate) in one kernel, the same weight
+                if (
+                    normgate
+                ):  # fla's RMSNorm * swish(gate) in one kernel, the same weight
                     if self.output_gate != "silu":
                         raise ValueError("fla's fused norm gate here is the silu gate")
-                    self.fla_norm = FusedRMSNormGated(r, eps=self.norm.eps, activation="swish").to(device)
+                    self.fla_norm = FusedRMSNormGated(
+                        r, eps=self.norm.eps, activation="swish"
+                    ).to(device)
                     self.fla_norm.weight.copy_(self.norm.weight)
             return self
 
@@ -114,10 +160,17 @@ def make_layer_class(GatedDeltaNet2, OUTPUT_GATES, chunk_gdn2, causal_conv1d, Fu
                 return F.silu(conv(y))
             if self.conv_impl == "nnconv":
                 tokens = y.shape[1]
-                out = F.conv1d(y.transpose(1, 2), conv.weight.to(y.dtype), padding=conv.kernel_size[0] - 1, groups=y.shape[-1])
+                out = F.conv1d(
+                    y.transpose(1, 2),
+                    conv.weight.to(y.dtype),
+                    padding=conv.kernel_size[0] - 1,
+                    groups=y.shape[-1],
+                )
                 return F.silu(out[..., :tokens].transpose(1, 2))
             backend = self.conv_impl.removeprefix("fla_")
-            return disabled_fla_conv(y.contiguous(), conv.weight[:, 0, :].to(y.dtype), backend)
+            return disabled_fla_conv(
+                y.contiguous(), conv.weight[:, 0, :].to(y.dtype), backend
+            )
 
         def decay(self, raw):
             """The layer's _log_decay, from W_f2 W_f1 x."""
@@ -145,7 +198,9 @@ def make_layer_class(GatedDeltaNet2, OUTPUT_GATES, chunk_gdn2, causal_conv1d, Fu
                 gate_pre = self.g_proj[1](g1)
             else:
                 if self.fused:
-                    q, k, v = self.conv_silu(self.qkv_conv, self.qkv_proj(x)).split(d, dim=-1)
+                    q, k, v = self.conv_silu(self.qkv_conv, self.qkv_proj(x)).split(
+                        d, dim=-1
+                    )
                 else:
                     q = self.conv_silu(self.q_conv, self.q_proj(x))
                     k = self.conv_silu(self.k_conv, self.k_proj(x))
@@ -156,14 +211,27 @@ def make_layer_class(GatedDeltaNet2, OUTPUT_GATES, chunk_gdn2, causal_conv1d, Fu
                 q, k = unit(q), unit(k)
             g = raw.reshape(heads) if "gate_in" in self.flags else self.decay(raw)
             run = disabled_recurrence if self.disable else recurrence
-            out = run(q, k, v, g, torch.sigmoid(b).reshape(heads), torch.sigmoid(w).reshape(heads),
-                      self.flags, self.A_log, self.dt_bias)
+            out = run(
+                q,
+                k,
+                v,
+                g,
+                torch.sigmoid(b).reshape(heads),
+                torch.sigmoid(w).reshape(heads),
+                self.flags,
+                self.A_log,
+                self.dt_bias,
+            )
             if gate_pre is None:  # after the kernel, as the layer itself computes it
                 gate_pre = self.g_proj(x)
             if self.normgate:
-                y = fla_norm_gate(self.fla_norm, out, gate_pre.reshape(heads)).flatten(-2)
+                y = fla_norm_gate(self.fla_norm, out, gate_pre.reshape(heads)).flatten(
+                    -2
+                )
             else:
-                y = self.norm(out).flatten(-2) * OUTPUT_GATES[self.output_gate](gate_pre)
+                y = self.norm(out).flatten(-2) * OUTPUT_GATES[self.output_gate](
+                    gate_pre
+                )
             return self.o_proj(y)
 
     return Layer
@@ -185,7 +253,13 @@ def weight_grad(layer, name):
     grad = getattr(layer, name).weight.grad
     if grad is None and getattr(layer, "fused_in", False):
         d = layer.dmodel
-        start = {"q_proj": 0, "k_proj": d, "v_proj": 2 * d, "b_proj": 3 * d, "w_proj": 4 * d}[name]
+        start = {
+            "q_proj": 0,
+            "k_proj": d,
+            "v_proj": 2 * d,
+            "b_proj": 3 * d,
+            "w_proj": 4 * d,
+        }[name]
         grad = layer.in_proj.weight.grad[start : start + d]
     return grad.detach().float()
 
@@ -195,7 +269,9 @@ NOISE = 0.005  # faster = saves more than 0.5% of current's time and twice its p
 
 def faster(row, current):
     t, c = row["fwd_bwd_ms"], current["fwd_bwd_ms"]
-    return t["median"] < c["median"] - max(NOISE * c["median"], 2 * (c["p90"] - c["p10"]))
+    return t["median"] < c["median"] - max(
+        NOISE * c["median"], 2 * (c["p90"] - c["p10"])
+    )
 
 
 def parts(spec):
@@ -308,7 +384,13 @@ def main():
     from src.core.gdn2 import OUTPUT_GATES, GatedDeltaNet2
 
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-    from gdn2_bench_kernel import autotune_record, drop_8_warps, file_md5, retune, tuned_configs
+    from gdn2_bench_kernel import (
+        autotune_record,
+        drop_8_warps,
+        file_md5,
+        retune,
+        tuned_configs,
+    )
 
     if args.drop8:
         print("dropped 8-warp variants:", drop_8_warps("ours"), flush=True)
@@ -317,7 +399,9 @@ def main():
         from fla.modules import FusedRMSNormGated
     except ImportError:
         FusedRMSNormGated = None
-    Layer = make_layer_class(GatedDeltaNet2, OUTPUT_GATES, chunk_gdn2, causal_conv1d, FusedRMSNormGated)
+    Layer = make_layer_class(
+        GatedDeltaNet2, OUTPUT_GATES, chunk_gdn2, causal_conv1d, FusedRMSNormGated
+    )
 
     result = {}
     if args.resume and os.path.exists(args.out):
@@ -326,7 +410,9 @@ def main():
     result.setdefault("rows", {})
     result.setdefault("failures", {})
     if result.get("pending"):  # the last run died inside this row: do not try it again
-        result["failures"][result.pop("pending")] = "the process died during this row (a crash or the time limit)"
+        result["failures"][
+            result.pop("pending")
+        ] = "the process died during this row (a crash or the time limit)"
     result["info"] = {
         "label": args.label,
         "torch": torch.__version__,
@@ -335,7 +421,11 @@ def main():
         "gpu": torch.cuda.get_device_name(),
         "argv": sys.argv,
         "script_md5": file_md5(__file__),
-        "kernel_script_md5": file_md5(os.path.join(os.path.dirname(os.path.abspath(__file__)), "gdn2_bench_kernel.py")),
+        "kernel_script_md5": file_md5(
+            os.path.join(
+                os.path.dirname(os.path.abspath(__file__)), "gdn2_bench_kernel.py"
+            )
+        ),
         "tuning": "per shape",
     }
 
@@ -349,7 +439,9 @@ def main():
         import causal_conv1d as _cc
 
         have_cuda_conv = True
-        result["info"]["causal_conv1d"] = f"{getattr(_cc, '__version__', '?')} at {os.path.dirname(_cc.__file__)}"
+        result["info"][
+            "causal_conv1d"
+        ] = f"{getattr(_cc, '__version__', '?')} at {os.path.dirname(_cc.__file__)}"
     except Exception as error:  # noqa: BLE001
         have_cuda_conv = False
         result["info"]["causal_conv1d"] = f"not usable: {error!r}"[:500]
@@ -394,8 +486,13 @@ def main():
             if name == "dense":
                 torch.manual_seed(0)
                 layer = build_attention(
-                    0, attention={"type": "gqa", "qk_norm": True, "shift": True},
-                    n_blocks=1, dmodel=d, q_heads=qh, kv_heads=kvh, seq_len=tokens,
+                    0,
+                    attention={"type": "gqa", "qk_norm": True, "shift": True},
+                    n_blocks=1,
+                    dmodel=d,
+                    q_heads=qh,
+                    kv_heads=kvh,
+                    seq_len=tokens,
                 ).cuda()
             else:
                 layer = build(shape, spec)
@@ -403,7 +500,13 @@ def main():
                 layer.compile(mode=spec["compile_mode"])
             else:
                 layer.compile()
-            x = torch.randn(batch, tokens, d, device="cuda", generator=torch.Generator("cuda").manual_seed(1)).requires_grad_(True)
+            x = torch.randn(
+                batch,
+                tokens,
+                d,
+                device="cuda",
+                generator=torch.Generator("cuda").manual_seed(1),
+            ).requires_grad_(True)
             t0 = time.perf_counter()
             run_once(layer, x)
             torch.cuda.synchronize()
@@ -416,7 +519,9 @@ def main():
                 found["profile"] = gpu_kernels(layer, x)
             except Exception as error:  # noqa: BLE001
                 found["profile"] = {"error": repr(error)[:500]}
-            found["tuning"] = "per shape"  # rows without it: before 12-19 04:40, tuned once per process
+            found["tuning"] = (
+                "per shape"  # rows without it: before 12-19 04:40, tuned once per process
+            )
             try:
                 found["autotune"] = autotune_record(result.setdefault("tunings", {}))
             except Exception as error:  # noqa: BLE001
@@ -448,11 +553,19 @@ def main():
     tuned = {}  # shape -> the configs fla tuned at it in round 1, put back for round 2
     for rnd in range(1, args.rounds + 1):
         for shape in args.shapes.split(","):
-            retune(tuned.get(shape))  # tune at this shape (round 2: round 1's configs for it)
+            retune(
+                tuned.get(shape)
+            )  # tune at this shape (round 2: round 1's configs for it)
             truth_layer = build(shape, {})
             batch, tokens, d, qh, kvh = SHAPES[shape]
             truth_layer.compile()
-            xt = torch.randn(batch, tokens, d, device="cuda", generator=torch.Generator("cuda").manual_seed(1)).requires_grad_(True)
+            xt = torch.randn(
+                batch,
+                tokens,
+                d,
+                device="cuda",
+                generator=torch.Generator("cuda").manual_seed(1),
+            ).requires_grad_(True)
             run_once(truth_layer, xt)
             truth = grads(truth_layer, xt)
             del truth_layer, xt
@@ -466,27 +579,51 @@ def main():
             current = result["rows"].get(f"current|{shape}|r1")
             if current is not None:
                 better = [
-                    n for n in all_specs
+                    n
+                    for n in all_specs
                     if n not in ("current", "original")
                     and f"{n}|h12|r1" in result["rows"]
-                    and faster(result["rows"][f"{n}|h12|r1"], result["rows"]["current|h12|r1"])
+                    and faster(
+                        result["rows"][f"{n}|h12|r1"], result["rows"]["current|h12|r1"]
+                    )
                     and max(
-                        v for k, v in result["rows"][f"{n}|h12|r1"].get("vs_current", {"out": 1.0}).items()
+                        v
+                        for k, v in result["rows"][f"{n}|h12|r1"]
+                        .get("vs_current", {"out": 1.0})
+                        .items()
                         if k in ("out", "dx")
-                    ) < 0.02
+                    )
+                    < 0.02
                 ]
                 spec = {"flags": ()}
                 for n in better:
                     s = all_specs[n]
                     spec["flags"] = tuple(spec["flags"]) + tuple(s.get("flags", ()))
-                    for key in ("fused_qkv", "fused_in", "normgate", "disable", "compile_mode"):
+                    for key in (
+                        "fused_qkv",
+                        "fused_in",
+                        "normgate",
+                        "disable",
+                        "compile_mode",
+                    ):
                         if key in s:
                             spec[key] = s[key]
                 convs = [n for n in better if n.startswith("conv:")]
                 if convs:
-                    fastest = min(convs, key=lambda n: result["rows"][f"{n}|h12|r1"]["fwd_bwd_ms"]["median"])
+                    fastest = min(
+                        convs,
+                        key=lambda n: result["rows"][f"{n}|h12|r1"]["fwd_bwd_ms"][
+                            "median"
+                        ],
+                    )
                     spec["conv"] = all_specs[fastest]["conv"]
-                result["best"] = {"from": better, "spec": {k: (list(v) if isinstance(v, tuple) else v) for k, v in spec.items()}}
+                result["best"] = {
+                    "from": better,
+                    "spec": {
+                        k: (list(v) if isinstance(v, tuple) else v)
+                        for k, v in spec.items()
+                    },
+                }
                 if better and (not wanted or "best" in wanted):
                     row(shape, "best", spec, rnd, truth)
                     if shape == "h12" and len(parts(spec)) > 1:

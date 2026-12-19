@@ -37,7 +37,13 @@ SHAPES = {  # batch, tokens, heads, key dim, value dim (as scripts/gdn2_bench_ke
     "h12": (32, 2048, 6, 128, 128),
     "h16": (16, 2048, 8, 128, 128),
     "jla": (8, 2048, 6, 128, 128),
-    "tiny": (1, 256, 1, 128, 128),  # a dry run of this script (--impl chunked, on a CPU)
+    "tiny": (
+        1,
+        256,
+        1,
+        128,
+        128,
+    ),  # a dry run of this script (--impl chunked, on a CPU)
 }
 CHECK_SHAPE = (2, 512, 2, 128, 128)
 OPTIONS = ("l2in", "l2out", "fusesolve")
@@ -46,9 +52,14 @@ OPTIONS = ("l2in", "l2out", "fusesolve")
 def gpu_state():
     try:
         out = subprocess.run(
-            ["nvidia-smi", "--query-gpu=index,clocks.sm,clocks.mem,power.draw,temperature.gpu,clocks_event_reasons.active",
-             "--format=csv,noheader"],
-            capture_output=True, text=True, timeout=20,
+            [
+                "nvidia-smi",
+                "--query-gpu=index,clocks.sm,clocks.mem,power.draw,temperature.gpu,clocks_event_reasons.active",
+                "--format=csv,noheader",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=20,
         )
         return out.stdout.strip() if out.returncode == 0 else out.stderr.strip()
     except Exception as error:  # noqa: BLE001
@@ -78,7 +89,11 @@ def main():
     p.add_argument("--iters", type=int, default=30)
     p.add_argument("--rounds", type=int, default=2)
     p.add_argument("--resume", action="store_true")
-    p.add_argument("--impl", default="mosaic_gpu", help="mosaic_gpu; chunked or reference for a dry run")
+    p.add_argument(
+        "--impl",
+        default="mosaic_gpu",
+        help="mosaic_gpu; chunked or reference for a dry run",
+    )
     args = p.parse_args()
 
     import jax
@@ -124,17 +139,37 @@ def main():
             return jax.random.normal(key, s, dtype=jnp.float32)
 
         a_log = jnp.log(jax.random.uniform(keys[7], (heads,), minval=1.0, maxval=16.0))
-        dt = jnp.exp(jax.random.uniform(keys[8], (heads * kdim,), minval=math.log(1e-3), maxval=math.log(1e-1)))
+        dt = jnp.exp(
+            jax.random.uniform(
+                keys[8], (heads * kdim,), minval=math.log(1e-3), maxval=math.log(1e-1)
+            )
+        )
         dt_bias = dt + jnp.log(-jnp.expm1(-dt))
-        raw = (0.5 * r(keys[3], batch, tokens, heads, kdim)).astype(jnp.bfloat16).astype(jnp.float32)
-        g = -jnp.exp(a_log)[:, None] * jax.nn.softplus(raw + dt_bias.reshape(heads, kdim))
+        raw = (
+            (0.5 * r(keys[3], batch, tokens, heads, kdim))
+            .astype(jnp.bfloat16)
+            .astype(jnp.float32)
+        )
+        g = -jnp.exp(a_log)[:, None] * jax.nn.softplus(
+            raw + dt_bias.reshape(heads, kdim)
+        )
         x = {
-            "q": jax.nn.silu(r(keys[0], batch, tokens, heads, kdim)).astype(jnp.bfloat16),
-            "k": jax.nn.silu(r(keys[1], batch, tokens, heads, kdim)).astype(jnp.bfloat16),
-            "v": jax.nn.silu(r(keys[2], batch, tokens, heads, vdim)).astype(jnp.bfloat16),
+            "q": jax.nn.silu(r(keys[0], batch, tokens, heads, kdim)).astype(
+                jnp.bfloat16
+            ),
+            "k": jax.nn.silu(r(keys[1], batch, tokens, heads, kdim)).astype(
+                jnp.bfloat16
+            ),
+            "v": jax.nn.silu(r(keys[2], batch, tokens, heads, vdim)).astype(
+                jnp.bfloat16
+            ),
             "g": g.astype(jnp.float32),
-            "b": jax.nn.sigmoid(r(keys[4], batch, tokens, heads, kdim)).astype(jnp.bfloat16),
-            "w": jax.nn.sigmoid(r(keys[5], batch, tokens, heads, vdim)).astype(jnp.bfloat16),
+            "b": jax.nn.sigmoid(r(keys[4], batch, tokens, heads, kdim)).astype(
+                jnp.bfloat16
+            ),
+            "w": jax.nn.sigmoid(r(keys[5], batch, tokens, heads, vdim)).astype(
+                jnp.bfloat16
+            ),
             "do": r(keys[6], batch, tokens, heads, vdim).astype(jnp.bfloat16),
         }
         return jax.block_until_ready(x)
@@ -144,20 +179,35 @@ def main():
     def op(option, impl=args.impl):
         """f(q, k, v, g, b, w) -> o, for this option."""
         if option == "fusesolve":
+
             def f(q, k, v, g, b, w):
-                return chunked_vector_gate(q, k, v, g, (b, w), scale=q.shape[-1] ** -0.5,
-                                           initial_state=None, l2norm=True, fuse_solve=True)[0]
+                return chunked_vector_gate(
+                    q,
+                    k,
+                    v,
+                    g,
+                    (b, w),
+                    scale=q.shape[-1] ** -0.5,
+                    initial_state=None,
+                    l2norm=True,
+                    fuse_solve=True,
+                )[0]
+
             return f
         l2 = option != "l2out"
 
         def f(q, k, v, g, b, w):
-            return linear_attention("gdn2", q, k, v, g=g, b=b, w=w, impl=impl, use_qk_l2norm=l2)[0]
+            return linear_attention(
+                "gdn2", q, k, v, g=g, b=b, w=w, impl=impl, use_qk_l2norm=l2
+            )[0]
+
         return f
 
     def fwd_bwd(f):
         def run(q, k, v, g, b, w, do):
             o, vjp = jax.vjp(f, q, k, v, g, b, w)
             return vjp(do)
+
         return run
 
     def rms(a):
@@ -173,23 +223,44 @@ def main():
             ref_o, ref_vjp = jax.vjp(op("l2in", impl="reference"), *f32)
             ref_grads = ref_vjp(x["do"].astype(jnp.float32))
             found = {}
-            saved = {f"in_{n}": np.asarray(a, dtype=np.float32) for n, a in zip(names + ("do",), f32 + [x["do"].astype(jnp.float32)])}
+            saved = {
+                f"in_{n}": np.asarray(a, dtype=np.float32)
+                for n, a in zip(names + ("do",), f32 + [x["do"].astype(jnp.float32)])
+            }
             saved["ref_o"] = np.asarray(ref_o)
             for n, gr in zip(names, ref_grads):
                 saved[f"ref_d{n}"] = np.asarray(gr, dtype=np.float32)
             for option in args.opts.split(","):
                 f = op(option)
-                if option == "l2out":  # the same function: normalize outside, differentiate through it
+                if (
+                    option == "l2out"
+                ):  # the same function: normalize outside, differentiate through it
+
                     def f(q, k, v, g, b, w, inner=f):
                         return inner(l2norm(q), l2norm(k), v, g, b, w)
+
                 o, vjp = jax.vjp(f, *arrays)
                 gr = vjp(x["do"])
-                errors = {"out": rms(np.asarray(o, np.float64) - np.asarray(ref_o, np.float64)) / rms(ref_o)}
+                errors = {
+                    "out": rms(
+                        np.asarray(o, np.float64) - np.asarray(ref_o, np.float64)
+                    )
+                    / rms(ref_o)
+                }
                 for n, a, b in zip(names, gr, ref_grads):
-                    errors["d" + n] = rms(np.asarray(a, np.float64) - np.asarray(b, np.float64)) / max(rms(b), 1e-30)
+                    errors["d" + n] = rms(
+                        np.asarray(a, np.float64) - np.asarray(b, np.float64)
+                    ) / max(rms(b), 1e-30)
                 worst = max(errors, key=errors.get)
-                found[option] = {"errors": errors, "worst": worst, "worst_value": errors[worst]}
-                print(f"check {option:10s} vs jla reference: out {errors['out']:.2e}, worst {errors[worst]:.2e} ({worst})", flush=True)
+                found[option] = {
+                    "errors": errors,
+                    "worst": worst,
+                    "worst_value": errors[worst],
+                }
+                print(
+                    f"check {option:10s} vs jla reference: out {errors['out']:.2e}, worst {errors[worst]:.2e} ({worst})",
+                    flush=True,
+                )
                 saved[f"{option}_o"] = np.asarray(o, dtype=np.float32)
                 for n, a in zip(names, gr):
                     saved[f"{option}_d{n}"] = np.asarray(a, dtype=np.float32)
