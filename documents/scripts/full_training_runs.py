@@ -703,7 +703,8 @@ SECTIONS = [
         "AME KV-cache variants: half of dense's cache",
         "Half the cache costs about 0.02; `gqka` no better than `gqa`",
         ["ame_implementation.md"],
-        "Can AME cache half of what dense caches? Branch `ame_kv`, not merged.",
+        "Can AME cache half of what dense caches? Options `gqa` and `gqka`, on `ame_main` "
+        "since 2026-12-19.",
         "Half the cache costs about 0.02: `gqa` +0.017 and `gqka` +0.018 on average against "
         "AME v5; only `gqka` at h12 (+0.029) is outside the tie band. Separate keys (`gqka`) buy "
         "nothing over `gqa`.",
@@ -716,7 +717,8 @@ SECTIONS = [
         "AME bank width: the length of the query and key vectors",
         "4× the width: −0.019 (h12), −0.023 (h16) for about 2× the time",
         ["ame_implementation.md"],
-        "How much does the banks' size move the loss? Branch `ame_bank_width`, not merged.",
+        "How much does the banks' size move the loss? Option `bank_dhead`, on `ame_main` "
+        "since 2026-12-19.",
         "Four times the width (256) gains −0.019 (h12) and −0.023 (h16) against 64, for about "
         "twice the training time. Twice the width ties; half costs 0.013–0.016.",
         "AME v5 (`Aelem_sig`), `dff` unchanged, the LR not re-tuned for the width. Width 64 is "

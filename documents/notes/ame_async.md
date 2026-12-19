@@ -197,8 +197,9 @@ Bank path ÷ table path at batch 1 (above 1: the tables are faster):
     for the needed scores, gathered by the CPU (§5), moves it to 11k / 3.0k / 1.8k.
 - **Without top-k the gain is capped at 19%,** the score side's share of the traffic. At
   long context the V-cache dominates: 32.8 KB per position at h16, as much as dense's K+V
-  cache, and the tables do not touch it. The grouped layouts of branch `ame_kv` (`gqa`,
-  `gqka`) halve the V-cache but not the tables, so the score side's share grows there.
+  cache, and the tables do not touch it. The grouped layouts `gqa` and `gqka` (on `ame_main`
+  since 2026-12-19) halve the V-cache but not the tables, so the score side's share grows
+  there.
 - **With top-k the tables pay off on GH200.** Reading only k = 2048 values per head makes
   the bank reads the larger cost, and the tables are worth 1.8–2.1× at 128k there.
   - Over PCIe, with whole rows, the link then sets the floor (0.51 ms per token at h16), so
@@ -278,8 +279,9 @@ of `f61hxi18` (h12) and `apwaw6a9` (h16):
 
 ## 7. Wider banks
 
-With `bank_dhead` 256 (branch `ame_bank_width`, −0.019 at h12 and −0.023 at h16), a bank row
-is 512 B instead of 128 B. The tables keep their size. Bank path ÷ table path at batch 1:
+With `bank_dhead` 256 (an option on `ame_main` since 2026-12-19; −0.019 at h12 and −0.023 at
+h16), a bank row is 512 B instead of 128 B. The tables keep their size. Bank path ÷ table path
+at batch 1:
 
 | | 2k | 8k | 32k | 128k | tables faster from |
 |---|---|---|---|---|---|

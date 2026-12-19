@@ -8,15 +8,17 @@ models); their results and decisions are
 followed, from 2026-11-27 to 11-30 ([ame_attention_gate.md](ame_attention_gate.md)): their
 winner, `Aelem_sig`, joined the standard AME model (Maciej, 2026-12-01): recipe v5, on
 `ame_main` since 2026-12-07 (PR #207). Two variants with half of dense's KV cache, `gqa` and
-`gqka`, are on branch `ame_kv`; in their first runs, at h12 and h16, half the cache cost about
-0.02 in loss ([below](#result-half-the-cache-costs-about-002-2026-12-16)). What the size of the
-memory banks is worth was measured with `bank_dhead` on branch `ame_bank_width`, from half to
-four times the standard width: four times is worth about 0.02 in loss, for about twice the
-training time ([below](#result-four-times-the-width-is-worth-about-002-2026-12-17)).
+`gqka`, are options on `ame_main` since 2026-12-19
+([merged](#merged-into-ame_main-2026-12-19)); in their first runs, at h12 and h16, half the
+cache cost about 0.02 in loss ([below](#result-half-the-cache-costs-about-002-2026-12-16)).
+What the size of the memory banks is worth was measured with the option `bank_dhead`, merged
+with them, from half to four times the standard width: four times is worth about 0.02 in loss,
+for about twice the training time
+([below](#result-four-times-the-width-is-worth-about-002-2026-12-17)).
 Only the synthetic Stage 0 test of the mechanism has never run
 ([open item 1](#open-items-in-the-order-they-matter)).
 The throughput record is [ame_optimization_report.md](ame_optimization_report.md).
-Written 2026-11-03; this status block last updated 2026-12-17.
+Written 2026-11-03; this status block last updated 2026-12-19.
 
 AME — *Attention Memory Embedding* — replaces the Q and K projections of a standard
 attention head with two memory banks indexed by **token id**. The design record lives
@@ -325,7 +327,8 @@ says it hurts, so it is not planned.
 
 ## Grouped heads: half of dense's KV cache
 
-**Two variants on branch `ame_kv`, asked for by Maciej on 2026-12-15, not merged. In their
+**Two variants, asked for by Maciej on 2026-12-15, built on branch `ame_kv` and
+[merged into `ame_main`](#merged-into-ame_main-2026-12-19) on 2026-12-19. In their
 [first runs](#result-half-the-cache-costs-about-002-2026-12-16) half the cache costs about 0.02
 in loss, and `gqka` is no better than `gqa`.** AME caches no keys, but the standard model has
 twice dense's value heads, so it caches as many bytes per token as our GQA dense model. Both
@@ -461,8 +464,9 @@ model is worse, and within ±0.022 is a tie. One seed per run.
 
 ## Bank width: query and key vectors of another length
 
-**An option on branch `ame_bank_width` (cut from `ame_kv`), asked for by Maciej on 2026-12-15,
-not merged. In its [runs](#result-four-times-the-width-is-worth-about-002-2026-12-17), from half
+**An option asked for by Maciej on 2026-12-15, built on branch `ame_bank_width` (cut from
+`ame_kv`) and [merged into `ame_main`](#merged-into-ame_main-2026-12-19) on 2026-12-19. In its
+[runs](#result-four-times-the-width-is-worth-about-002-2026-12-17), from half
 to four times the standard width, four times the width lowers the loss by 0.019 at h12 and by
 0.023 at h16, for about twice the training time. Twice the width ties; half costs 0.013–0.016.**
 `attention.ame.bank_dhead` is the length of a query and a key vector; unset, it is `dhead`, 64.
@@ -593,6 +597,43 @@ is the repeat, because the first run spiked.
   tell the three apart, and the range could be had at the standard width, for free. The
   standard width with `tau` starting at 16 would tell; `tau`'s start is not an option yet
   (`ame.py`, `tau_init`).
+
+### Merged into `ame_main` (2026-12-19)
+
+On Maciej's OK of 2026-12-19, `ame_bank_width`, which holds all of `ame_kv`, was merged into
+`ame_main` as `446ab27f`. Nothing is pushed. `ame_main` gains `gqa`, `gqka` and `bank_dhead`,
+all off by default, their configs in `configs/ame_kv/` and `configs/ame_bank_width/`, and their
+tests. The branches and their worktrees (`~/code/nano-ame-kv`, `~/code/nano-ame-bank-width`)
+are kept.
+
+| Check | Where | Commit | Result |
+|---|---|---|---|
+| CPU suite, `-m "not gpu and not slow and not network"` | entropy job 54475, a fresh clone | `446ab27f` | 1169 passed; 19 failed: 16 twin tests and the 3 hash pins; 33 skipped: no test dataset |
+| the same, with the test dataset | entropy job 54483 | `58b7d63d` | **1218 passed; 3 failed: the hash pins** |
+| slow CPU tests, `-m "slow and not gpu and not network"` | entropy job 54480 | `58b7d63d` | **39 passed** |
+| `black --check` | entropy jobs 54475 and 54483 | both | clean |
+| the 3 hash pins (they compare with hashes recorded on the laptop) | laptop | both | 3 passed |
+| scoring the new layouts on downstream tasks, ad hoc | laptop | `58b7d63d` | 10 passed |
+| GPU tests | | | not rerun |
+
+- **The 16 twin tests.** They pin each config in `configs/ame_kv/` and `configs/ame_bank_width/`
+  to its `configs/standard/` twin but for the option, `dff` and the names, and the standard
+  configs had gained `downstream: tasks: fast` (the [downstream tasks](downstream_tasks.md))
+  after the branches were cut. `58b7d63d` gives the five base configs the same block, as
+  `f3e56a72` gave the grouped configs the export settings. Their runs of 12-16 and 12-17 ran
+  without it: score those on demand.
+- **33 tests skip without the test dataset,** `data/` and `data_eval/`, which git ignores. A
+  fresh clone needs them from `scripts/prepare_test_dataset.py` or a copy.
+- **Downstream scoring of the new layouts** (`gqa`, `gqka`, `bank_dhead` 128, `gqa` with 128,
+  `gqka` with 32), run once and not in the suite, which has the standard layers only: a
+  layout's scores do not depend on the batch, its export scores as the trained model does,
+  and the loaded export has the layout.
+- **GPU tests were not rerun.** They passed on the branches (jobs 53872, 53898 and 53991).
+  `ame_main`'s changes since the branches were cut (the downstream tasks, which also touch the
+  export and the checkpoints, and an LEM cache path) share no file with them. Where the two
+  meet, in the export and the continued runs of the new layouts, the CPU suite above ran them.
+- **Later the same day,** `090fe378` (dense recipe v6) changed the twin test and comments in
+  the standard AME configs. Its message records the CPU suite at 1221 passed, 0 skipped.
 
 ## Positional encoding, and what a dense comparison must control
 
@@ -1010,10 +1051,9 @@ common:
     qk_norm: null         # every layer of every type; null keeps each type's default
     shift: null           #   (ame on, mha/mqa/gqa off). Since 2026-11-22
     ame:                  # options, applied wherever ame is built (base or mix)
-      gqa: false          # true: kv_heads key and value heads, as dense (branch ame_kv)
-      gqka: false         # true: kv_heads value heads, a key slice per query head (ame_kv)
+      gqa: false          # true: kv_heads key and value heads, as dense
+      gqka: false         # true: kv_heads value heads, a key slice per query head
       bank_dhead: null    # length of a query and a key vector; null: dhead, 64
-                          #   (branch ame_bank_width)
       shift: true         # KV shifting on
       pin_alpha: false    # pin the key-side mix to (1,0)   -- ablation arms
       pin_beta: false     # pin the value-side mix to (1,0)
