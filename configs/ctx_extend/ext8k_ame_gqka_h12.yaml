@@ -1,0 +1,34 @@
+# S3 of documents/notes/context_extension.md: oqir5gzy (AME gqka h12, LEM), extended from 2k to 8k by
+# the recipe in _ext8k.yaml and AME's start in _ext8k_ame.yaml. One submit = one
+# run; the LR grid is the command line's (trainer.learning_rate=9 or 11), and the
+# W&B name follows it.
+defaults:
+  - ../ame_kv@_here_: ame_gqka_h12
+  - _ext8k
+  - _ext8k_ame
+  - _self_
+
+trainer:
+  learning_rate: 10 # LR = 2^-10, the centre of AME's grid 9-11
+  checkpoint:
+    load:
+      path: /lustre/pd03/plgrid/plgllmefficont3/nano/${oc.env:USER}/llmrandom_cemetery/kv_ame_gqka_h12_lr8_v5_2026-12-15_20-32-10/checkpoint/6609553/0/step_3814
+
+infrastructure:
+  slurm:
+    job-name: ext8k_ame_gqka_h12
+    time: "0-04:00:00" # twice the 2.0 GPU-h estimate of the plan's Budget
+  metric_logger:
+    name: ext8k_ame_gqka_h12_lr${eval:'int(${trainer.learning_rate})'}
+    tags:
+      - ame
+      - h12
+      - ame_kv
+      - gqka
+      - standard_v5
+      - bank_lr4
+      - bank_std1e4
+      - dff_matched
+      - gate_Aelem_sig
+      - ctx_extend
+      - ext8k

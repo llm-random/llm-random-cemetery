@@ -1,0 +1,12 @@
+# AME's start at 8k (documents/notes/context_extension.md, B1 and table 1): right
+# after the weights-only load, every layer's slopes are rebuilt for 8,193 (the
+# checkpoint's are the 2k ladder), and tau is multiplied on the heads whose new
+# horizon is at least 2,048 tokens (heads 7-11 at h12).
+trainer:
+  checkpoint:
+    load:
+      rebuild_slopes: true
+      # S2's choice by table 1. 1.0 until then: a `???` here would not override
+      # the schema's default, since OmegaConf's merge keeps a value over a `???`.
+      far_tau_scale: 1.0
+      far_tau_min_horizon: 2048

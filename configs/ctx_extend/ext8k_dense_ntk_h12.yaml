@@ -1,0 +1,46 @@
+# S3 of documents/notes/context_extension.md: mn4us9qy (dense v6, gated, LEM),
+# extended from 2k to 8k by the recipe in _ext8k.yaml, with NTK-by-parts (Llama 3.1's rule), factor 4.
+# One submit = one run; the LR grid is the command line's (trainer.learning_rate=8
+# or 10), and the W&B name follows it.
+defaults:
+  - ../ame_gate@_here_: dense_h12_Aelem_sig_lr7
+  - _ext8k
+  - _self_
+
+model:
+  encoder:
+    block_fn:
+      attention_fn:
+        # NTK-by-parts, Llama 3.1's rule: wavelengths above 2,048 divided by 4, those
+        # below 512 kept, a smooth ramp between.
+        rope_scaling:
+          type: llama3
+          factor: 4
+          original_max_position_embeddings: 2048
+          low_freq_factor: 1
+          high_freq_factor: 4
+
+trainer:
+  learning_rate: 9 # LR = 2^-9, the centre of dense's grid 8-10
+  checkpoint:
+    load:
+      path: /lustre/pd03/plgrid/plgllmefficont3/nano/${oc.env:USER}/llmrandom_cemetery/gate_dense_h12_Aelem_sig_lr7_v3_2026-12-02_21-41-16/checkpoint/6493100/0/step_3814
+
+infrastructure:
+  slurm:
+    job-name: ext8k_dense_ntk_h12
+    time: "0-03:30:00" # twice the 1.75 GPU-h estimate of the plan's Budget
+  metric_logger:
+    name: ext8k_dense_ntk_h12_lr${eval:'int(${trainer.learning_rate})'}
+    tags:
+      - dense
+      - h12
+      - ame_gate
+      - gate_Aelem_sig
+      - standard_v3
+      - qk_norm
+      - kv_shift
+      - dff_matched
+      - ctx_extend
+      - ext8k
+      - rope_ntk

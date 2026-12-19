@@ -1,0 +1,31 @@
+# S4 of documents/notes/context_extension.md: the control of ext8k_ame_mha_h12 --
+# f61hxi18 (AME mha, recipe v5, trained on entropy; its checkpoint copied to LEM in S0; its recipe is configs/standard/ame_h12.yaml), trained on that run's tokens in rows of 2k (_ctl2k.yaml). Its LR is the
+# extension's best, given on the command line.
+defaults:
+  - ../standard@_here_: ame_h12
+  - _ctl2k
+  - _self_
+
+trainer:
+  learning_rate: 10
+  checkpoint:
+    load:
+      path: /lustre/pd03/plgrid/plgllmefficont3/nano/${oc.env:USER}/ctx_extend/start/f61hxi18/checkpoint/step_3814
+
+infrastructure:
+  slurm:
+    job-name: ctl2k_ame_mha_h12
+    time: "0-03:00:00" # twice the 1.5 GPU-h estimate
+  metric_logger:
+    name: ctl2k_ame_mha_h12_lr${eval:'int(${trainer.learning_rate})'}
+    tags:
+      - ame
+      - h12
+      - standard
+      - standard_v5
+      - bank_lr4
+      - bank_std1e4
+      - dff_matched
+      - gate_Aelem_sig
+      - ctx_extend
+      - ctl2k

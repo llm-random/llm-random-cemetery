@@ -1,0 +1,32 @@
+# S4 of documents/notes/context_extension.md: the control of the dense h12
+# extensions -- mn4us9qy (dense v6, gated, LEM) trained on an extension's tokens in
+# rows of 2k (_ctl2k.yaml), with its plain RoPE. Its LR is the extensions' best,
+# given on the command line.
+defaults:
+  - ../ame_gate@_here_: dense_h12_Aelem_sig_lr7
+  - _ctl2k
+  - _self_
+
+trainer:
+  learning_rate: 9
+  checkpoint:
+    load:
+      path: /lustre/pd03/plgrid/plgllmefficont3/nano/${oc.env:USER}/llmrandom_cemetery/gate_dense_h12_Aelem_sig_lr7_v3_2026-12-02_21-41-16/checkpoint/6493100/0/step_3814
+
+infrastructure:
+  slurm:
+    job-name: ctl2k_dense_h12
+    time: "0-03:00:00" # twice the 1.3 GPU-h estimate
+  metric_logger:
+    name: ctl2k_dense_h12_lr${eval:'int(${trainer.learning_rate})'}
+    tags:
+      - dense
+      - h12
+      - ame_gate
+      - gate_Aelem_sig
+      - standard_v3
+      - qk_norm
+      - kv_shift
+      - dff_matched
+      - ctx_extend
+      - ctl2k

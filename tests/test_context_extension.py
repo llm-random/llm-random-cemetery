@@ -1383,3 +1383,226 @@ def test_b7_settings_follow_table_1(tmp_path, third_far, pick):
         str(tmp_path), runs, ["trained", "rebuilt-1.25", "rebuilt-1.5"]
     )
     assert chosen == pick, text
+
+
+# ---------------------------------------------------------------------------
+# B8: configs/ctx_extend. Each config is its start model's own config plus the
+# plan's recipe: composed, the two differ in the recipe's keys only.
+
+import yaml  # noqa: E402
+
+CTX_CONFIGS = os.path.join(fx.REPO_ROOT, "configs", "ctx_extend")
+
+# What an extension or a control may change in its start model's config.
+RECIPE_KEYS = {
+    "common.batch_size",
+    "common.sequence_length",
+    "downstream.tasks",
+    "infrastructure.metric_logger.name",
+    "infrastructure.metric_logger.tags",
+    "infrastructure.slurm.job-name",
+    "infrastructure.slurm.time",
+    "model.encoder.block_fn.attention_fn.seq_len",
+    "trainer.checkpoint.requeue",
+    "trainer.checkpoint.resume",
+    "trainer.checkpoint.save.export_path",
+    "trainer.checkpoint.save.interval",
+    "trainer.checkpoint.save.path",
+    "trainer.eval_dataloader.dataset.max_samples",
+    "trainer.eval_dataloader.dataset.sequence_length",
+    "trainer.eval_dataloader.total_batch_size",
+    "trainer.learning_rate",
+    "trainer.n_steps",
+    "trainer.n_tokens_b",
+    "trainer.scheduler.warmup_steps",
+    "trainer.train_dataloader.dataset.long_rows",
+    "trainer.train_dataloader.dataset.seed",
+    "trainer.train_dataloader.dataset.sequence_length",
+    "trainer.train_dataloader.dataset.split_rows",
+    "trainer.train_dataloader.total_batch_size",
+}
+ROPE_KEYS = {
+    "model.encoder.block_fn.attention_fn.rope_scaling",
+    "model.encoder.block_fn.attention_fn.rope_base",
+}
+
+
+def ctx_configs():
+    return sorted(
+        name[: -len(".yaml")]
+        for name in os.listdir(CTX_CONFIGS)
+        if name.endswith(".yaml") and not name.startswith("_")
+    )
+
+
+def composed_config(directory, name, overrides=()):
+    import resolver  # noqa: F401
+
+    with initialize_config_dir(
+        version_base=None, config_dir=os.path.join(fx.REPO_ROOT, "configs", directory)
+    ):
+        cfg = compose(config_name=name, overrides=list(overrides))
+    return OmegaConf.to_container(cfg, resolve=True)
+
+
+def base_of(name):
+    """The start model's config: the first entry of the defaults list."""
+    with open(os.path.join(CTX_CONFIGS, f"{name}.yaml")) as f:
+        first = yaml.safe_load(f)["defaults"][0]
+    ((group, base),) = first.items()
+    return group.split("/")[1].split("@")[0], base
+
+
+def leaf_differences(a, b, path=""):
+    if isinstance(a, dict) and isinstance(b, dict):
+        out = set()
+        for key in set(a) | set(b):
+            out |= leaf_differences(
+                a.get(key, "<absent>"), b.get(key, "<absent>"), f"{path}.{key}"
+            )
+        return out
+    return set() if a == b else {path.lstrip(".")}
+
+
+def test_b8_the_configs_are_the_ones_the_plan_names():
+    assert ctx_configs() == [
+        "ctl2k_ame_gqa_h12",
+        "ctl2k_ame_gqka_h12",
+        "ctl2k_ame_mha_h12",
+        "ctl2k_dense_h12",
+        "ext8k_ame_gqa_h12",
+        "ext8k_ame_gqa_h16",
+        "ext8k_ame_gqka_h12",
+        "ext8k_ame_gqka_h16",
+        "ext8k_ame_mha_h12",
+        "ext8k_dense_abf_h12",
+        "ext8k_dense_ntk_h12",
+        "ext8k_dense_pi_h12",
+    ]
+
+
+@pytest.mark.parametrize("name", ctx_configs())
+def test_b8_a_config_is_its_start_models_plus_the_recipe(name):
+    config = composed_config("ctx_extend", name)
+    base = composed_config(*base_of(name))
+    changed = leaf_differences(config, base)
+    allowed = RECIPE_KEYS | {
+        k for k in changed if k.startswith("trainer.checkpoint.load.")
+    }
+    if "_dense_" in name and name.startswith("ext8k"):
+        allowed |= ROPE_KEYS
+    assert changed <= allowed, sorted(changed - allowed)
+
+    trainer = config["trainer"]
+    load = trainer["checkpoint"]["load"]
+    assert load["only_weights"] is True and load["training_state_filename"] is None
+    final_step = {"h12": 3814, "h16": 7629}[name.split("_")[-1]]
+    assert load["path"].endswith(f"/step_{final_step}") and load["type"] == "nano"
+    assert trainer["checkpoint"]["resume"] is None
+    assert trainer["checkpoint"]["requeue"] is False
+    assert trainer["checkpoint"]["save"]["interval"] == -1
+    assert trainer["checkpoint"]["save"]["export_path"] == "export"
+    assert trainer["n_steps"] is None and trainer["n_tokens_b"] == 1
+    assert trainer["scheduler"]["warmup_steps"] == 50
+    dataset = trainer["train_dataloader"]["dataset"]
+    assert dataset["seed"] == 124
+    assert dataset["long_rows"]["pattern"] == [True, True, False]
+    assert dataset["long_rows"]["path"].endswith("/ctx_extend/data/long_train_8193.u16")
+    assert config["downstream"]["tasks"] == "fast"
+    assert trainer["eval_dataloader"]["dataset"]["seed"] == 123  # the held-out set
+    family = "ame" if "_ame_" in name else "dense"
+    tags = config["infrastructure"]["metric_logger"]["tags"]
+    assert "ctx_extend" in tags and family in tags
+    lr = int(trainer["learning_rate"])
+    assert config["infrastructure"]["metric_logger"]["name"] == f"{name}_lr{lr}"
+    attention = config["model"]["encoder"]["block_fn"]["attention_fn"]
+
+    if name.startswith("ext8k"):
+        assert config["common"]["sequence_length"] == 8193
+        assert config["common"]["batch_size"] == 128
+        assert trainer["eval_dataloader"]["dataset"]["max_samples"] == 2048
+        assert "ext8k" in tags and "split_rows" not in dataset
+        if family == "ame":
+            assert load["rebuild_slopes"] is True
+            assert load["far_tau_min_horizon"] == 2048
+            assert lr == 10
+        else:
+            assert lr == 9 and not load["rebuild_slopes"]
+            method = name.split("_")[2]
+            expected = {
+                "pi": ({"type": "linear", "factor": 4}, 10000),
+                "ntk": (
+                    {
+                        "type": "llama3",
+                        "factor": 4,
+                        "original_max_position_embeddings": 2048,
+                        "low_freq_factor": 1,
+                        "high_freq_factor": 4,
+                    },
+                    10000,
+                ),
+                "abf": (None, 500000),
+            }[method]
+            assert (attention.get("rope_scaling"), attention["rope_base"]) == expected
+    else:
+        assert config["common"]["sequence_length"] == 2049
+        assert config["common"]["batch_size"] == 512
+        assert dataset["split_rows"] == 4 and "ctl2k" in tags
+        assert not load["rebuild_slopes"] and load["far_tau_scale"] == 1.0
+        assert "rope_scaling" not in attention and attention["rope_base"] == 10000
+
+
+@pytest.mark.parametrize("name", ctx_configs())
+def test_b8_every_config_passes_the_submit_check(name):
+    """run_exp.py's check of a grid point: the schema, and 954 steps."""
+    from src.definitions import check_point
+
+    config = composed_config("ctx_extend", name, ["trainer.learning_rate=9"])
+    checked = check_point(config)
+    assert checked.trainer.n_steps == 954
+    assert config["infrastructure"]["metric_logger"]["name"].endswith("_lr9")
+
+
+def test_b6_eval_settings_runs_each_setting_through_both_scripts(
+    tiny_exports, pool_file, tmp_path
+):
+    runner = load_script("eval_settings")
+    windows = b6_windows(count=6).astype(np.uint16)
+    data = tmp_path / f"long_eval_{B5_LENGTH}.u16"
+    windows.tofile(data)
+    runner.main(
+        [
+            "--export",
+            tiny_exports["ame"],
+            "--out",
+            str(tmp_path / "eval"),
+            "--sequence-length",
+            str(B5_LENGTH),
+            "--data",
+            str(data),
+            "--token-counts",
+            pool_file,
+            "--probes",
+            "--device",
+            "cpu",
+            "--setting",
+            "--slopes trained",
+            "--setting",
+            "--slopes rebuilt --tau-scale 1.5 --tau-min-horizon 100",
+            "--context-options",
+            "--short 64 --scored 32",
+            "--probe-options",
+            "--samples 2 --distances 64 --contexts 400 --depths 0.5 "
+            "--passkey-samples 2",
+        ],
+        tokenizer=CharTokenizer(),
+    )
+    run = tmp_path / "eval" / "tiny_ame"
+    for tag in (
+        f"L{B5_LENGTH}.slopes-trained",
+        f"L{B5_LENGTH}.slopes-rebuilt.tau1.5-h100",
+    ):
+        record = json.load(open(run / f"{tag}.json"))
+        assert record["long"]["short"]["64"]["far_copies"]["targets"] >= 0
+        probes = json.load(open(run / f"{tag}.probes.json"))
+        assert set(probes) >= {"P1", "P2a", "P2b", "P3"}

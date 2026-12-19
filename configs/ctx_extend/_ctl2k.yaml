@@ -1,0 +1,37 @@
+# The recipe of a control (documents/notes/context_extension.md, "Controls"): the
+# start model trained on exactly an extension's tokens, cut into rows of 2k. The
+# extension's stream of 8,193-token rows (long windows and packed rows alike) is
+# cut into four rows of 2,049, [0:2049], [2048:4097], [4096:6145], [6144:8193]:
+# dataset option split_rows. Start, LR, schedule, seed and steps are the
+# extension's; AME keeps its 2k slopes and tau, dense its plain RoPE.
+common:
+  sequence_length: 2049
+  batch_size: 512 # 1,048,576 tokens per step, as the extension's 128 rows of 8,192
+
+trainer:
+  n_steps: null
+  n_tokens_b: 1 # 954 steps, as the extension's
+  scheduler:
+    warmup_steps: 50
+  checkpoint:
+    resume: null
+    requeue: false
+    save:
+      path: checkpoint
+      interval: -1
+      export_path: export
+    load:
+      type: nano
+      model_checkpoint_filename: __model_checkpoint_filename.pt
+      only_weights: true
+      training_state_filename: null
+  train_dataloader:
+    dataset:
+      seed: 124
+      split_rows: 4
+      long_rows:
+        path: /lustre/pd03/plgrid/plgllmefficont3/nano/${oc.env:USER}/ctx_extend/data/long_train_8193.u16
+        pattern: [true, true, false]
+
+downstream:
+  tasks: fast
